@@ -1,0 +1,67 @@
+# Shared local-resource contract (devcraft better-env, committed to Git).
+# Declares WHAT local-only resources real2sim-layered requires—never secret values,
+# private hostnames, or machine-specific paths.
+schema_version = 1
+
+[consumer]
+mode = "owning-module"
+owner_path = "src/real2sim_layered/schemas/config.py"
+
+[resources.mvoik4d_root]
+type = "directory"
+role = "dataset"
+required = true
+sensitive = false
+consumer_key = "MVOIK4D_ROOT"
+description = "Local MVOIK-4D dataset root containing the with_gt split"
+markers = ["with_gt"]
+upstream = "https://huggingface.co/datasets/Lijiaxin0111/MVOIK-4D"
+
+[resources.outputs_root]
+type = "directory"
+role = "asset"
+required = false
+sensitive = false
+consumer_key = "REAL2SIM_OUTPUTS"
+description = "External output root for renders, compiled MJCF/Blender scenes, and ablation reports"
+
+[resources.blender_bin]
+type = "file"
+role = "asset"
+required = false
+sensitive = false
+consumer_key = "BLENDER_BIN"
+description = "Headless Blender 4.2 executable for procedural_blender and SimTrans rendering"
+
+[resources.hunyuan3d_dir]
+type = "directory"
+role = "model"
+required = false
+sensitive = false
+consumer_key = "HUNYUAN3D_DIR"
+description = "Local Hunyuan3D-2 checkout used by image_to_3d_sim mesh lifting"
+upstream = "https://github.com/Tencent/Hunyuan3D-2"
+
+[resources.vlm_base_url]
+type = "string"
+role = "config"
+required = false
+sensitive = false
+consumer_key = "VLM_BASE_URL"
+description = "OpenAI-compatible Vision-Language Model server endpoint"
+
+[resources.vlm_api_key]
+type = "string"
+role = "secret"
+required = false
+sensitive = true
+consumer_key = "VLM_API_KEY"
+description = "API key for remote or local OpenAI-compatible VLM endpoints"
+
+[resources.hf_token]
+type = "string"
+role = "secret"
+required = false
+sensitive = true
+consumer_key = "HF_TOKEN"
+description = "HuggingFace access token for gated dataset or model downloads"

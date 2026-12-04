@@ -1,4 +1,4 @@
-# Git hook configuration executed by prek (sequential formatters before read-only checks)
+# Git hook configuration executed by prek / pre-commit (sequential formatters before read-only checks)
 exclude: "^(cache|data|outputs|tmp|tools|\\.venv)/"
 
 repos:
@@ -16,7 +16,6 @@ repos:
         entry: shfmt -w -i 2 -ci
         language: system
         files: ^scripts/.*\.sh$
-        exclude: ^scripts/check-docs\.sh$
         require_serial: true
 
       - id: ruff-check
@@ -65,7 +64,6 @@ repos:
         entry: shellcheck
         language: system
         files: ^scripts/.*\.sh$
-        exclude: ^scripts/check-docs\.sh$
 
       - id: gitleaks
         name: gitleaks
@@ -73,9 +71,9 @@ repos:
         language: system
         pass_filenames: false
 
-      - id: check-docs
-        name: check-docs
-        entry: ./scripts/check-docs.sh
-        language: system
-        files: (^docs-check\.conf$|^\.lychee\.toml$|^\.vale\.ini$|\.(md|yaml|yml)$)
-        pass_filenames: false
+  - repo: https://github.com/StarryPurple/devcraft
+    rev: 81bb0e760798af6aa2a8c993b1ac7d04518b6cce
+    hooks:
+      - id: docs-check
+      - id: bash-check
+      - id: env-validate

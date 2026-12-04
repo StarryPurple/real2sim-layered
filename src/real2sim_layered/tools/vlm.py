@@ -21,7 +21,7 @@ from real2sim_layered.schemas import (
     PhysicalRegime,
     VlmConfig,
 )
-from real2sim_layered.tools.mvoik4d import sample_frame_indices
+from real2sim_layered.tools.mvoik4d import anonymize_case_token, sample_frame_indices
 
 _SYSTEM_PROMPT = """\
 You are a physical 4D scene understanding agent for Real2Sim reconstruction.
@@ -146,16 +146,20 @@ def extract_json_payload(raw_text: str) -> dict[str, Any]:
 
 def _anonymize_case_id(case_id: str) -> str:
     """Strip semantic action/object words from MVOIK-4D folder names to avoid prompt leakage."""
-    prefix = case_id.split("_", 1)[0]
-    return f"clip_{prefix}" if prefix.isdigit() else "clip_unknown"
+    return anonymize_case_token(case_id)
 
 
-def _build_ikg_prompt(case: MvoikCase, sampled_indices: list[int]) -> str:
-    blind_id = _anonymize_case_id(case.case_id)
+def _build_ikg_prompt(
+    case: MvoikCase,
+    sampled_indices: list[int],
+    *,
+    blind_case_id: bool = True,
+) -> str:
+    prompt_id = _anonymize_case_id(case.case_id) if blind_case_id else case.case_id
     regimes = " | ".join(PhysicalRegime)
     backends = " | ".join(AssetBackend)
     schema_hint = {
-        "case_id": blind_id,
+        "case_id": prompt_id,
         "summary": "One-sentence description of what physically happens.",
         "dominant_regime": regimes,
         "recommended_backend": backends,
@@ -184,7 +188,7 @@ def _build_ikg_prompt(case: MvoikCase, sampled_indices: list[int]) -> str:
         "confidence": 0.8,
     }
     return (
-        f"Clip ID: {blind_id}\n"
+        f"Clip ID: {prompt_id}\n"
         f"Total frames: {case.num_frames} (sampled frame indices shown in order: {sampled_indices}).\n"
         "Infer everything strictly from the provided visual frames.\n"
         "Analyze the interacting objects, contact/occlusion intervals, and physical regime.\n"
@@ -221,12 +225,15 @@ class OpenAICompatVlmClient:
         max_frames: int = 6,
         image_max_side: int = 512,
         max_attempts: int = 2,
+        *,
+        blind_case_id: bool = True,
     ) -> VlmExtractionResult:
         """Sample frames from `case`, query the VLM, and validate an InteractionGraph."""
         indices = sample_frame_indices(case.num_frames, max_frames=max_frames)
         sampled_paths = [case.input_frames[idx] for idx in indices]
         crop_bbox = compute_union_alpha_bbox(sampled_paths)
-        content: list[dict[str, Any]] = [{"type": "text", "text": _build_ikg_prompt(case, indices)}]
+        prompt_text = _build_ikg_prompt(case, indices, blind_case_id=blind_case_id)
+        content: list[dict[str, Any]] = [{"type": "text", "text": prompt_text}]
         for frame_path in sampled_paths:
             data_url = encode_frame_data_url(
                 frame_path, max_side=image_max_side, crop_bbox=crop_bbox

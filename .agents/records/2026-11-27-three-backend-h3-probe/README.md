@@ -63,4 +63,4 @@ Status: active
 
 ## Closure
 
-Once the full 30-case `with_gt/` multi-backend ablation finishes, distill final conclusions into `.agents/notes/concluded/experiment/YYYY-MM-DD-h3-geometry-backends.md`, update line 3 to `Status: concluded`, and seal with `./scripts/check-docs.sh --seal`.
+Once the full 30-case `with_gt/` multi-backend ablation finishes, distill final conclusions into `.agents/notes/concluded/experiment/YYYY-MM-DD-h3-geometry-backends.md`, update line 3 to `Status: concluded`, sync `.zh.md`/`.i18n.yaml`, and seal with `${DEVCRAFT_HOME:-$HOME/.local/share/devcraft}/gates/check-docs.sh --seal`.

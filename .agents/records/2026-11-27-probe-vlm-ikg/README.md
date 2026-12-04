@@ -21,4 +21,4 @@ Status: active
 
 ## Closure
 
-When this study finishes or pivots, distill the takeaway into `.agents/notes/concluded/experiment/YYYY-MM-DD-<slug>.md`, change line 3 above to `Status: concluded`, and seal in place with `./scripts/check-docs.sh --seal`.
+When this study finishes or pivots, distill the takeaway into `.agents/notes/concluded/experiment/YYYY-MM-DD-<slug>.md`, change line 3 above to `Status: concluded`, sync `.zh.md`/`.i18n.yaml`, and seal in place with `${DEVCRAFT_HOME:-$HOME/.local/share/devcraft}/gates/check-docs.sh --seal`.

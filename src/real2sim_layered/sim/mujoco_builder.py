@@ -4,21 +4,33 @@ from __future__ import annotations
 
 import itertools
 import math
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any
+from xml.etree import ElementTree as ET
 from xml.sax.saxutils import escape
 
 import mujoco
 import numpy as np
 
-from real2sim_layered.schemas import CameraSpec, CoarseSceneSpec, KeyframePose, SceneObjectSpec
+from real2sim_layered.schemas import (
+    CameraSpec,
+    CoarseSceneSpec,
+    CompiledTopologyPlan,
+    KeyframePose,
+    SceneObjectSpec,
+)
 from real2sim_layered.sim._mujoco import (
+    MujocoFatalError,
+    build_weld_schedule,
+    foreground_scene_option,
     geom_name_id,
     joint_qpos_adr,
     load_mjcf_model,
     mj_forward,
     mj_step,
     new_mj_data,
+    resolve_weld_schedule,
 )
 
 
@@ -311,10 +323,6 @@ def render_coarse_scene_mujoco(
     model = load_mjcf_model(build_mjcf_xml(scene, include_floor=False))
     data = new_mj_data(model)
 
-    rgb_renderer = mujoco.Renderer(model, height=height, width=width)
-    seg_renderer = mujoco.Renderer(model, height=height, width=width)
-    seg_renderer.enable_segmentation_rendering()
-
     body_qpos_adr: dict[str, int] = {}
     geom_base_sizes: dict[str, tuple[int, np.ndarray]] = {}
     for obj in scene.objects:
@@ -329,32 +337,104 @@ def render_coarse_scene_mujoco(
 
     available_cams = {cam.name for cam in scene.cameras}
     active_views = [v for v in views if v in available_cams]
-    rendered: dict[str, list[np.ndarray]] = {v: [] for v in active_views}
+
+    def advance(frame_idx: int) -> None:
+        for obj in scene.objects:
+            pos, eul, scl = interpolate_object_pose(obj.keyframes, frame_idx)
+            adr = body_qpos_adr.get(obj.object_id)
+            if adr is not None:
+                data.qpos[adr : adr + 3] = pos
+                data.qpos[adr + 3 : adr + 7] = _euler_to_quat_wxyz(eul)
+            if obj.object_id in geom_base_sizes:
+                gid, base_sz = geom_base_sizes[obj.object_id]
+                _apply_geom_scale(model, obj, gid, base_sz, scl)
+        mj_forward(model, data)
+
+    return _render_rgba(model, data, frame_indices, active_views, (width, height), advance)
+
+
+def _render_rgba(
+    model: Any,
+    data: Any,
+    frame_indices: list[int],
+    views: list[str],
+    size: tuple[int, int],
+    advance: Callable[[int], None],
+) -> dict[str, list[np.ndarray]]:
+    rendered: dict[str, list[np.ndarray]] = {name: [] for name in views}
+    if not views:
+        return rendered
+
+    width, height = size
+    options = foreground_scene_option()
+    with mujoco.Renderer(model, height=height, width=width) as renderer:
+        for frame_idx in frame_indices:
+            advance(frame_idx)
+            for view_name in views:
+                renderer.update_scene(data, camera=view_name, scene_option=options)
+                rgb = renderer.render().astype(np.float32) / 255.0
+                renderer.enable_segmentation_rendering()
+                seg = renderer.render()
+                renderer.disable_segmentation_rendering()
+                alpha = (seg[..., 0] >= 0).astype(np.float32)
+                rendered[view_name].append(np.concatenate([rgb, alpha[..., None]], axis=-1))
+    return rendered
+
+
+def render_compiled_scene_mujoco(
+    mjcf_xml: str,
+    plan: CompiledTopologyPlan,
+    cameras: list[CameraSpec],
+    frame_indices: list[int],
+    size: tuple[int, int] = (160, 120),
+) -> dict[str, list[np.ndarray]]:
+    """Replay compiled dynamics at source-frame times and render synchronized foreground RGBA."""
+    if frame_indices != sorted(set(frame_indices)) or any(
+        not 0 <= frame < plan.num_frames for frame in frame_indices
+    ):
+        raise ValueError("Render indices must be unique, ordered, and within the clip")
+    root = ET.fromstring(mjcf_xml)
+    world = root.find("worldbody")
+    if world is None:
+        raise ValueError("Compiled MJCF is missing worldbody")
+    floor = world.find("geom[@name='floor']")
+    if floor is not None:
+        floor.set("group", "5")
+    for camera in cameras:
+        ET.SubElement(
+            world,
+            "camera",
+            name=camera.name,
+            pos=" ".join(str(value) for value in camera.position),
+            xyaxes=_camera_xyaxes(camera),
+            fovy=str(camera.fov_y_deg),
+        )
+
+    model = load_mjcf_model(ET.tostring(root, encoding="unicode"))
+    data = new_mj_data(model)
+    steps_per_frame = 1.0 / (plan.fps * float(model.opt.timestep))
+    num_steps = math.ceil(plan.num_frames * steps_per_frame)
+    events = resolve_weld_schedule(
+        model, build_weld_schedule(plan, steps_per_frame, num_steps), num_steps
+    )
+
+    step = 0
+
+    def advance(frame_idx: int) -> None:
+        nonlocal step
+        target_step = round(frame_idx * steps_per_frame)
+        while step < target_step:
+            for eq_id, active in events.pop(step, {}).items():
+                data.eq_active[eq_id] = active
+            mj_step(model, data)
+            step += 1
+        for eq_id, active in events.pop(step, {}).items():
+            data.eq_active[eq_id] = active
+        mj_forward(model, data)
 
     try:
-        for frame_idx in frame_indices:
-            for obj in scene.objects:
-                pos, eul, scl = interpolate_object_pose(obj.keyframes, frame_idx)
-                adr = body_qpos_adr.get(obj.object_id)
-                if adr is not None:
-                    data.qpos[adr : adr + 3] = pos
-                    data.qpos[adr + 3 : adr + 7] = _euler_to_quat_wxyz(eul)
-                if obj.object_id in geom_base_sizes:
-                    gid, base_sz = geom_base_sizes[obj.object_id]
-                    _apply_geom_scale(model, obj, gid, base_sz, scl)
-            mj_forward(model, data)
-
-            for view_name in active_views:
-                rgb_renderer.update_scene(data, camera=view_name)
-                rgb = rgb_renderer.render().astype(np.float32) / 255.0
-
-                seg_renderer.update_scene(data, camera=view_name)
-                seg = seg_renderer.render()
-                # Segmentation channel 0 holds object ID (-1 for background sky).
-                alpha = np.where(seg[..., 0] >= 0, 1.0, 0.0).astype(np.float32)
-                rendered[view_name].append(np.concatenate([rgb, alpha[..., None]], axis=-1))
-    finally:
-        rgb_renderer.close()
-        seg_renderer.close()
-
-    return rendered
+        return _render_rgba(
+            model, data, frame_indices, [cam.name for cam in cameras], size, advance
+        )
+    except MujocoFatalError as exc:
+        raise RuntimeError(str(exc)) from exc

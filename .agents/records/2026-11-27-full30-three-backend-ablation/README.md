@@ -97,4 +97,4 @@ Adding `counterfactual_survival` preservation to the Layer-3 pre-commit gate (`a
 
 ## Closure
 
-When paper drafting begins (after optional feedback-modality ablation and larger-VLM scaling check), distill final claims into `.agents/notes/concluded/experiment/YYYY-MM-DD-full30-mvoik4d-benchmark.md`, update line 3 to `Status: concluded`, and seal with `./scripts/check-docs.sh --seal`.
+When paper drafting begins (after optional feedback-modality ablation and larger-VLM scaling check), distill final claims into `.agents/notes/concluded/experiment/YYYY-MM-DD-full30-mvoik4d-benchmark.md`, update line 3 to `Status: concluded`, sync `.zh.md`/`.i18n.yaml`, and seal with `${DEVCRAFT_HOME:-$HOME/.local/share/devcraft}/gates/check-docs.sh --seal`.

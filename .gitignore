@@ -1,9 +1,11 @@
 # Agent ephemeral scratch (never track; enforced by BD001)
 .agents/scratch/
 
-# Local secrets and environment overrides
+# Local better-env profiles and secrets (never track; enforced by BE021)
+.better-env/
 .env
 .env.*
+.env.local
 !.env.example
 
 # Local virtual environment, caches, toolchains, datasets, and outputs (root-anchored)

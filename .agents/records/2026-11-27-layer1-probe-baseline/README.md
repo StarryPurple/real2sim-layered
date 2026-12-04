@@ -34,4 +34,4 @@ Status: active
 
 ## Closure
 
-When Layer-1 baseline comparisons complete (including `image_to_3d_sim`), distill takeaways into `.agents/notes/concluded/experiment/YYYY-MM-DD-<slug>.md`, change line 3 above to `Status: concluded`, and seal in place with `./scripts/check-docs.sh --seal`.
+When Layer-1 baseline comparisons complete (including `image_to_3d_sim`), distill takeaways into `.agents/notes/concluded/experiment/YYYY-MM-DD-<slug>.md`, change line 3 above to `Status: concluded`, sync `.zh.md`/`.i18n.yaml`, and seal in place with `${DEVCRAFT_HOME:-$HOME/.local/share/devcraft}/gates/check-docs.sh --seal`.

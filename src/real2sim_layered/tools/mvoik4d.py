@@ -2,12 +2,17 @@
 
 from __future__ import annotations
 
+import hashlib
+import math
+import re
 from pathlib import Path
 
 import numpy as np
 from PIL import Image
 
 from real2sim_layered.schemas import MvoikCase, PhysicalRegime, ProbeCaseSpec, ProbeManifest
+
+_ANONYMIZED_TOKEN_RE = re.compile(r"^clip_[0-9a-fA-F]{4,}$")
 
 DEFAULT_PROBE_MANIFEST = ProbeManifest(
     name="mvoik4d_with_gt_probe_v1",
@@ -54,6 +59,40 @@ def infer_regime_from_case_id(case_id: str) -> PhysicalRegime:
     if any(tok in name for tok in ("match_lit", "syringe", "pour_", "blow_", "cola", "fanta")):
         return PhysicalRegime.MULTIPHYSICS_OOD
     return PhysicalRegime.RIGID
+
+
+def anonymize_case_token(case_id: str) -> str:
+    """Strip object/action names and regime keywords into an anonymized `clip_XXXX` token."""
+    cleaned = case_id.strip()
+    if _ANONYMIZED_TOKEN_RE.match(cleaned):
+        return cleaned.lower()
+    prefix = cleaned.split("_", 1)[0]
+    if prefix.isdigit():
+        return f"clip_{prefix.zfill(4)}"
+    digest = hashlib.sha256(cleaned.encode("utf-8")).hexdigest()[:4]
+    return f"clip_{digest}"
+
+
+def truncate_case_prefix(
+    case: MvoikCase,
+    prefix_ratio: float = 0.8,
+) -> tuple[MvoikCase, int]:
+    """Slice an MvoikCase strictly to its visible prefix and drop tail frames and eval views."""
+    if not (0.0 < prefix_ratio < 1.0):
+        raise ValueError(f"prefix_ratio must lie strictly in (0, 1); got {prefix_ratio}")
+    total_frames = len(case.input_frames)
+    if total_frames <= 0:
+        raise ValueError("case.input_frames must be non-empty")
+    raw_cutoff = math.floor(total_frames * prefix_ratio + 1e-9)
+    cutoff = max(1, min(total_frames - 1, raw_cutoff)) if total_frames > 1 else 1
+    truncated = case.model_copy(
+        update={
+            "input_frames": list(case.input_frames[:cutoff]),
+            "eval_views": {},
+            "num_frames": cutoff,
+        }
+    )
+    return truncated, cutoff
 
 
 def list_cases(dataset_root: Path, split: str = "with_gt") -> list[str]:

@@ -59,4 +59,4 @@ Status: active
 
 ## Closure
 
-When the 30-case `with_gt/` ablation and `image_to_3d_sim` comparison complete, distill takeaways into `.agents/notes/concluded/experiment/YYYY-MM-DD-<slug>.md`, update line 3 to `Status: concluded`, and seal with `./scripts/check-docs.sh --seal`.
+When the 30-case `with_gt/` ablation and `image_to_3d_sim` comparison complete, distill takeaways into `.agents/notes/concluded/experiment/YYYY-MM-DD-<slug>.md`, update line 3 to `Status: concluded`, sync `.zh.md`/`.i18n.yaml`, and seal with `${DEVCRAFT_HOME:-$HOME/.local/share/devcraft}/gates/check-docs.sh --seal`.

@@ -1,9 +1,10 @@
-"""CLI entrypoints for MVOIK-4D inspection, smoke eval, IKG extraction, Layer-1, and ablations."""
+"""CLI entrypoints for MVOIK-4D inspection, routing, rollouts, and evaluation."""
 
 from __future__ import annotations
 
 import argparse
 import json
+import sys
 import time
 from dataclasses import dataclass
 from pathlib import Path
@@ -11,30 +12,49 @@ from pathlib import Path
 import numpy as np
 
 from real2sim_layered.agent import (
+    LayeredRolloutResult,
     detect_and_apply_fallback,
     detect_escalation_windows,
     materialize_layer1_scene,
+    render_layered_rollout,
     run_global_rigid_physics,
     run_layer2_escalation,
+    run_layered_hybrid_rollout,
     synthesize_coarse_scene,
 )
-from real2sim_layered.eval import EvalRunMeta, evaluate_case_dual_axis, format_reports_markdown
+from real2sim_layered.eval import (
+    DualTrackRunMeta,
+    EvalRunMeta,
+    assemble_dual_track_report,
+    evaluate_case_dual_axis,
+    evaluate_prefix_tail_forecast,
+    format_dual_track_markdown,
+    format_reports_markdown,
+)
 from real2sim_layered.schemas import (
     AssetBackend,
     CoarseSceneSpec,
     DualAxisReport,
+    DualTrackEvalReport,
     ExecutionMode,
     InteractionGraph,
     MvoikCase,
+    PhysicalRegime,
+    PhysicsRouter,
+    PrefixForecastMetrics,
     RuntimeConfig,
 )
 from real2sim_layered.tools import (
+    HeuristicColdStartRouter,
     OpenAICompatVlmClient,
+    ZeroShotVlmRouter,
+    extract_case_dynamic_cues,
     list_cases,
     load_case,
     load_probe_cases,
     load_rgba_frame,
     sample_frame_indices,
+    truncate_case_prefix,
 )
 
 _SMOKE_MJCF = """
@@ -369,7 +389,120 @@ def _cmd_run_ablation(
     _emit_reports(reports, json_path=out_dir / "reports.json", md_path=out_dir / "reports.md")
 
 
-def main(argv: list[str] | None = None) -> None:
+def _rollout_v2(
+    case: MvoikCase, router: PhysicsRouter, *, prefix_only: bool
+) -> tuple[LayeredRolloutResult, int]:
+    observed_case = truncate_case_prefix(case)[0] if prefix_only else case
+    cues = extract_case_dynamic_cues(observed_case)
+    result = run_layered_hybrid_rollout(
+        case, router, cues=cues, base_objects=[], prefix_only=prefix_only, num_steps=None
+    )
+    return result, cues.cutoff_frame
+
+
+def _cmd_run_layered_v2(
+    cases: list[MvoikCase], router: PhysicsRouter, out_path: Path, *, prefix_only: bool
+) -> None:
+    summaries: list[dict[str, object]] = []
+    for case in cases:
+        result, visible_frames = _rollout_v2(case, router, prefix_only=prefix_only)
+        summaries.append(
+            {
+                "case_id": case.case_id,
+                "total_frames": case.num_frames,
+                "visible_frames": visible_frames,
+                **result.model_dump(mode="json", exclude={"plan", "mjcf_xml"}),
+            }
+        )
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    out_path.write_text(json.dumps(summaries, indent=2) + "\n", encoding="utf-8")
+    print(f"Saved {len(summaries)} rollout summaries to {out_path}")
+
+
+def _dual_track_views(
+    case: MvoikCase, result: LayeredRolloutResult, indices: list[int]
+) -> tuple[dict[str, list[np.ndarray]] | None, dict[str, list[np.ndarray]] | None]:
+    paths = {
+        name: case.eval_views[name]
+        for name in ("eval_0", "eval_1", "eval_2", "eval_3")
+        if name in case.eval_views
+    }
+    if not indices or not paths or not result.mjcf_xml:
+        return None, None
+    gt_by_view = _load_gt_views(case.model_copy(update={"eval_views": paths}), indices)
+    pred_by_view = render_layered_rollout(result, indices, list(paths))
+    return pred_by_view, gt_by_view
+
+
+def _tail_forecast(
+    case: MvoikCase,
+    result: LayeredRolloutResult,
+    prediction: dict[str, list[np.ndarray]],
+    truth: dict[str, list[np.ndarray]],
+) -> PrefixForecastMetrics:
+    # MVOIK-4D RGBA has no stable instance IDs. Score the two children of a bisection.
+    slots = ["child_1", "child_2"] if case.regime == PhysicalRegime.TOPOLOGICAL_SPLIT else []
+    child_count = len(set(result.split_child_ids))
+    return evaluate_prefix_tail_forecast(
+        prediction,
+        truth,
+        total_frames=case.num_frames,
+        expected_child_ids=slots,
+        predicted_child_ids=slots[:child_count],
+    )
+
+
+def _eval_dual_track_row(
+    case: MvoikCase, router: PhysicsRouter, *, prefix_only: bool, render: bool
+) -> tuple[DualTrackEvalReport, bool]:
+    started = time.perf_counter()
+    result, visible_frames = _rollout_v2(case, router, prefix_only=prefix_only)
+    track = "B" if prefix_only else "A"
+    prediction, truth, forecast = None, None, None
+    if render:
+        indices = (
+            list(range(visible_frames, case.num_frames))
+            if prefix_only
+            else sample_frame_indices(case.num_frames)
+        )
+        try:
+            prediction, truth = _dual_track_views(case, result, indices)
+        except (ImportError, RuntimeError) as exc:
+            print(f"[{case.case_id}] MuJoCo rendering unavailable: {exc}", file=sys.stderr)
+            # A failed native OpenGL initialization can abort the process on retry.
+            render = False
+        if prefix_only and prediction is not None and truth is not None:
+            forecast = _tail_forecast(case, result, prediction, truth)
+    report = assemble_dual_track_report(
+        case,
+        method_tag=f"Track {track} ({visible_frames}/{case.num_frames} frames)",
+        committed_modes=result.committed_modes,
+        recon_pred_by_view=prediction if not prefix_only else None,
+        recon_gt_by_view=truth if not prefix_only else None,
+        physics=result.diagnostics,
+        prefix_forecast=forecast,
+        meta=DualTrackRunMeta(
+            wall_time_s=time.perf_counter() - started,
+            router_tokens_used=result.router_tokens_used,
+        ),
+    )
+    return report, render
+
+
+def _cmd_eval_dual_track(
+    cases: list[MvoikCase], router: PhysicsRouter, *, render: bool = True
+) -> None:
+    reports = []
+    for case in cases:
+        for prefix_only in (False, True):
+            report, render = _eval_dual_track_row(
+                case, router, prefix_only=prefix_only, render=render
+            )
+            reports.append(report)
+    print(format_dual_track_markdown(reports))
+
+
+def _build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="real2sim-layered")
     sub = parser.add_subparsers(dest="command", required=True)
 
@@ -413,7 +546,46 @@ def main(argv: list[str] | None = None) -> None:
     p_ab.add_argument("--case", action="append", default=None)
     p_ab.add_argument("--all-cases", action="store_true", help="Run on all cases in with_gt.")
 
-    args = parser.parse_args(argv)
+    p_v2 = sub.add_parser("run-layered-v2", help="Run a layered-v2 rollout and save JSON.")
+    p_v2.add_argument("--prefix-only", action="store_true", help="Observe only the first 80%%.")
+    p_v2.add_argument("--out", type=Path, help="JSON output path.")
+    p_dual = sub.add_parser(
+        "eval-dual-track", help="Report v2 rollouts using full-video and 80%% prefix observations."
+    )
+    p_dual.add_argument(
+        "--no-render", dest="render", action="store_false", help="Skip EGL rendering."
+    )
+    for layered_parser in (p_v2, p_dual):
+        layered_parser.add_argument("--router", choices=["heuristic", "vlm"], default="heuristic")
+        selection = layered_parser.add_mutually_exclusive_group()
+        selection.add_argument(
+            "--case", action="append", help="Case ID. Repeat for multiple cases."
+        )
+        selection.add_argument("--all-cases", action="store_true", help="Run all cases in with_gt.")
+
+    return parser
+
+
+def _run_v2_command(cfg: RuntimeConfig, args: argparse.Namespace) -> None:
+    router: PhysicsRouter = (
+        ZeroShotVlmRouter(OpenAICompatVlmClient(cfg.vlm))
+        if args.router == "vlm"
+        else HeuristicColdStartRouter()
+    )
+    cases = (
+        [load_case(cfg.dataset_root, case_id) for case_id in dict.fromkeys(args.case)]
+        if args.case
+        else _select_cases(cfg, all_cases=args.all_cases)
+    )
+    if args.command == "run-layered-v2":
+        out_path = args.out or (cfg.outputs_root / "layered_v2" / "summary.json")
+        _cmd_run_layered_v2(cases, router, out_path, prefix_only=args.prefix_only)
+    else:
+        _cmd_eval_dual_track(cases, router, render=args.render)
+
+
+def main(argv: list[str] | None = None) -> None:
+    args = _build_parser().parse_args(argv)
     cfg = RuntimeConfig.from_env()
 
     if args.command == "probe-inspect":
@@ -448,6 +620,8 @@ def main(argv: list[str] | None = None) -> None:
             case_ids=args.case,
             all_cases=args.all_cases,
         )
+    elif args.command in {"run-layered-v2", "eval-dual-track"}:
+        _run_v2_command(cfg, args)
 
 
 if __name__ == "__main__":

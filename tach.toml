@@ -46,3 +46,11 @@ depends_on = [
   "real2sim_layered.eval",
   "real2sim_layered.agent",
 ]
+
+[[modules]]
+path = "real2sim_layered.train"
+depends_on = ["real2sim_layered.schemas"]
+
+[[modules]]
+path = "real2sim_layered.train_cli"
+depends_on = ["real2sim_layered.train"]

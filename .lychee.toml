@@ -1,5 +1,5 @@
-# Optional lychee link-checker configuration (from better-docs).
-# Auto-discovered by scripts/check-docs.sh at `.lychee.toml`.
+# Optional lychee link-checker configuration (from devcraft better-docs).
+# Auto-discovered by devcraft check-docs.sh at `.lychee.toml`.
 offline = true
 hidden = true
 include_verbatim = false

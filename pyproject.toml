@@ -7,7 +7,7 @@ requires-python = ">=3.11,<3.12"
 dependencies = [
     "torch>=2.7.0",
     "torchvision>=0.22.0",
-    "mujoco>=3.3.0",
+    "mujoco>=3.3.3",
     "numpy>=2.0.0",
     "scipy>=1.14.0",
     "opencv-python-headless>=4.10.0",
@@ -99,6 +99,7 @@ max-args = 8
 
 [tool.ruff.lint.per-file-ignores]
 "src/real2sim_layered/cli.py" = ["T201"]  # CLI entrypoint prints user-facing tables/status
+"src/real2sim_layered/train_cli.py" = ["T201"]  # Training CLI prints user-facing status
 "scripts/*.py" = ["T201"]  # CLI helper scripts print status output
 "tests/*.py" = ["T201"]
 

@@ -1,6 +1,6 @@
 # Agent Notes
 
-An Agent Note records a durable decision, proposal, or empirical conclusion that affects `real2sim-layered`—the rationale, alternatives rejected, consequences, and verification that code and reference docs do not carry. Mechanical checks run via [scripts/check-docs.sh](../../scripts/check-docs.sh).
+An Agent Note records a durable decision, proposal, or empirical conclusion that affects `real2sim-layered`—the rationale, alternatives rejected, consequences, and verification that code and reference docs do not carry. Mechanical checks run via `make docs` (`${DEVCRAFT_HOME:-$HOME/.local/share/devcraft}/gates/check-docs.sh`).
 
 ## Layout and naming
 

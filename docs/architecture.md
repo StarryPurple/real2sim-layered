@@ -1,47 +1,46 @@
 # Architecture Contract
 
-This document defines the repository ownership boundaries, declarative module layering, engineering invariants, and tool exclusions for `real2sim-layered`. Unified check commands live in [AGENTS.md](../AGENTS.md); research hypotheses live in [docs/theory.md](theory.md).
+The Python package lives in `src/real2sim_layered/`. See the repository checks and research formulation in [AGENTS.md](../AGENTS.md) and [theory.md](theory.md).
 
-## Ownership map
+## Module ownership and imports
 
-| Path | Owner / Responsibility | Current state |
+[tach.toml](../tach.toml) enforces the package imports below. Register new modules when they ship.
+
+| Module | Responsibility | Package imports |
 | :--- | :--- | :--- |
-| `src/real2sim_layered/schemas/` | Pure Pydantic domain contracts (`models`) and single-source config/env loader (`config`) | Operational (`tach`-checked) |
-| `src/real2sim_layered/tools/` | MVOIK-4D RGBA loader, 5-case probe manifest, OpenAI-compatible VLM client (`mvoik4d`, `vlm`), and Hunyuan3D-2mini-turbo+CoACD mesh lifter (`image_to_3d`) | Operational (`tach`-checked) |
-| `src/real2sim_layered/sim/` | MuJoCo MJCF compiler & diagnostics (`_mujoco`, `diagnostics`, `mujoco_builder`) and headless Blender 4.2 worker (`blender_builder`, `blender_worker`) | Operational (`tach`-checked) |
-| `src/real2sim_layered/eval/` | Dual-axis visual + physical evaluation and Markdown/JSON reporting (`metrics`) | Operational (`tach`-checked) |
-| `src/real2sim_layered/agent/` | Layer-1 synthesis (`layer1`), Layer-2 local physics escalation (`layer2`), Layer-3 anomaly fallback (`layer3`) | Operational (`tach`-checked) |
-| `src/real2sim_layered/cli.py` | CLI entrypoints (`probe-inspect`, `eval-smoke`, `extract-ikg`, `run-layer1`, `run-ablation`) | Operational (`tach`-checked) |
-| `scripts/` | Environment setup (`env.sh`), checks (`check_env.py`, `check-docs.sh`), dataset download (`download_mvoik4d.py`), local VLM server (`serve_vlm.py`) | Operational |
-| `rules/ast-grep/` & `sgconfig.yml` | Mechanical AST invariant rules (`no-scattered-environ`, `no-silent-except-pass`) | Operational |
-| `tests/` | Automated `pytest` verification suite | Operational |
-| `docs/` | Shipped contracts (`AGENTS.md`, `architecture.md`) and working formulation (`theory.md`) | Active |
-| `.agents/notes/` & `.agents/records/` | Durable decisions and bounded empirical study records | Active |
+| `schemas/` | `models.py` and `layered.py` own Pydantic contracts for data, topology, routing, handover, and reports. `config.py` resolves runtime settings. | None |
+| `tools/` | `mvoik4d.py` and `vlm.py` load clips and extract IKGs. `perception.py` extracts RGBA mask and optical-flow cues. `router.py` provides heuristic and zero-shot VLM routing. `image_to_3d.py` lifts Hunyuan3D meshes. | `schemas` |
+| `sim/` | `mujoco_builder.py` and `blender_builder.py` build legacy scenes. `decompose.py` bisects and decomposes meshes. `cavity.py` builds container walls. `topology_compiler.py` builds unified MuJoCo models with predeclared constraints and flex cages. `diagnostics.py` scores simulation. | `schemas` |
+| `agent/` | `layer1.py`, `layer2.py`, and `layer3.py` own the coarse baseline, local escalation, and anomaly fallback. `topology.py` compiles routing decisions. `handover.py` proposes release states. `rollout.py` runs MuJoCo with OOD abstention and compliant-rigid fallback. The rollout records handover proposals alongside simulation results. | `schemas`, `sim`, `tools` |
+| `eval/` | `metrics.py` scores the dual-axis baseline. `dual_track.py` scores supplied reconstruction and held-out forecast frames and formats reports. | `schemas`, `sim` |
+| `train/` | MuJoCo SimTrans, discrete SFT export, validity-gated GRPO utilities, and flow-matching handover prediction. | `schemas` |
+| `cli.py` | Dataset inspection, IKG extraction, legacy baselines, and v2 rollouts. | `schemas`, `tools`, `eval`, `agent` |
+| `scripts/train_vlm_sft_grpo.py` | LoRA training for the discrete router. | `agent`, `schemas`, `sim`, `train` |
+| `train_cli.py` | `gen-simtrans`, `build-sft`, and `train-flow`. | `train` |
 
-## Enforced module layering
+## Layered v2 execution
 
-[tach.toml](../tach.toml) enforces downward-only dependencies across shipped modules:
+- `run-layered-v2` writes JSON summaries of proxy-scene rollouts. `--router vlm` selects the zero-shot VLM router. The heuristic router is the default.
+- `eval-dual-track` renders compiled MJCF at canonical `eval_0`–`eval_3` viewpoints with EGL. Track A scores frames sampled across the full clip. Track B routes on the first 80% and scores every held-out frame. For split cases the missing-child penalty counts the two expected children of a bisection.
+- `eval-dual-track --no-render` skips visual scoring. If rendering fails, evaluation continues with physics metrics. The report marks unavailable scores with dashes and includes penetration, release velocity changes, and fixed-time impulse survival where available.
+- Hunyuan3D pre-bisection and bidirectional SAM2 with metric depth are described in the [architecture proposal](../.agents/notes/proposed/architecture/2026-12-04-layered-topology-handover-dual-system.md).
 
-| Layer | Responsibility | Allowed dependencies |
-| :--- | :--- | :--- |
-| `cli` | CLI entrypoints and evaluation/extraction/layered ablation orchestration | `schemas`, `tools`, `eval`, `agent` |
-| `agent` | Layer-1 synthesis (`layer1`), Layer-2 physics escalation (`layer2`), Layer-3 anomaly fallback (`layer3`) | `sim`, `tools`, `schemas` |
-| `eval` | Multi-view RGBA metrics and dual-axis physical+visual report synthesis | `schemas`, `sim` |
-| `sim` & `tools` | MuJoCo/Blender builders & diagnostics and MVOIK-4D / VLM adapters | `schemas` |
-| `schemas` | Pure Pydantic data models (`models`) and single-source configuration (`config`) | Standard library and `pydantic` only |
+## Cluster training
 
-Do not create empty placeholder subpackages ahead of real implementation. Add each module to [tach.toml](../tach.toml) in the same change that introduces it.
+- `gen-simtrans --workers` controls MuJoCo generation processes.
+- `train-flow --device auto` selects CUDA when available. `--hidden-dim`, `--num-layers`, `--steps`, `--batch-size`, `--lr`, and `--out-ckpt` configure training and checkpoint output.
+- `scripts/train_vlm_sft_grpo.py --stage sft` takes `--sft` JSONL. `--stage grpo` takes `--manifest` and `--sft-adapter`. Both stages write LoRA adapters to `--out` and require Transformers and PEFT.
+- The trainer consumes text dynamic cues. GRPO compares final MuJoCo body positions with a synthetic reference rollout using proxy volume IoU. `--dry-run` exercises SFT and GRPO updates on CPU with synthetic candidate groups.
 
-## Golden principles and domain invariants
+## Runtime invariants
 
-1. **Deterministic runtime activation**: GPU PyTorch, headless MuJoCo (`MUJOCO_GL=egl`), bundled Blender 4.2 (`tools/blender-4.2.9-linux-x64` plus `tools/syslibs`), and upstream Hunyuan3D-2 sources (`tools/Hunyuan3D-2`, shimmed for `transformers` v5) are activated through `source scripts/env.sh`. Never hardcode machine-local paths inside `src/real2sim_layered/`.
-2. **Single-source configuration and secrets**: load API keys, `.env`, proxy overrides, and external binary paths through `real2sim_layered.schemas.config` (`.env*` is gitignored); `ast-grep` bans scattered `os.environ`/`os.getenv` calls across `src/real2sim_layered/`.
-3. **Explicit edge contracts**: validate external inputs (VLM outputs, dataset manifests, simulation parameters) once at module boundaries via Pydantic schemas. `ast-grep` bans silent `except ...: pass` swallowing.
-4. **Suppression hygiene**: every `# noqa`, `# pyright: ignore`, or `# shellcheck disable=` directive must include a concrete inline reason; eliminate root causes before adding suppressions (`ruff` `RUF100` enforces zero stale suppressions).
-5. **Reproducible artifact separation**: keep datasets (`data/`), model caches (`cache/`), bundled binaries (`tools/`), temporary scratch (`tmp/`, `.agents/scratch/`), and experiment runs (`outputs/`) outside git tracking.
+1. **Deterministic runtime activation**. GPU PyTorch, headless MuJoCo (`MUJOCO_GL=egl`), bundled Blender 4.2 (`tools/blender-4.2.9-linux-x64` plus `tools/syslibs`), and upstream Hunyuan3D-2 sources (`tools/Hunyuan3D-2`, shimmed for `transformers` v5) are activated through `source scripts/env.sh`. Never hardcode machine-local paths inside `src/real2sim_layered/`.
+2. `schemas/config.py` resolves bindings from `.better-env/profiles/` and loads environment and dotenv settings. [env-contract.toml](../env-contract.toml) declares local resources. `ast-grep` bans scattered environment reads.
+3. Validate external inputs (VLM outputs, dataset manifests, simulation parameters) once at module boundaries via Pydantic schemas. `ast-grep` bans silent `except ...: pass` swallowing.
+4. Give each `# noqa`, `# pyright: ignore`, or `# shellcheck disable=` directive a concrete inline reason. Eliminate root causes before adding suppressions (`ruff` `RUF100` enforces zero stale suppressions).
+5. Keep `.venv/`, datasets (`data/`), model caches (`cache/`), bundled binaries (`tools/`), temporary scratch (`tmp/`, `.agents/scratch/`), local env profiles (`.better-env/`), and experiment runs (`outputs/`) outside git tracking.
 
-## Exclusions and vendored files
+## Exclusions and external harness gates
 
-- **Gitignored local directories**: `.venv/`, `cache/`, `tools/`, `data/`, `outputs/`, `tmp/`, `.agents/scratch/`.
-- **Blender embedded runtime**: `src/real2sim_layered/sim/blender_worker.py` executes inside Blender 4.2's embedded Python (`bpy`/`mathutils`), so `pyright`, `tach`, `vulture`, and `deptry` exclude it while `ruff` formats and lints it.
-- **Vendored upstream gate**: `scripts/check-docs.sh` is copied verbatim from `better-docs` (`kit_version=0.1.0`) and is excluded from local `shfmt`/`shellcheck` edits so upstream upgrades stay clean.
+- **Blender embedded runtime**. `src/real2sim_layered/sim/blender_worker.py` executes inside Blender 4.2's embedded Python (`bpy`/`mathutils`), so `pyright`, `tach`, `vulture`, and `deptry` exclude it while `ruff` formats and lints it.
+- The docs, Bash, and env-contract gates come from `StarryPurple/devcraft`. They are pinned at `81bb0e7` in [.pre-commit-config.yaml](../.pre-commit-config.yaml). The [Makefile](../Makefile) uses `${DEVCRAFT_HOME:-$HOME/.local/share/devcraft}/gates/`. On offline clusters, stage that pinned checkout and export `DEVCRAFT_HOME`.
