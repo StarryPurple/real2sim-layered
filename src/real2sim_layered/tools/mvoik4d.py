@@ -15,7 +15,7 @@ from real2sim_layered.schemas import MvoikCase, PhysicalRegime, ProbeCaseSpec, P
 _ANONYMIZED_TOKEN_RE = re.compile(r"^clip_[0-9a-fA-F]{4,}$")
 
 DEFAULT_PROBE_MANIFEST = ProbeManifest(
-    name="mvoik4d_with_gt_probe_v1",
+    name="mvoik4d_with_gt_probe",
     split="with_gt",
     cases=[
         ProbeCaseSpec(

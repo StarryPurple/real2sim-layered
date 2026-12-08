@@ -58,7 +58,7 @@ role = "asset"
 required = false
 sensitive = false
 consumer_key = "BLENDER_BIN"
-description = "Headless Blender 4.2 executable for procedural_blender and SimTrans rendering"
+description = "Headless Blender 4.2 executable for optional Blender physics and rendering"
 
 [env.resources.hunyuan3d_dir]
 type = "directory"
@@ -66,7 +66,7 @@ role = "model"
 required = false
 sensitive = false
 consumer_key = "HUNYUAN3D_DIR"
-description = "Local Hunyuan3D-2 checkout used by image_to_3d_sim mesh lifting"
+description = "Local Hunyuan3D-2 checkout used by the Hunyuan3DAssetLifter plugin"
 upstream = "https://github.com/Tencent/Hunyuan3D-2"
 
 [env.resources.vlm_base_url]

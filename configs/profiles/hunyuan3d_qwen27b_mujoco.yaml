@@ -1,0 +1,13 @@
+profile_name: hunyuan3d_qwen27b_mujoco
+mask_tracker: alpha_cc
+depth_camera: canonical_floor
+asset_lifter: hunyuan3d_2
+part_decomposer: passthrough
+reasoner:
+  plugin_id: vlm_factorized
+  model_id: Qwen/Qwen3.5-27B
+  max_refinement_rounds: 2
+physics_backend: mujoco
+visual_renderer: mujoco_egl
+allow_plugin_shift: false
+on_unsupported_capability: abstain_ood

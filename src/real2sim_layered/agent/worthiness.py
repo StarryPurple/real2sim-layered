@@ -1,0 +1,67 @@
+"""Deterministic eligibility and counterfactual-gain decisions."""
+
+from __future__ import annotations
+
+import math
+from typing import TypedDict, Unpack
+
+from real2sim_layered.schemas.ir import ActivationMode, EntitySpec, ForcingKind, WorthinessVerdict
+
+
+class _FrameInterval(TypedDict, total=False):
+    start_frame: int
+    end_frame: int
+
+
+def evaluate_entity_worthiness(
+    entity: EntitySpec,
+    *,
+    n1_reachable: bool,
+    has_physical_trigger: bool,
+    kinematic_loss: float,
+    physics_loss: float,
+    threshold_delta: float = 0.02,
+    physically_consistent: bool = True,
+    **interval: Unpack[_FrameInterval],
+) -> WorthinessVerdict:
+    """Apply reachability, externally driven, feasibility and strict gain gates in order."""
+    if unknown := set(interval) - {"start_frame", "end_frame"}:
+        raise TypeError(f"Unexpected interval arguments: {sorted(unknown)!r}")
+    if not all(
+        math.isfinite(value) and value >= 0
+        for value in (kinematic_loss, physics_loss, threshold_delta)
+    ):
+        raise ValueError("losses and threshold_delta must be finite and nonnegative")
+    start_frame, end_frame = interval.get("start_frame", 0), interval.get("end_frame", 1)
+    if end_frame < start_frame:
+        raise ValueError("end_frame must be greater than or equal to start_frame")
+    driven = entity.is_kinematic_carrier or (
+        entity.forcing in {ForcingKind.AGENT_GRASP, ForcingKind.TOOL_MEDIATED}
+        and not has_physical_trigger
+    )
+    delta = kinematic_loss - physics_loss
+    if not n1_reachable:
+        mode, reason = ActivationMode.L0_OOD, "Outside the selected backend's capability domain"
+    elif driven:
+        mode, reason = ActivationMode.L1_DRIVEN, "Dynamical coordinates remain externally driven"
+    elif not physically_consistent:
+        mode, reason = ActivationMode.L0_INFEASIBLE, "Physical consistency or clearance failed"
+    elif delta > threshold_delta:
+        mode, reason = ActivationMode.L3_AUTONOMOUS, "Counterfactual gain exceeds threshold"
+    else:
+        mode, reason = ActivationMode.L0_LOW_GAIN, "Counterfactual gain does not exceed threshold"
+    return WorthinessVerdict(
+        entity_id=entity.entity_id,
+        start_frame=start_frame,
+        end_frame=end_frame,
+        observability=entity.observability,
+        n1_reachable=n1_reachable,
+        n2_active_dof=not driven,
+        n3_physical_trigger=has_physical_trigger,
+        kinematic_loss=kinematic_loss,
+        physics_loss=physics_loss,
+        delta_phys=delta,
+        threshold_delta=threshold_delta,
+        committed_mode=mode,
+        reason=reason,
+    )

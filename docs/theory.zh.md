@@ -1,78 +1,124 @@
 # 理论架构
 
-状态：演进中的工作理论（分层规范见 [docs/AGENTS.md](AGENTS.md)；现役代码与 [docs/architecture.zh.md](architecture.zh.md) 定义 `HEAD` 实际实现）。
+状态：演进中的工作理论（分层规范见 [docs/AGENTS.md](AGENTS.md)；现役实现见 [docs/architecture.zh.md](architecture.zh.md)；中英双语 Typst 论文理论稿位于 [paper/theory.typ](../paper/theory.typ) 与 [paper/theory.zh.typ](../paper/theory.zh.typ)）。
 
-## 问题定义
+## 1. 问题定义
 
-给定一段观测动态多物体交互的单目 RGBA 视频 `V = {I_1, ..., I_T}`，重建一个可执行、可施加外力扰动且具物理一致性的 4D 混合仿真场景 `S = (G_ir, A, Theta, X_{1:T}, M_{1:T})`。其中 `G_ir` 表示引擎无关的**因子化多视角物理场景图**（`FactorizedSceneIR`，覆盖实体与力学部件），`A` 表示解耦的渲染与碰撞资产（含预剖分子体、雕刻空腔壳体与粗连续体笼），`Theta` 表示离散材料档位与校准后的物理参数，`X_{1:T}` 表示连续状态轨迹，`M_{1:T}` 表示逐实体、逐区间的执行模式。核心零样本评测锚定 **MVOIK-4D**（`with_gt`，`n = 30` 场景）。
+给定一段观测动态多物体交互的单目 RGBA 视频 $V = \{I_1, \dots, I_T\}$（在时刻 $t$ 仅允许读取因果前缀 $V_{1:t}$），目标是重建一个可执行、可施加外力扰动且具物理一致性的 4D 混合仿真场景：
 
-现有单目 4D 范式在复杂多物体交互上存在三处结构性缺口：
+$$
+\mathcal{S} = \bigl(\mathcal{G}_{\mathrm{IR}},\, \mathcal{A},\, \Theta,\, X_{1:T},\, M_{1:T}\bigr),
+$$
 
-- **纯视觉 4D 表征**（`HAT-4D`、`Topo-4DGS`）拟合观测外观与轨迹，但缺乏运动方程、接触力与自主前滚能力；在未来预测（`80%` 前缀截断）与外力扰动下崩坏，且 `HAT-4D` 脱离人工纠错（`HIF=0`）后显著退化。
-- **静态刚体 Real2Sim 管线**（`OVOW`、全程全局刚体仿真）隐含单一刚体、拓扑不变与无条件开物理假设；遇到拓扑分裂容易碰撞发散，将柔性附件（如背包背带）强行刚体化，并在封闭包含场景中死锁。
-- **单次前向 VLM 与单物理场估计器**（`PhysVerse`、零样本 VLM）要么难以处理离散拓扑与包含事件，要么在被迫落入互斥分类标签时表现出严重盲目自信（本地 `Qwen3.5-4B` 探针在错判样本上置信度仍达 `0.95`）。
+其中 $\mathcal{G}_{\mathrm{IR}}$ 为引擎无关的**因子化多视角物理场景图**（`FactorizedSceneIR`），$\mathcal{A}$ 为解耦的外观与碰撞资产（含预剖分子体、内部雕刻空腔壳体与粗连续体笼），$\Theta$ 为离散材料档位与校准物理参数，$X_{1:T}$ 为连续状态轨迹，$M_{1:T}$ 为逐实体、逐区间的执行模式。核心零样本评测锚定 **MVOIK-4D**（`with_gt`，$n = 30$ 场景）。
 
-## 双平面正交表征与多视角粒度
+现有单目 4D 范式在复合多物体交互上存在三类结构性失效：
 
-真实交互是正交物理属性的交叉乘积而非互斥类别，且同一物理装配体在不同物理视角下具有不同粒度。每个对象在两个严格分离的平面上建模为 **Entity -> Part** 双层结构：
+- **纯视觉 4D 表征**（`HAT-4D`、`Topo-4DGS`）只拟合观测外观而缺乏运动方程、接触力与自主前滚能力；在 $80\%$ 前缀截断续演、外力扰动及脱离人工纠错（`HIF=0`）时显著退化。
+- **静态刚体 Real2Sim 管线**（`OVOW`、全局刚体仿真）隐含单一刚体、拓扑不变与无条件开物理假设；遇到拓扑裂解易发散，将柔性子部件（如背包背带）强行刚体化，并在封闭空腔中死锁。
+- **单次前向 VLM 与单物理场估计器**（`PhysVerse`、盲测零样本 VLM）难以捕捉离散拓扑/包含事件，且在被迫落入互斥单标签时表现出严重盲目自信（本地 `Qwen3.5-4B` 探针在错判样本上置信度仍达 $0.95$）。
+
+## 2. 双平面正交 Entity/Part 场景中间表征
+
+### 定义 1（因子化多视角场景图）
+
+真实物理交互是正交物理属性的交叉乘积，且同一物理装配体在不同物理视角下具有不同自然粒度。我们将场景表示为 **Entity $\to$ Part** 双层结构 $\mathcal{G}_{\mathrm{IR}} = (\mathcal{E}, \mathcal{P}, \mathcal{C}_{\mathrm{IR}}, \mathcal{W})$，含实体集 $\mathcal{E} = \{e_1, \dots, e_N\}$、不交部件划分 $\mathcal{P} = \bigsqcup_{i=1}^{N} \mathcal{P}(e_i)$、力学约束集 $\mathcal{C}_{\mathrm{IR}}$ 与交接窗口集 $\mathcal{W}$，并在两个严格分离的平面上因子化：
 
 | 平面 | 轴 | 默认粒度 | 正交取值域 |
 | :--- | :--- | :--- | :--- |
-| **平面 I（物理本体）** | **1. 拓扑与连通** | Entity 及跨实体边 | `intact`、`detachable_coupling`、`fission_split`、`articulated_joint`、`merging_adhesion` |
-| **平面 I（物理本体）** | **2. 本构力学** | Part（同实体内可异质） | `rigid`、`elastic_solid`、`flexible_1d_2d`、`plastic_or_fracture`、`fluid_or_multiphysics` |
-| **平面 I（物理本体）** | **3. 接触与界面** | Part 及内部边 | `convex_hull`、`hollow_cavity`（`H_cav`）、`boundary_attachment`、`friction_support` |
-| **平面 I（物理本体）** | **4. 驱动与施动者** | Entity × 区间 | `autonomous`、`agent_grasp`、`tool_mediated`、`self_actuated` |
-| **平面 II（观测与控制）** | **5. 视觉可观测度** | Entity × 区间 | `fully_visible`、`contact_occluded`、`enclosed_unobserved` |
-| **平面 II（观测与控制）** | **派生激活态（`M_k`）** | Entity × 区间 | 由平面 I + 平面 II + 后端能力推导：`L0`（`OOD` / `Low-Gain` / `Infeasible`）、`L1`、`L2`、`L3` |
+| **平面 I（物理本体）** | **拓扑与连通**（$\tau_i$） | Entity 及跨实体边 | $\{\text{intact}, \text{detachable\_coupling}, \text{fission\_split}, \text{articulated\_joint}, \text{merging\_adhesion}\}$ |
+| **平面 I（物理本体）** | **本构力学**（$\kappa_{i,j}$） | Part $p_{i,j} \in \mathcal{P}(e_i)$ | $\{\text{rigid}, \text{elastic\_solid}, \text{flexible\_1d\_2d}, \text{plastic\_or\_fracture}, \text{fluid\_or\_multiphysics}\}$ |
+| **平面 I（物理本体）** | **接触与界面**（$\eta_{i,j}$） | Part 及内部边 | $\{\text{convex\_hull}, \text{hollow\_cavity}, \text{boundary\_attachment}, \text{friction\_support}\}$ |
+| **平面 I（物理本体）** | **驱动与施动者**（$f_i(t)$） | Entity $\times$ 区间 | $\{\text{autonomous}, \text{agent\_grasp}, \text{tool\_mediated}, \text{self\_actuated}\}$ |
+| **平面 II（观测认知）** | **视觉可观测度**（$o_i(t)$） | Entity $\times$ 区间 | $\{\text{fully\_visible}, \text{contact\_occluded}, \text{enclosed\_unobserved}\}$ |
+| **平面 II（控制决策）** | **派生激活态**（$M_i(t)$） | Entity $\times$ 区间 | 派生值：$\{\mathrm{L0}_{\mathrm{OOD}}, \mathrm{L0}_{\mathrm{LG}}, \mathrm{L0}_{\mathrm{INF}}, \mathrm{L1}, \mathrm{L2}, \mathrm{L3}\}$ |
 
-以卡皮巴拉摘下绿龟背包（`bag_detach`）为例：在拓扑视角下，背包是**单一可分离实体**（与卡皮巴拉存在 `detachable_coupling`，内部部件永不断裂）；在形变本构视角下，同一背包拆为刚性/高刚度 `shell_body` 与两条 `flexible_1d_2d` 背带部件，并由持久 `boundary_attachment` 约束固结。数据集自带的 `PhysicalRegime` 仅作外部评测分组标签，退出内部路由表征。
+以异质刚柔解脱（`bag_detach`）为例：背包实体 $e_{\mathrm{bag}}$ 在拓扑视角 $\tau$ 下是**单一可分离实体**（与载体间为 `detachable_coupling`，内部永不断裂），在形变本构视角 $\kappa$ 下则拆为刚性/高刚度 `shell_body` 与 `flexible_1d_2d` 背带部件，并由持久 `boundary_attachment` 约束固结。数据集自带的 `PhysicalRegime` 仅作外部评测分层标签，退出内部路由表征。
 
-### 引擎无关力学原语（`FactorizedSceneIR`）
+### 定义 2（引擎无关力学原语与能力降阶）
 
-`FactorizedSceneIR` 仅使用经典力学与连续介质力学标准原语表达约束，杜绝特定仿真器方言，再经显式能力协商降维编译至目标求解器：
+$\mathcal{C}_{\mathrm{IR}}$ 中每条约束均采用经典力学与连续介质力学原语，杜绝特定仿真器方言：
 
-- **`bilateral_coupling`**：两独立实体间的 6-DoF 双向固连约束 `g(q_A, q_B) = 0`，带显式释放时刻 `t_rel`。
-- **`cohesive_interface`**：预剖分母体切面两侧的内聚界面，在裂解触发前绑定水密子体。
-- **`boundary_attachment`**：同实体内部将柔性部件边界节点持久固结到刚性/高刚度部件参考系的锚定约束。
-- **`revolute_joint` / `prismatic_joint`**：带限幅的 1-DoF 转动副与移动副。
-- **`pairwise_contact_exclusion`**：分离净空窗口内仅针对分离部件对的瞬时接触屏蔽，保留地面与其他接触。
-- **`hollow_shell_collider`（`H_cav`）**：保留外壁推动能力的内部雕刻多壁面空腔碰撞壳。
+$$
+\begin{aligned}
+\text{\texttt{bilateral\_coupling}}: &\quad g(q_A, q_B) = \mathbf{0} \in \mathbb{R}^6 \quad (t < t_{\mathrm{rel}}), \\
+\text{\texttt{cohesive\_interface}}: &\quad g_{\mathrm{coh}}(q_{p_1}, q_{p_2}) = \mathbf{0} \quad (t < t_{\mathrm{fis}}), \\
+\text{\texttt{boundary\_attachment}}: &\quad \mathbf{x}_v(t) = R_A(t)\,\bar{\mathbf{x}}_v + \mathbf{p}_A(t), \quad \forall v \in \mathcal{V}_{\mathrm{pin}}, \\
+\text{\texttt{revolute/prismatic\_joint}}: &\quad q_J \in [q_{\min}, q_{\max}] \text{ along axis } \hat{\mathbf{a}}, \\
+\text{\texttt{pairwise\_contact\_exclusion}}: &\quad \mathcal{M}_{\mathrm{excl}}(t) \ni (p_A, p_B) \text{ for } t \in W_k, \\
+\text{\texttt{hollow\_shell\_collider}}\ (\mathcal{H}_{\mathrm{cav}}): &\quad \Omega_{\mathrm{shell}} = \Omega_{\mathrm{outer}} \setminus \Omega_{\mathrm{inner}}.
+\end{aligned}
+$$
 
-## 行为决策逻辑与三大核心机制
+物理后端 $\mathcal{B}$ 显式声明能力集 $(\mathcal{K}_{\mathcal{B}}, \mathcal{U}_{\mathcal{B}})$。降阶编译 $\mathcal{L}_{\mathcal{B}}: \mathcal{G}_{\mathrm{IR}} \to \mathcal{S}_{\mathcal{B}}$ 当且仅当 $\mathcal{K}(\mathcal{G}_{\mathrm{IR}}) \subseteq \mathcal{K}_{\mathcal{B}}$ 且 $\mathcal{U}(\mathcal{G}_{\mathrm{IR}}) \subseteq \mathcal{U}_{\mathcal{B}}$ 时执行；超域实体要么快速失败，要么显式弃权至 $\mathrm{L0}_{\mathrm{OOD}}$。
 
-每个实体严格在因果前缀观测 `V_{1:t}` 上遵循五阶段有界决策状态机：
+## 3. 因果五阶段行为决策状态机
 
-1. **资格门控（`N1–N3`）**：
-   - **N1（求解器物理域可达）**：本构位于目标求解器声明的能力集合内（如固体/薄壳力学）；不支持的连续介质/多物理机制直接退出为 `L0 (OOD)`。
-   - **N2（活跃动力学自由度）**：相关刚体、铰接或弹性自由度未被外部载体完全锁定；受控期留在 `L1 (Externally Driven)` 并持续监测释放、裂解或遮挡触发。
-   - **N3（可观测物理触发）**：释放、裂解起始、受压形变或无刚体推开位移的反常遮挡触发 Stage 3 正交编译。
-2. **交接奇点桥接（`L2: Phi_bridge`，作用于空白窗 `W_k = [t_k^-, t_k^+]`）**：
-   - *可观测度加权的 1-D 相机射线与深度投影*：沿 `p_i(lambda_i) = c_cam + lambda_i r_i` 联合输入视角轮廓与度量深度校准位姿，对 `contact_occluded` 帧自动降权。
-   - *部件一致的速度去尖峰*：结合释放前运动与刚体杠杆臂速度（`omega x r`）估计初速，并在卸载期保持柔性部件节点速度连续。
-   - *超时有界净空门控*：独立于屏蔽接触评估符号距离 `phi_AB(q_t) >= epsilon(r_cam)`；通过则将校准态 `(q, v)` 注入自主仿真，超时或发散则显式退出为 `L0 (Infeasible)`。
-3. **遮挡感知反事实校验（`Delta_phys`）与诊断闭环修正**：
-   - 在匹配初态与时域上计算 `Delta_phys(I_k) = L_kin(I_k) - L_phys(I_k)`（阈值 `delta` 在开发集冻结）。可见段比对输入视角轮廓与接触残差；`enclosed_unobserved` 段改用物理可行性先验（无穿模、支撑守恒）与重出视野一致性（前缀轨道严格因果）。
-   - **仿真器验证迭代纠错器**：将穿模、悬浮、交接速度跳变、空腔碰撞冲突与求解器告警等结构化诊断回传推理器，在最多 `K = 2–3` 轮内定向修订正交轴、切换 `H_cav`、调整部件柔性或升级为 `L0 (Infeasible)`。
-   - 物理一致且 `Delta_phys > delta` 时正式提交 `L3 (Autonomous Physics)`，否则退出为 `L0 (Low-Gain)`。
+每个实体严格在因果前缀观测 $V_{1:t}$ 上执行有界五阶段闭环：
 
-## 核心假设与可证伪命题
+1. **Stage 1（前缀感知与多视角部件分解）**：冻结的 $0.3\text{B}\text{--}4\text{B}$ 专用感知与 3D 引擎（`SAM2`/`SAM3`、`MoGe`、`SAM 3D Objects` 或 `Hunyuan3D-2` + `PartField`）从 $V_{1:t}$ 提取掩码、轨迹、度量深度、3D 资产 $\mathcal{A}$ 与 Entity/Part 图。
+2. **Stage 2（资格门控 $\mathrm{N1}\text{--}\mathrm{N3}$）**：
+   - $\mathrm{N1}(e_i) \iff \forall p \in \mathcal{P}(e_i),\ \kappa_p \in \mathcal{K}_{\mathcal{B}}$；不满足则直接退出为 $\mathrm{L0}_{\mathrm{OOD}}$。
+   - $\mathrm{N2}(e_i, t) \iff \neg\mathrm{carrier}(e_i) \land \bigl(f_i(t) \notin \{\text{agent\_grasp}, \text{tool\_mediated}\} \lor \mathrm{N3}(e_i, t)\bigr)$；受控区间留在 $\mathrm{L1}$。
+   - $\mathrm{N3}(e_i, t)$ 在释放、裂解起始、受压形变或无刚体推开位移的反常遮挡时触发。
+3. **Stage 3（正交 IR 编译与后端降阶）**：免训练零样本 VLM 推理器实例化 $\mathcal{G}_{\mathrm{IR}}^{(0)}$，并经 $\mathcal{L}_{\mathcal{B}}$ 降阶编译。
+4. **Stage 4（交接奇点桥接 $\mathrm{L2}: \Phi_{\mathrm{bridge}}$ 与竞争式空腔雕刻 $\mathcal{H}_{\mathrm{cav}}$）**：
+   - *可观测度加权的 1-D 相机射线深度校准*（作用于空白窗 $W_k = [t_k^-, t_k^+]$）：
 
-- **A1（因子化表达充分性）**：双平面正交轴与双层 Entity/Part 力学原语无需中途重剖分即可表达解脱、裂解、包含、铰接与异质刚柔交互 —— *证伪条件*：在有效部件几何下复合场景仍死锁或崩坏。
-- **A2（交接盆地可控性）**：可观测度加权的 `Phi_bridge`（含 `omega x r` 去尖峰与状态回写）能将切换稳定送入求解盆地 —— *证伪条件*：相对直接切换未能降低速度跳变或损害留出视角精度。
-- **A3（诊断闭环消歧有效性）**：结构化物理诊断可在 `K <= 3` 轮内纠正单次 VLM 盲目自信与遮挡/材料歧义 —— *证伪条件*：迭代修正相对 `K = 0` 未提升物理一致性或留出 IoU。
-- **H1（统一 Real2Sim 收益）**：面向不连续性的因子化 Real2Sim 在全片重建与 `80%` 前缀预测上优于 `HAT-4D (HIF=0)`、`OVOW (+ physics)` 与全局刚体仿真 *（待验证假设）*。
-- **H2（正交多视角表征增益）**：因子化 Entity/Part 表征在复合刚柔与拓扑交互上优于单维互斥五选一路由 *（待验证假设）*。
-- **H3（行为闭环组件必要性）**：移除 `Phi_bridge`、`H_cav`、Worthiness 门控或诊断闭环（`K = 0` vs `1` vs `2–3`）均会导致交接稳定性、物理有效性与续演精度下降 *（待验证假设）*。
+$$
+\mathbf{p}_i(\lambda) = \mathbf{c}_{\mathrm{cam}} + \lambda \mathbf{r}_i, \qquad
+\lambda^\star = \arg\max_{\lambda \in \Lambda_{\mathrm{feas}}} \Bigl[ w(o_i)\,\mathrm{IoU}_{\mathrm{in}}(\mathbf{p}_i(\lambda)) + \bigl(1 - w(o_i)\bigr)\,S_{\mathrm{contact}}(\mathbf{p}_i(\lambda)) \Bigr],
+$$
 
-## 范围边界与实验协议
+   其中 $w(\text{fully\_visible}) = 1.0$、$w(\text{contact\_occluded}) = 0.35$、$w(\text{enclosed\_unobserved}) = 0.0$。
+   - *部件一致的速度去尖峰与刚体杠杆臂补偿*：
 
-- **范围边界**：聚焦单目视频可执行 4D Real2Sim，覆盖刚体、铰接、预剖分裂解、异质刚柔可解脱装配体与体积/薄壳弹性。当前后端能力矩阵未覆盖的多物理机制（如燃烧、流体）显式路由至 `L0 (OOD)`。推理全程剥离样本名、真值机制标签与评测视角。
-- **防泄漏双轨评测**：基于 `data/MVOIK-4D/with_gt/`（`n = 30` 场景；快速一致性门禁覆盖刚体坠落、杯盖包含、苹果切分、弹性压球、异质 `bag_detach` 与 OOD 弃权 6 个具名夹具）：
-  1. *Track A（`100%` 全片重建）*：跨视角 `eval_0..eval_3` 的 `IoU`/`PSNR`/`LPIPS`、尺度归一化最大穿模、悬浮率、交接速度跳变（`m/s`）、定时外力冲量存活率，以及 `L0` 三态（`OOD` / `Low-Gain` / `Infeasible`）透明记账。
-  2. *Track B（`80%` 前缀遮尾续演）*：感知、路由、空腔雕刻与闭环修正严格仅消费 `[1, 0.8T]`，经尾帧破坏不变性回归测试锁定零泄漏；在同步留出尾帧上按固定血统匹配评分并计入缺块惩罚。
-- **对照实验轴**：(1) 外部基线（`HAT-4D (HIF=0)`、`OVOW + physics`、全局刚体）；(2) 表征消融（单维互斥五选一 vs 正交 Entity/Part）；(3) 行为机制消融（去除 `Phi_bridge`、`H_cav`、Worthiness 门控，以及诊断轮数 `K = 0, 1, 2–3`）。
+$$
+\hat{\mathbf{v}}_i = \operatorname{median}_{s \in \mathcal{W}_{\mathrm{pre}}} \frac{\mathbf{p}_i(s + \Delta t) - \mathbf{p}_i(s)}{\Delta t} + \boldsymbol{\omega}_{\mathrm{carrier}} \times \mathbf{r}_{\mathrm{lever}}.
+$$
 
-## 证据与修订轨迹
+   - *超时有界净空门控与事务式状态回写*：在 $(p_A, p_B) \in \mathcal{M}_{\mathrm{excl}}$ 屏蔽下验证 $\phi_{AB}(q_t) \ge \epsilon(r_{\mathrm{cam}})$ 于 $\Delta n \le N_{\max}$ 步内达标；通过则经 `inject_state` 写回 $(q^\star, \dot{q}^\star)$，超时或失稳则回滚快照并退出为 $\mathrm{L0}_{\mathrm{INF}}$。
+   - *竞争式 $\mathcal{H}_{\mathrm{cav}}$*：当出现无刚体推开位移的 `contact_occluded` / `enclosed_unobserved` 反常遮挡时，`hollow_shell_collider` 与 `convex_hull` 在前缀容纳诊断上直接竞争。
+5. **Stage 5（遮挡感知反事实校验 $\Delta_{\mathrm{phys}}$ 与有界诊断闭环）**：
+   - 在匹配初态与时域 $I_k$ 上比较运动学回放与自主物理前滚：
 
-- **实证记录**：基准实验记录位于 [.agents/records/](../.agents/records/README.zh.md)。
-- **决策与证伪笔记**：活跃提案与结论笔记位于 [.agents/notes/](../.agents/notes/README.zh.md)。
+$$
+\Delta_{\mathrm{phys}}(I_k) = \mathcal{L}_{\mathrm{kin}}(I_k) - \mathcal{L}_{\mathrm{phys}}(I_k).
+$$
+
+   可见区间评估输入视角轮廓与接触残差；`enclosed_unobserved` 区间改用物理可行性先验（无穿模、支撑守恒）与因果重出视野一致性。
+   - *仿真器验证迭代纠错器*（$r = 0, \dots, K$，$K \in \{2, 3\}$）：
+
+$$
+\mathcal{G}_{\mathrm{IR}}^{(r+1)} = \mathcal{R}_{\mathrm{VLM}}\!\Bigl(\mathcal{G}_{\mathrm{IR}}^{(r)},\, \mathbf{d}\bigl(\mathcal{L}_{\mathcal{B}}(\mathcal{G}_{\mathrm{IR}}^{(r)})\bigr)\Bigr),
+$$
+
+   一旦一致性谓词 $\Psi(\mathbf{d}) = 1$（穿模、悬浮率、交接速度跳变在阈值内，无空腔冲突且无求解器告警）即终止。最终模式提交规则：
+
+$$
+M_i(I_k) = \begin{cases}
+\mathrm{L3} & \text{if } \Psi(\mathbf{d}^{(r^\star)}) = 1 \text{ and } \Delta_{\mathrm{phys}}(I_k) > \delta, \\
+\mathrm{L0}_{\mathrm{LG}} & \text{if } \Psi(\mathbf{d}^{(r^\star)}) = 1 \text{ and } \Delta_{\mathrm{phys}}(I_k) \le \delta, \\
+\mathrm{L0}_{\mathrm{INF}} & \text{if } \Psi(\mathbf{d}^{(K)}) = 0 \text{ or clearance fails.}
+\end{cases}
+$$
+
+## 4. 模型规模非对称性与免训练验证优先
+
+- **专用感知与 3D/部件主干（$0.3\text{B}\text{--}4\text{B}$，冻结）**：`SAM2`、`MoGe`、`SAM 3D Objects` / `Hunyuan3D-2` 与 `PartField` 天然落在 $0.3\text{B}\text{--}4\text{B}$ 区间（与 $\pi_{0.5}$ 等专任务预训练具身策略同量级），承担密集跟踪与单图 3D 前馈几何重建。
+- **开放世界物理推理与诊断纠错器（主力 $\ge 27\text{B}$，附 $4\text{B} / 9\text{B} / 27\text{B}$ 尺度曲线）**：离线按场景因子化不受 $50\text{ Hz}$ 真机硬实时限制，且盲测 $4\text{B}$ 零样本已证伪。主实验采用免微调 `Qwen3.5-27B`，并同步测绘 $4\text{B} / 9\text{B} / 27\text{B}$ 曲线以检验 $K \in \{2, 3\}$ 物理诊断能否救回小模型误判。
+- **证伪前不引入快层动力学神经网络训练**：解析式 $\Phi_{\mathrm{bridge}}$ 与显式仿真器方程替代快层流匹配网络；仅在 $\mathbf{H1}\text{--}\mathbf{H3}$ 零样本通过后，才将闭环验证轨迹蒸馏至 $4\text{B}\text{--}9\text{B}$ 作为可选加速后续。
+
+## 5. 可证伪假设与防泄漏实验协议
+
+- **A1（因子化表达充分性）**：双平面正交轴与 Entity/Part 原语无需中途重剖分即可表达解脱、裂解、包含、铰接与异质刚柔运动 —— *证伪条件*：在有效部件几何下复合场景仍发散或死锁。
+- **A2（交接盆地可控性）**：可观测度加权 $\Phi_{\mathrm{bridge}}$（含 $\boldsymbol{\omega}\times\mathbf{r}$ 去尖峰与状态回写）将切换送入求解稳定盆地 —— *证伪条件*：相对直接切换未降低速度跳变或损害留出视角 IoU。
+- **A3（诊断闭环消歧有效性）**：结构化物理诊断在 $K \le 3$ 轮内纠正单次 VLM 盲目自信 —— *证伪条件*：相对 $K = 0$ 未提升物理一致性或留出 IoU。
+- **H1–H3 *（待验证假设）***：（$\mathbf{H1}$）双轨全面优于 `HAT-4D (HIF=0)`、`OVOW + physics` 与全局刚体；（$\mathbf{H2}$）正交 Entity/Part 在复合交互上优于单维五选一路由；（$\mathbf{H3}$）移除 $\Phi_{\mathrm{bridge}}$、$\mathcal{H}_{\mathrm{cav}}$、Worthiness 门控或 $K \in \{0, 1, 2\text{--}3\}$ 均导致稳定性与续演退化。
+- **防泄漏双轨评测（`MVOIK-4D/with_gt`，$n = 30$；6 具名夹具快速门禁）**：*Track A（$100\%$ 全片重建）*报告留出视角 `eval_0..eval_3` 的 IoU/PSNR/LPIPS、归一化最大穿模、悬浮率、交接速度跳变、冲量存活率与 $\mathrm{L0}$ 三态记账；*Track B（$80\%$ 前缀续演）*将全部推理严格限定于 $V_{1:0.8T}$（由尾帧破坏不变性测试锁定），按固定血统匹配与缺块惩罚评分。推理全程剥离样本名、真值机制标签与留出视角。
+
+## 6. 证据与修订轨迹
+
+- **实证记录**：[.agents/records/](../.agents/records/README.zh.md)。
+- **决策与证伪笔记**：[.agents/notes/](../.agents/notes/README.zh.md)。
+- **Typst 双语论文草稿（`i18n-en-zh`）**：[paper/theory.typ](../paper/theory.typ)、[paper/theory.zh.typ](../paper/theory.zh.typ)、[paper/theory.i18n.yaml](../paper/theory.i18n.yaml) 与 [paper/references.bib](../paper/references.bib)。

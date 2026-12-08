@@ -110,6 +110,8 @@ class InstanceTrackBundle(BaseModel):
     detected_split_frame: int | None = None
     detected_compression_peak: int | None = None
     anomalous_occlusion_pairs: list[tuple[str, str]] = Field(default_factory=list)
+    centroids_px_by_instance: dict[str, list[tuple[float, float]]] = Field(default_factory=dict)
+    cropped_rgba_paths: dict[str, Path] = Field(default_factory=dict)
     tracker_id: str = "unspecified"
 
 
@@ -131,6 +133,9 @@ class LiftedAssetRecord(BaseModel):
 
     entity_id: str
     mesh_path: Path | None = None
+    texture_path: Path | None = None
+    collision_mesh_paths: list[Path] = Field(default_factory=list)
+    mean_rgba: RgbaColor = (0.45, 0.55, 0.65, 1.0)
     primitive_fallback: PrimitiveKind = "box"
     size_m: Vec3 = (0.08, 0.08, 0.08)
     scene_position: Vec3 | None = None
@@ -154,6 +159,9 @@ class PartGeometryNode(BaseModel):
     entity_id: str
     label: str
     mesh_path: Path | None = None
+    texture_path: Path | None = None
+    collision_mesh_paths: list[Path] = Field(default_factory=list)
+    mean_rgba: RgbaColor = (0.45, 0.55, 0.65, 1.0)
     primitive: PrimitiveKind = "box"
     size_m: Vec3 = (0.06, 0.06, 0.06)
     local_offset_m: Vec3 = (0.0, 0.0, 0.0)

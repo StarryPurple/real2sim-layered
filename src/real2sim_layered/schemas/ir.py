@@ -164,6 +164,8 @@ class PartSpec(BaseModel):
     stiffness_tier: StiffnessTier = StiffnessTier.STIFF
     primitive: PrimitiveKind = "box"
     mesh_path: Path | None = None
+    texture_path: Path | None = None
+    collision_mesh_paths: list[Path] = Field(default_factory=list)
     size_m: Vec3 = (0.06, 0.06, 0.06)
     local_offset_m: Vec3 = (0.0, 0.0, 0.0)
     mass_kg: float = Field(default=0.2, gt=0.0)

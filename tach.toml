@@ -32,7 +32,7 @@ depends_on = ["real2sim_layered.schemas"]
 
 [[modules]]
 path = "real2sim_layered.agent"
-depends_on = []
+depends_on = ["real2sim_layered.schemas", "real2sim_layered.sim"]
 
 [[modules]]
 path = "real2sim_layered.cli"
