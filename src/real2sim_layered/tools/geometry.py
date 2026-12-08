@@ -434,7 +434,24 @@ class Hunyuan3DLifter:
         if self.repo_dir is None:
             raise RuntimeError("Hunyuan3D requires a source checkout")
         device = self.device or ("cuda" if torch.cuda.is_available() else "cpu")
-        checkpoint = snapshot_download("tencent/Hunyuan3D-2mini")
+        allow_patterns = [
+            "config.json",
+            "hunyuan3d-dit-v2-mini-turbo/*.yaml",
+            "hunyuan3d-dit-v2-mini-turbo/*.safetensors",
+            "hunyuan3d-vae-v2-mini-turbo/*.yaml",
+            "hunyuan3d-vae-v2-mini-turbo/*.safetensors",
+        ]
+        try:
+            checkpoint = snapshot_download(
+                "tencent/Hunyuan3D-2mini",
+                allow_patterns=allow_patterns,
+                local_files_only=True,
+            )
+        except Exception:
+            checkpoint = snapshot_download(
+                "tencent/Hunyuan3D-2mini",
+                allow_patterns=allow_patterns,
+            )
         checkout = str(self.repo_dir.resolve())
         sys.path.insert(0, checkout)
         try:

@@ -562,8 +562,9 @@ def test_hunyuan_loader_uses_local_snapshot_turbo_vae_and_flash_decoder(
         def enable_flashvdm(self) -> None:
             self.flash_enabled = True
 
-    def download(model_id: str) -> str:
+    def download(model_id: str, **kwargs: Any) -> str:
         assert model_id == "tencent/Hunyuan3D-2mini"
+        assert "hunyuan3d-dit-v2-mini-turbo/*.safetensors" in kwargs.get("allow_patterns", [])
         return str(tmp_path / "snapshot")
 
     importer = geometry.importlib.import_module
