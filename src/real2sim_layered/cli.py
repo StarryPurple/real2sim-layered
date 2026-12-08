@@ -226,11 +226,57 @@ def _render_dimensions(case: MvoikCase, max_width: int = 640) -> tuple[int, int]
     return width, height
 
 
+def _input_alpha_height_fraction(case: MvoikCase) -> float | None:
+    """Measure observed foreground vertical fill strictly from input_frames[0] (leak-free)."""
+    if not case.input_frames:
+        return None
+    frame_rgba = load_rgba_frame(case.input_frames[0])
+    ys = np.nonzero(frame_rgba[..., 3] > 0.1)[0]
+    if ys.size == 0 or frame_rgba.shape[0] <= 0:
+        return None
+    span = float(int(ys.max()) - int(ys.min()) + 1)
+    return span / float(frame_rgba.shape[0])
+
+
+def _scene_frame0_bounds(
+    stages: CaseStageArtifacts,
+) -> tuple[tuple[float, float, float], float]:
+    """Compute initial scene center and vertical extent from reconstructed IR entities."""
+    lows: list[np.ndarray] = []
+    highs: list[np.ndarray] = []
+    for entity in stages.ir_final.entities:
+        origin = np.asarray(
+            min(entity.keyframes, key=lambda key: key.frame_idx).position
+            if entity.keyframes
+            else (0.0, 0.0, stages.depth.floor_z_m + 0.12),
+            dtype=float,
+        )
+        for part in entity.parts:
+            center = origin + np.asarray(part.local_offset_m, dtype=float)
+            half = np.asarray(part.size_m, dtype=float) * 0.5
+            lows.append(center - half)
+            highs.append(center + half)
+    if not lows:
+        return (0.0, 0.0, stages.depth.floor_z_m + 0.14), 0.14
+    min_pt = np.min(np.stack(lows, axis=0), axis=0)
+    max_pt = np.max(np.stack(highs, axis=0), axis=0)
+    center = (min_pt + max_pt) * 0.5
+    extent = max(float(max_pt[2] - min_pt[2]), float(np.max(max_pt - min_pt)) * 0.85, 0.08)
+    return (float(center[0]), float(center[1]), float(center[2])), extent
+
+
 def _canonical_cameras(case: MvoikCase, stages: CaseStageArtifacts) -> list[CameraSpec]:
-    """Canonical MVOIK-4D / HAT-4D camera ring (49.1 deg FOV)."""
+    """Canonical MVOIK-4D / HAT-4D camera ring (49.1 deg FOV), scale-matched on input_0."""
     width, height = _render_dimensions(case)
-    target = (0.0, 0.0, stages.depth.floor_z_m + 0.14)
-    distance = 1.15
+    fov_deg = 49.1
+    target, scene_height = _scene_frame0_bounds(stages)
+    obs_frac_h = _input_alpha_height_fraction(case)
+    if obs_frac_h is not None and obs_frac_h > 0.05:
+        clamped_frac = max(0.18, min(0.75, obs_frac_h))
+        distance = (scene_height / clamped_frac) / (2.0 * math.tan(math.radians(fov_deg) * 0.5))
+        distance = max(0.32, min(1.35, distance))
+    else:
+        distance = 0.65
     specs = (
         ("input", -30.0, 12.0),
         ("eval_0", 0.0, 10.0),
@@ -253,7 +299,7 @@ def _canonical_cameras(case: MvoikCase, stages: CaseStageArtifacts) -> list[Came
                     tz + distance * math.sin(el),
                 ),
                 target=target,
-                fov_deg=49.1,
+                fov_deg=fov_deg,
                 width=width,
                 height=height,
             )

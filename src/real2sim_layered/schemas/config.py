@@ -359,7 +359,7 @@ class VlmConfig(BaseModel):
     api_key: str = Field(default="local-vlm-key")
     model: str = Field(default="Qwen/Qwen3.5-4B")
     timeout_s: float = Field(default=360.0, gt=0.0)
-    max_tokens: int = Field(default=1536, ge=64)
+    max_tokens: int = Field(default=3072, ge=64)
     temperature: float = Field(default=0.0, ge=0.0, le=2.0)
 
     @classmethod
@@ -381,7 +381,7 @@ class VlmConfig(BaseModel):
             ),
             model=_resolve_setting("VLM_MODEL", dotenv, "Qwen/Qwen3.5-4B", profile_values),
             timeout_s=float(_resolve_setting("VLM_TIMEOUT_S", dotenv, "360.0", profile_values)),
-            max_tokens=int(_resolve_setting("VLM_MAX_TOKENS", dotenv, "1536", profile_values)),
+            max_tokens=int(_resolve_setting("VLM_MAX_TOKENS", dotenv, "3072", profile_values)),
             temperature=float(_resolve_setting("VLM_TEMPERATURE", dotenv, "0.0", profile_values)),
         )
 

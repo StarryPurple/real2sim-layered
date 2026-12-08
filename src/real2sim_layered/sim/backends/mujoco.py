@@ -285,6 +285,14 @@ class _SceneLowering:
         ET.SubElement(self.root, "compiler", angle="radian", autolimits="true")
         integrator = "discrete" if hasattr(_mj.mjtIntegrator, "mjINT_DISCRETE") else "implicitfast"
         ET.SubElement(self.root, "option", timestep="0.002", integrator=integrator)
+        visual = ET.SubElement(self.root, "visual")
+        ET.SubElement(
+            visual,
+            "headlight",
+            ambient="0.45 0.45 0.45",
+            diffuse="0.55 0.55 0.55",
+            specular="0.15 0.15 0.15",
+        )
         self.asset = ET.SubElement(self.root, "asset")
         self.world = ET.SubElement(self.root, "worldbody")
         ET.SubElement(
@@ -297,7 +305,20 @@ class _SceneLowering:
             rgba="0.6 0.6 0.6 1",
             group="5",
         )
-        ET.SubElement(self.world, "light", pos="0 -2 4", dir="0 0 -1")
+        ET.SubElement(
+            self.world,
+            "light",
+            pos="0 -2 4",
+            dir="0 0 -1",
+            diffuse="0.7 0.7 0.7",
+        )
+        ET.SubElement(
+            self.world,
+            "light",
+            pos="0 2 3",
+            dir="0 -1 -1",
+            diffuse="0.35 0.35 0.35",
+        )
         self.bodies: dict[str, ET.Element] = {}
         self.visiting: set[str] = set()
 

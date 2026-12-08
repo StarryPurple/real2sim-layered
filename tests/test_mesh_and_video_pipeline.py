@@ -587,3 +587,146 @@ def test_hunyuan_loader_uses_local_snapshot_turbo_vae_and_flash_decoder(
     assert requests[0][1]["subfolder"].endswith("mini-turbo")
     assert requests[1][1]["subfolder"].startswith("hunyuan3d-vae-")
     assert all(request[1]["use_safetensors"] for request in requests)
+
+
+def test_vlm_normalizer_completes_hollow_shell_and_continuum_and_prunes_bad_constraints() -> None:
+    from real2sim_layered.schemas import (
+        InterfaceKind,
+        MechanicsConstraintKind,
+        MechanicsConstraintSpec,
+    )
+    from real2sim_layered.tools.vlm import _normalize_ir_mechanics
+
+    ir = FactorizedSceneIR(
+        case_token="clip_0029",
+        num_frames=20,
+        entities=[
+            EntitySpec(
+                entity_id="entity_0",
+                label="cup",
+                parts=[
+                    PartSpec(
+                        part_id="entity_0_body",
+                        label="cup_body",
+                        constitutive=ConstitutiveKind.ELASTIC_SOLID,
+                        interface=InterfaceKind.HOLLOW_CAVITY,
+                        size_m=(0.1, 0.1, 0.12),
+                    )
+                ],
+                keyframes=[KeyframePose(frame_idx=0, position=(0.0, 0.0, 0.1))],
+            ),
+            EntitySpec(
+                entity_id="entity_1",
+                label="ball",
+                parts=[
+                    PartSpec(
+                        part_id="entity_1_body",
+                        label="ball_body",
+                        constitutive=ConstitutiveKind.ELASTIC_SOLID,
+                        size_m=(0.08, 0.08, 0.08),
+                    )
+                ],
+                keyframes=[KeyframePose(frame_idx=0, position=(0.0, 0.0, 0.05))],
+            ),
+        ],
+        constraints=[
+            MechanicsConstraintSpec(
+                constraint_id="bad_missing",
+                kind=MechanicsConstraintKind.BILATERAL_COUPLING,
+                part_a="entity_0_body",
+                part_b="nonexistent_part",
+            ),
+        ],
+    )
+    normalized = _normalize_ir_mechanics(ir)
+    cup = normalized.entities[0].parts[0]
+    ball = normalized.entities[1].parts[0]
+    assert cup.constitutive == ConstitutiveKind.RIGID
+    assert cup.hollow_shell is not None
+    assert cup.hollow_shell.container_part_id == "entity_0_body"
+    assert cup.hollow_shell.occupant_entity_id == "entity_1"
+    assert ball.continuum is not None
+    assert ball.continuum.dim == 3
+    assert normalized.constraints == []
+    # Normalized IR compiles cleanly in MuJoCo without throwing.
+    session = MuJoCoBackend().compile(normalized)
+    assert session.model.nbody > 1
+
+
+def test_vlm_client_retries_once_on_truncated_json() -> None:
+    from real2sim_layered.schemas import VlmConfig
+    from real2sim_layered.tools.vlm import OpenAICompatVlmClient
+
+    valid_json = _scene(PartSpec(part_id="p0", label="box")).model_dump_json()
+    responses = ['{"case_token": "clip_0014", "entities": [', valid_json]
+    calls: list[list[dict[str, Any]]] = []
+
+    class _Completions:
+        def create(self, **kwargs: Any) -> Any:
+            calls.append(kwargs["messages"])
+            text = responses[len(calls) - 1]
+            return SimpleNamespace(
+                choices=[SimpleNamespace(message=SimpleNamespace(content=text))],
+                usage=SimpleNamespace(total_tokens=100),
+            )
+
+    class _Chat:
+        completions = _Completions()
+
+    class _FakeClient:
+        chat = _Chat()
+
+    vlm = OpenAICompatVlmClient(config=VlmConfig(), client=_FakeClient())
+    ir = vlm._call_and_parse([{"type": "text", "text": "test"}], case_token="clip_0014")
+    assert len(calls) == 2
+    assert ir.case_token == "clip_0014"
+    assert ir.reasoner_tokens_used == 200
+
+
+def test_canonical_cameras_scale_match_input_foreground(tmp_path: Path) -> None:
+    from PIL import Image
+
+    from real2sim_layered.cli import _canonical_cameras
+    from real2sim_layered.eval import CaseStageArtifacts
+    from real2sim_layered.schemas import (
+        CameraDepthBundle,
+        InstanceTrackBundle,
+        LiftedAssetBundle,
+        MultiGranularityPartGraph,
+        MvoikCase,
+        PhysicalRegime,
+    )
+
+    frame_path = tmp_path / "00000.png"
+    rgba = np.zeros((200, 200, 4), dtype=np.uint8)
+    rgba[60:140, 60:140, :] = 255  # 40% height fill
+    Image.fromarray(rgba, mode="RGBA").save(frame_path)
+
+    case = MvoikCase(
+        case_id="0000_test",
+        regime=PhysicalRegime.RIGID,
+        input_dir=tmp_path,
+        eval_gt_dir=tmp_path,
+        input_frames=[frame_path],
+        eval_views={},
+        num_frames=1,
+        width=200,
+        height=200,
+    )
+    ir = _scene(PartSpec(part_id="p0", label="apple", size_m=(0.12, 0.12, 0.12)))
+    stages = CaseStageArtifacts(
+        tracks=InstanceTrackBundle(cutoff_frame=1, frame_indices=[0], instance_ids=["obj"]),
+        depth=CameraDepthBundle(floor_z_m=0.0, estimator_id="test"),
+        assets=LiftedAssetBundle(lifter_id="test"),
+        part_graph=MultiGranularityPartGraph(decomposer_id="test"),
+        ir_initial=ir,
+        ir_final=ir,
+        revisions=[],
+        execution_result={},
+    )
+    cams = _canonical_cameras(case, stages)
+    cam = cams[0]
+    dist = float(np.linalg.norm(np.asarray(cam.position) - np.asarray(cam.target)))
+    # At 40% height fill and 0.12 m height, distance should be ~0.33 m (not hardcoded 1.15 m)
+    assert 0.30 <= dist <= 0.50
+    assert cam.target == pytest.approx((0.0, 0.0, 0.3), abs=1e-4)

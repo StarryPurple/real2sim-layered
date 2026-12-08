@@ -18,8 +18,13 @@ from pydantic import ValidationError
 
 from real2sim_layered.schemas import (
     CameraDepthBundle,
+    ConstitutiveKind,
+    ContinuumPartSpec,
     FactorizedSceneIR,
+    HollowShellSpec,
     InstanceTrackBundle,
+    InterfaceKind,
+    MechanicsConstraintKind,
     MultiGranularityPartGraph,
     MvoikCase,
     PartGeometryNode,
@@ -62,12 +67,112 @@ _GEOMETRY_FIELDS = (
 )
 
 
+def _default_hollow_shell(
+    part: PartSpec, entity_id: str, all_entity_ids: list[str]
+) -> HollowShellSpec:
+    occupant = next((eid for eid in all_entity_ids if eid != entity_id), entity_id)
+    half_extents = (
+        max(0.025, float(part.size_m[0]) * 0.5),
+        max(0.025, float(part.size_m[1]) * 0.5),
+        max(0.025, float(part.size_m[2]) * 0.5),
+    )
+    wall = max(0.005, min(half_extents) * 0.14)
+    return HollowShellSpec(
+        container_part_id=part.part_id,
+        occupant_entity_id=occupant,
+        outer_half_extents_m=half_extents,
+        wall_thickness_m=wall,
+        open_face="-z",
+    )
+
+
+def _default_continuum(part: PartSpec) -> ContinuumPartSpec:
+    dim = 3 if part.constitutive == ConstitutiveKind.ELASTIC_SOLID else 2
+    counts = (3, 3, 3) if dim == 3 else (4, 4, 1)
+    spacing = (
+        max(0.012, min(0.06, float(part.size_m[0]) / max(counts[0] - 1, 1))),
+        max(0.012, min(0.06, float(part.size_m[1]) / max(counts[1] - 1, 1))),
+        max(0.012, min(0.06, float(part.size_m[2]) / max(counts[2] - 1, 1))),
+    )
+    return ContinuumPartSpec(dim=dim, grid_counts=counts, spacing_m=spacing)
+
+
+def _normalize_part_spec(part: PartSpec, entity_id: str, all_entity_ids: list[str]) -> PartSpec:
+    updates: dict[str, Any] = {}
+    if part.interface == InterfaceKind.HOLLOW_CAVITY:
+        if part.constitutive != ConstitutiveKind.RIGID:
+            updates["constitutive"] = ConstitutiveKind.RIGID
+        if part.hollow_shell is None:
+            updates["hollow_shell"] = _default_hollow_shell(part, entity_id, all_entity_ids)
+        elif part.hollow_shell.container_part_id != part.part_id:
+            updates["hollow_shell"] = part.hollow_shell.model_copy(
+                update={"container_part_id": part.part_id}
+            )
+    elif (
+        part.constitutive in {ConstitutiveKind.ELASTIC_SOLID, ConstitutiveKind.FLEXIBLE_1D_2D}
+        and part.continuum is None
+    ):
+        updates["continuum"] = _default_continuum(part)
+    return part.model_copy(update=updates) if updates else part
+
+
+def _constraint_is_valid(constraint: Any, parts_by_id: Mapping[str, tuple[Any, PartSpec]]) -> bool:
+    if (
+        constraint.part_a not in parts_by_id
+        or constraint.part_b not in parts_by_id
+        or constraint.part_a == constraint.part_b
+    ):
+        return False
+    _, part_a = parts_by_id[constraint.part_a]
+    ent_b, part_b = parts_by_id[constraint.part_b]
+    if (
+        constraint.kind == MechanicsConstraintKind.HOLLOW_SHELL_COLLIDER
+        and part_a.hollow_shell is None
+    ):
+        return False
+    structural = {
+        MechanicsConstraintKind.BOUNDARY_ATTACHMENT,
+        MechanicsConstraintKind.REVOLUTE_JOINT,
+        MechanicsConstraintKind.PRISMATIC_JOINT,
+    }
+    if constraint.kind not in structural:
+        return True
+    if part_a.constitutive != ConstitutiveKind.RIGID or ent_b.is_kinematic_carrier:
+        return False
+    return (
+        constraint.kind == MechanicsConstraintKind.BOUNDARY_ATTACHMENT
+        or part_b.constitutive == ConstitutiveKind.RIGID
+    )
+
+
+def _normalize_ir_mechanics(ir: FactorizedSceneIR) -> FactorizedSceneIR:
+    """Auto-complete omitted continuum/hollow_shell specs and prune malformed constraints."""
+    revised = ir.model_copy(deep=True)
+    entity_ids = [entity.entity_id for entity in revised.entities]
+    for entity in revised.entities:
+        entity.parts = [
+            _normalize_part_spec(part, entity.entity_id, entity_ids) for part in entity.parts
+        ]
+    parts_by_id = revised.part_map()
+    valid_constraints = []
+    seen_ids: set[str] = set()
+    for constraint in revised.constraints:
+        if constraint.constraint_id in seen_ids or not _constraint_is_valid(
+            constraint, parts_by_id
+        ):
+            continue
+        seen_ids.add(constraint.constraint_id)
+        valid_constraints.append(constraint)
+    revised.constraints = valid_constraints
+    return revised
+
+
 def _preserve_part_geometry(
     ir: FactorizedSceneIR, sources: Mapping[str, PartGeometryNode | PartSpec]
 ) -> FactorizedSceneIR:
-    """Restore lifted 3D meshes/textures by exact part_id, entity_id, or ordered fallback."""
+    """Restore lifted 3D meshes/textures and normalize omitted mechanics specs."""
     if not sources:
-        return ir.model_copy(deep=True)
+        return _normalize_ir_mechanics(ir)
     revised = ir.model_copy(deep=True)
     by_entity: dict[str, list[PartGeometryNode | PartSpec]] = {}
     for source in sources.values():
@@ -89,7 +194,7 @@ def _preserve_part_geometry(
             geometry = source.model_dump(include=set(_GEOMETRY_FIELDS))
             geometry["rgba"] = source.rgba if isinstance(source, PartSpec) else source.mean_rgba
             entity.parts[index] = PartSpec.model_validate(part.model_dump() | geometry)
-    return revised
+    return _normalize_ir_mechanics(revised)
 
 
 def _perception_context(
@@ -238,9 +343,11 @@ Required JSON schema (output ONLY valid JSON, no markdown, no explanation):
   "notes": []
 }
 Rules:
+- Keep JSON compact: emit at most 4 keyframes per entity (evenly spaced across [0, num_frames-1]).
 - Keep coordinates within tabletop workspace: x in [-0.28, 0.28], y in [-0.20, 0.20], z >= floor_z_m + size_m[2]/2 + 0.005 (z <= 0.45).
+- For gravity/free-fall/dropping/toppling/bouncing scenes without continuous grasping, set forcing="autonomous" so L3 physics activates.
 - For fluid/combustion/syringe/pouring scenes outside solid mechanics, set part constitutive="fluid_or_multiphysics" so the engine routes to L0_OOD.
-- For hollow container containment (cups/lids covering objects), set interface="hollow_cavity" and include hollow_shell={"container_part_id": "...", "occupant_entity_id": "...", "open_face": "-z"}.
+- For hollow container containment (cups/lids covering objects), set constitutive="rigid", interface="hollow_cavity", and include hollow_shell={"container_part_id": "...", "occupant_entity_id": "...", "open_face": "-z"}.
 - For cutting/splitting into 2 halves, emit 2 entities with topology="fission_split", split_parent_id="parent", and a cohesive_interface constraint with release_frame.
 - For elastic squeezing/compression, set constitutive="elastic_solid", stiffness_tier="soft", and continuum={"dim": 3, "grid_counts": [3, 3, 3], "spacing_m": [0.025, 0.025, 0.025]}.
 """
@@ -373,28 +480,52 @@ class OpenAICompatVlmClient:
         )
 
     def _call_and_parse(
-        self, user_content: list[dict[str, Any]], *, case_token: str
+        self,
+        user_content: list[dict[str, Any]],
+        *,
+        case_token: str,
+        max_attempts: int = 2,
     ) -> FactorizedSceneIR:
-        resp = self._get_client().chat.completions.create(
-            model=self.config.model,
-            messages=[
-                {"role": "system", "content": FACTORIZED_SYSTEM_PROMPT},
-                {"role": "user", "content": user_content},
-            ],
-            temperature=self.config.temperature,
-            max_tokens=self.config.max_tokens,
-        )
-        raw_text = str(resp.choices[0].message.content or "")
-        tokens_used = int(getattr(getattr(resp, "usage", None), "total_tokens", 0) or 0)
-        try:
-            payload = json.loads(_extract_json_text(raw_text))
-            ir = FactorizedSceneIR.model_validate(payload)
-        except (json.JSONDecodeError, ValidationError) as exc:
-            raise ValueError(f"VLM output failed FactorizedSceneIR validation: {exc}") from exc
-        return ir.model_copy(
-            update={
-                "case_token": case_token,
-                "reasoner_tag": f"vlm:{self.config.model}",
-                "reasoner_tokens_used": tokens_used,
-            }
-        )
+        messages: list[dict[str, Any]] = [
+            {"role": "system", "content": FACTORIZED_SYSTEM_PROMPT},
+            {"role": "user", "content": user_content},
+        ]
+        total_tokens = 0
+        last_exc: Exception | None = None
+        for attempt in range(max_attempts):
+            resp = self._get_client().chat.completions.create(
+                model=self.config.model,
+                messages=messages,
+                temperature=self.config.temperature,
+                max_tokens=self.config.max_tokens,
+            )
+            raw_text = str(resp.choices[0].message.content or "")
+            total_tokens += int(getattr(getattr(resp, "usage", None), "total_tokens", 0) or 0)
+            try:
+                payload = json.loads(_extract_json_text(raw_text))
+                ir = FactorizedSceneIR.model_validate(payload)
+                return ir.model_copy(
+                    update={
+                        "case_token": case_token,
+                        "reasoner_tag": f"vlm:{self.config.model}",
+                        "reasoner_tokens_used": total_tokens,
+                    }
+                )
+            except (json.JSONDecodeError, ValidationError, ValueError) as exc:
+                last_exc = exc
+                if attempt + 1 >= max_attempts:
+                    break
+                messages.append({"role": "assistant", "content": raw_text[:1200]})
+                messages.append(
+                    {
+                        "role": "user",
+                        "content": (
+                            f"Your previous output failed JSON/FactorizedSceneIR validation: {exc}. "
+                            "Output ONLY a single compact valid JSON object conforming to "
+                            "FactorizedSceneIR with at most 4 keyframes per entity and no prose."
+                        ),
+                    }
+                )
+        raise ValueError(
+            f"VLM output failed FactorizedSceneIR validation: {last_exc}"
+        ) from last_exc
