@@ -12,7 +12,7 @@ Agent Note 记录影响 `real2sim-layered` 的持久化决策、提案与实证�
 - `rejected/`：经评估后否决的方案；仅在理由能防止后续重踩极具诱惑力的坑时保留，否则直接删除。
 - `archived/`：由 [archived/manifest.sha256](archived/manifest.sha256) 封存的不可变历史快照。
 
-允许的类别配置于 [docs-check.conf](../../docs-check.conf)（`feature,bug-fix,architecture,simplification,process,testing,hypothesis,experiment,pipeline`）。不要新建集中式 `INDEX.md`。
+允许的类别配置于 [.config/devcraft.toml](../../.config/devcraft.toml)（`feature,bug-fix,architecture,simplification,process,testing,hypothesis,experiment,pipeline`）。不要新建集中式 `INDEX.md`。
 
 ## 文件头与必选章节
 

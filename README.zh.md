@@ -63,7 +63,7 @@ src/real2sim_layered/  Core Python package
 scripts/               env.sh, check_env.py, download_mvoik4d.py, serve_vlm.py
 tests/                 Automated pytest suite
 docs/                  Documentation contract (AGENTS.md), bilingual architecture & theory (en + zh)
-env-contract.toml      Shared devcraft better-env local-resource contract
+.config/devcraft.toml  Unified devcraft [docs] + [env] repository contract
 ROADMAP.md             Agreed near-term task board
 basic_instruction.md   Original Chinese research topic brief
 .agents/notes/         Durable decision and empirical conclusion notes
@@ -75,6 +75,6 @@ basic_instruction.md   Original Chinese research topic brief
 - [AGENTS.md](AGENTS.md)：常驻规则与校验命令。
 - [docs/architecture.zh.md](docs/architecture.zh.md)（[EN](docs/architecture.md)）：模块边界、工程不变量与排除规则。
 - [docs/theory.zh.md](docs/theory.zh.md)（[EN](docs/theory.md)）：演进中的研究理论（假设与命题，非现役代码规范）。
-- [env-contract.toml](env-contract.toml)：数据集、模型、二进制工具与密钥的共享本地资源契约。
+- [.config/devcraft.toml](.config/devcraft.toml)：文档门禁与数据集、模型、二进制工具及密钥的共享仓库契约。
 - [ROADMAP.md](ROADMAP.md)：已确认的近期任务看板。
 - [basic_instruction.md](basic_instruction.md)：原始中文课题说明与参考链接（HAT-4D、BVB、AHa-3D、L4GM、DreamScene4D）。

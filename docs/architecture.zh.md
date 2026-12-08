@@ -35,12 +35,12 @@ Python 包位于 `src/real2sim_layered/`。仓库检查命令与研究表述分�
 ## 运行时不变量
 
 1. **确定性运行时激活**。GPU PyTorch、无头 MuJoCo（`MUJOCO_GL=egl`）、内置 Blender 4.2（`tools/blender-4.2.9-linux-x64` 与 `tools/syslibs`）以及上游 Hunyuan3D-2 源码（`tools/Hunyuan3D-2`，含 `transformers` v5 兼容垫片）均通过 `source scripts/env.sh` 激活，严禁在 `src/real2sim_layered/` 中硬编码本机路径。
-2. **配置**。`schemas/config.py` 解析 `.better-env/profiles/` 的绑定，并加载环境变量与 dotenv 配置。共享本地资源在 [env-contract.toml](../env-contract.toml) 中声明。`ast-grep` 禁止分散读取环境变量。
+2. **配置**。`schemas/config.py` 解析 `.devcraft/profiles/` 的绑定，并加载环境变量与 dotenv 配置。共享本地资源在 [.config/devcraft.toml](../.config/devcraft.toml)（`[env]`）中声明。`ast-grep` 禁止分散读取环境变量。
 3. **显式边界契约**。外部输入（VLM 输出、数据集清单、仿真参数）在模块边界经 Pydantic 一次性校验。`ast-grep` 禁止静默吞异常（`except ...: pass`）。
 4. **抑制注释卫生**。每条 `# noqa`、`# pyright: ignore` 或 `# shellcheck disable=` 必须附具体行内理由，优先消除根因（`ruff` `RUF100` 强制清除过时抑制）。
-5. **可复现产物隔离**。本地虚拟环境（`.venv/`）、数据集（`data/`）、模型缓存（`cache/`）、工具二进制（`tools/`）、临时草稿（`tmp/`、`.agents/scratch/`）、本机环境配置（`.better-env/`）与实验输出（`outputs/`）均保持在 git 跟踪之外。
+5. **可复现产物隔离**。本地虚拟环境（`.venv/`）、数据集（`data/`）、模型缓存（`cache/`）、工具二进制（`tools/`）、临时草稿（`tmp/`、`.agents/scratch/`）、本机环境配置（`.devcraft/`）与实验输出（`outputs/`）均保持在 git 跟踪之外。
 
 ## 排除项与外部 `devcraft` 门禁
 
 - **Blender 嵌入式运行时**。`src/real2sim_layered/sim/blender_worker.py` 运行于 Blender 4.2 内嵌 Python（`bpy`/`mathutils`），因此被 `pyright`、`tach`、`vulture` 与 `deptry` 排除，由 `ruff` 负责格式化与 lint。
-- **外部 `devcraft` 门禁**。静态文档（`docs-check`）、Bash（`bash-check`）与环境契约（`env-validate`）门禁直接消费自 `StarryPurple/devcraft`（在 [.pre-commit-config.yaml](../.pre-commit-config.yaml) 锁定提交 `81bb0e7`，并通过 [Makefile](../Makefile) 中的 `${DEVCRAFT_HOME:-$HOME/.local/share/devcraft}/gates/` 调用。离线集群需预先同步该提交并设置 `DEVCRAFT_HOME`）。
+- **外部 `devcraft` 门禁**。静态文档（`docs-check`）、Bash（`bash-check`）与环境契约（`env-validate`）门禁直接消费自 `StarryPurple/devcraft`（在 [.pre-commit-config.yaml](../.pre-commit-config.yaml) 锁定提交 `225a191`，并通过 [Makefile](../Makefile) 中的 `${DEVCRAFT_HOME:-$HOME/.local/share/devcraft}/gates/` 调用。离线集群需预先同步该提交并设置 `DEVCRAFT_HOME`）。

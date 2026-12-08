@@ -1,4 +1,4 @@
-# Optional lychee link-checker configuration (from devcraft better-docs).
+# Optional lychee link-checker configuration (from StarryPurple/devcraft).
 # Auto-discovered by devcraft check-docs.sh at `.lychee.toml`.
 offline = true
 hidden = true

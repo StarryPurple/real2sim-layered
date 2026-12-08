@@ -63,7 +63,7 @@ src/real2sim_layered/  Core Python package
 scripts/               env.sh, check_env.py, download_mvoik4d.py, serve_vlm.py
 tests/                 Automated pytest suite
 docs/                  Documentation contract (AGENTS.md), bilingual architecture & theory (en + zh)
-env-contract.toml      Shared devcraft better-env local-resource contract
+.config/devcraft.toml  Unified devcraft [docs] + [env] repository contract
 ROADMAP.md             Agreed near-term task board
 basic_instruction.md   Original Chinese research topic brief
 .agents/notes/         Durable decision and empirical conclusion notes
@@ -75,6 +75,6 @@ basic_instruction.md   Original Chinese research topic brief
 - [AGENTS.md](AGENTS.md): Standing rules and verification commands.
 - [docs/architecture.md](docs/architecture.md) ([中文](docs/architecture.zh.md)): Module boundaries, invariants, and exclusions.
 - [docs/theory.md](docs/theory.md) ([中文](docs/theory.zh.md)): Working formulation (research hypotheses and assumptions; not current implementation spec).
-- [env-contract.toml](env-contract.toml): Shared local-resource contract for datasets, models, binaries, and secrets.
+- [.config/devcraft.toml](.config/devcraft.toml): Shared documentation gate and local-resource contract for datasets, models, binaries, and secrets.
 - [ROADMAP.md](ROADMAP.md): Agreed near-term task board.
 - [basic_instruction.md](basic_instruction.md): Original topic description and reference links (HAT-4D, BVB, AHa-3D, L4GM, DreamScene4D).

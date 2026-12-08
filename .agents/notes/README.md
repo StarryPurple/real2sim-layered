@@ -12,7 +12,7 @@ Every active Agent Note path uses lowercase kebab-case (`[a-z0-9-]+`) for `{life
 - `rejected/`: considered and declined proposals; keep only while the rationale prevents a plausible, tempting mistake, otherwise delete outright.
 - `archived/`: frozen historical snapshots sealed in [archived/manifest.sha256](archived/manifest.sha256).
 
-Allowed classes are configured in [docs-check.conf](../../docs-check.conf) (`feature,bug-fix,architecture,simplification,process,testing,hypothesis,experiment,pipeline`). Do not add a centralized `INDEX.md`.
+Allowed classes are configured in [.config/devcraft.toml](../../.config/devcraft.toml) (`feature,bug-fix,architecture,simplification,process,testing,hypothesis,experiment,pipeline`). Do not add a centralized `INDEX.md`.
 
 ## Header and required sections
 

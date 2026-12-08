@@ -1,13 +1,40 @@
-# Shared local-resource contract (devcraft better-env, committed to Git).
-# Declares WHAT local-only resources real2sim-layered requires—never secret values,
-# private hostnames, or machine-specific paths.
+# Unified devcraft repository contract (committed at .config/devcraft.toml).
+# Only [docs] and [env] are allowed here; worker-local settings belong in ~/.config/devcraft/worker.toml.
 schema_version = 1
 
-[consumer]
+[docs]
+kit_version = "0.2.0"
+language_mode = "i18n-en-zh"
+language_primary = "en"
+features = { notes = true, empirical_records = true, archive_seal = true, budgets = true }
+note_classes = [
+  "feature",
+  "bug-fix",
+  "architecture",
+  "simplification",
+  "process",
+  "testing",
+  "hypothesis",
+  "experiment",
+  "pipeline",
+]
+# Read-only Chinese course/research prompt preserved verbatim
+exclude = ["basic_instruction.md"]
+hook_advisory = ["lychee", "vale"]
+
+[docs.budgets]
+"AGENTS.md" = 1000
+"docs/AGENTS.md" = 1000
+"README.md" = 800
+"docs/architecture.md" = 1200
+"docs/theory.md" = 2000
+"ROADMAP.md" = 600
+
+[env.consumer]
 mode = "owning-module"
 owner_path = "src/real2sim_layered/schemas/config.py"
 
-[resources.mvoik4d_root]
+[env.resources.mvoik4d_root]
 type = "directory"
 role = "dataset"
 required = true
@@ -17,7 +44,7 @@ description = "Local MVOIK-4D dataset root containing the with_gt split"
 markers = ["with_gt"]
 upstream = "https://huggingface.co/datasets/Lijiaxin0111/MVOIK-4D"
 
-[resources.outputs_root]
+[env.resources.outputs_root]
 type = "directory"
 role = "asset"
 required = false
@@ -25,7 +52,7 @@ sensitive = false
 consumer_key = "REAL2SIM_OUTPUTS"
 description = "External output root for renders, compiled MJCF/Blender scenes, and ablation reports"
 
-[resources.blender_bin]
+[env.resources.blender_bin]
 type = "file"
 role = "asset"
 required = false
@@ -33,7 +60,7 @@ sensitive = false
 consumer_key = "BLENDER_BIN"
 description = "Headless Blender 4.2 executable for procedural_blender and SimTrans rendering"
 
-[resources.hunyuan3d_dir]
+[env.resources.hunyuan3d_dir]
 type = "directory"
 role = "model"
 required = false
@@ -42,7 +69,7 @@ consumer_key = "HUNYUAN3D_DIR"
 description = "Local Hunyuan3D-2 checkout used by image_to_3d_sim mesh lifting"
 upstream = "https://github.com/Tencent/Hunyuan3D-2"
 
-[resources.vlm_base_url]
+[env.resources.vlm_base_url]
 type = "string"
 role = "config"
 required = false
@@ -50,7 +77,7 @@ sensitive = false
 consumer_key = "VLM_BASE_URL"
 description = "OpenAI-compatible Vision-Language Model server endpoint"
 
-[resources.vlm_api_key]
+[env.resources.vlm_api_key]
 type = "string"
 role = "secret"
 required = false
@@ -58,7 +85,7 @@ sensitive = true
 consumer_key = "VLM_API_KEY"
 description = "API key for remote or local OpenAI-compatible VLM endpoints"
 
-[resources.hf_token]
+[env.resources.hf_token]
 type = "string"
 role = "secret"
 required = false

@@ -1,8 +1,8 @@
 # Agent ephemeral scratch (never track; enforced by BD001)
 .agents/scratch/
 
-# Local better-env profiles and secrets (never track; enforced by BE021)
-.better-env/
+# Local devcraft env profiles and secrets (never track; enforced by BE021)
+.devcraft/
 .env
 .env.*
 .env.local

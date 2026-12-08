@@ -35,12 +35,12 @@ The Python package lives in `src/real2sim_layered/`. See the repository checks a
 ## Runtime invariants
 
 1. **Deterministic runtime activation**. GPU PyTorch, headless MuJoCo (`MUJOCO_GL=egl`), bundled Blender 4.2 (`tools/blender-4.2.9-linux-x64` plus `tools/syslibs`), and upstream Hunyuan3D-2 sources (`tools/Hunyuan3D-2`, shimmed for `transformers` v5) are activated through `source scripts/env.sh`. Never hardcode machine-local paths inside `src/real2sim_layered/`.
-2. `schemas/config.py` resolves bindings from `.better-env/profiles/` and loads environment and dotenv settings. [env-contract.toml](../env-contract.toml) declares local resources. `ast-grep` bans scattered environment reads.
+2. `schemas/config.py` resolves bindings from `.devcraft/profiles/` and loads environment and dotenv settings. [.config/devcraft.toml](../.config/devcraft.toml) (`[env]`) declares local resources. `ast-grep` bans scattered environment reads.
 3. Validate external inputs (VLM outputs, dataset manifests, simulation parameters) once at module boundaries via Pydantic schemas. `ast-grep` bans silent `except ...: pass` swallowing.
 4. Give each `# noqa`, `# pyright: ignore`, or `# shellcheck disable=` directive a concrete inline reason. Eliminate root causes before adding suppressions (`ruff` `RUF100` enforces zero stale suppressions).
-5. Keep `.venv/`, datasets (`data/`), model caches (`cache/`), bundled binaries (`tools/`), temporary scratch (`tmp/`, `.agents/scratch/`), local env profiles (`.better-env/`), and experiment runs (`outputs/`) outside git tracking.
+5. Keep `.venv/`, datasets (`data/`), model caches (`cache/`), bundled binaries (`tools/`), temporary scratch (`tmp/`, `.agents/scratch/`), local env profiles (`.devcraft/`), and experiment runs (`outputs/`) outside git tracking.
 
 ## Exclusions and external harness gates
 
 - **Blender embedded runtime**. `src/real2sim_layered/sim/blender_worker.py` executes inside Blender 4.2's embedded Python (`bpy`/`mathutils`), so `pyright`, `tach`, `vulture`, and `deptry` exclude it while `ruff` formats and lints it.
-- The docs, Bash, and env-contract gates come from `StarryPurple/devcraft`. They are pinned at `81bb0e7` in [.pre-commit-config.yaml](../.pre-commit-config.yaml). The [Makefile](../Makefile) uses `${DEVCRAFT_HOME:-$HOME/.local/share/devcraft}/gates/`. On offline clusters, stage that pinned checkout and export `DEVCRAFT_HOME`.
+- The docs, Bash, and env-contract gates come from `StarryPurple/devcraft`. They are pinned at `225a191` in [.pre-commit-config.yaml](../.pre-commit-config.yaml). The [Makefile](../Makefile) uses `${DEVCRAFT_HOME:-$HOME/.local/share/devcraft}/gates/`. On offline clusters, stage that pinned checkout and export `DEVCRAFT_HOME`.

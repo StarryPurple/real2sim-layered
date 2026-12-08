@@ -4,7 +4,7 @@ This file defines document tiers, `i18n-en-zh` bilingual pairing rules, and main
 
 ## Verification authority
 
-- **Deliverable authority**: `src/real2sim_layered/`, `scripts/`, `tests/`, `pyproject.toml`, `tach.toml`, `env-contract.toml`, `Makefile`, and executed `make check` / `make check-env` runs.
+- **Deliverable authority**: `src/real2sim_layered/`, `scripts/`, `tests/`, `pyproject.toml`, `tach.toml`, `.config/devcraft.toml`, `Makefile`, and executed `make check` / `make check-env` runs.
 - **Non-code authorities**: [basic_instruction.md](../basic_instruction.md) (original topic brief), upstream MVOIK-4D dataset and reference papers, and bounded empirical logs in [.agents/records/](../.agents/records/README.md).
 
 ## Tier taxonomy: one home per fact
@@ -16,7 +16,7 @@ This file defines document tiers, `i18n-en-zh` bilingual pairing rules, and main
 | `README.md` (`README.zh.md`) | Entry point: current capabilities, environment setup, quick start, layout map | Unbuilt feature specs, exhaustive references, changelog dumps |
 | `docs/` *(current-state, EN+ZH)* | Shipped architecture ([architecture.md](architecture.md) / [architecture.zh.md](architecture.zh.md)), guides, and reference contracts | Unimplemented proposals (→ `.agents/notes/proposed/`), failed experiments |
 | `docs/theory.md` (`docs/theory.zh.md`) | Living research formulation: problem definition, notation, assumptions, hypotheses, falsification criteria; rewrite in place as theory evolves | Shipped code specs (→ `docs/`), raw run logs (→ `.agents/records/`), falsified-assumption history (→ `.agents/notes/concluded/`) |
-| `env-contract.toml` | Shared `better-env` declaration of local datasets, models, binaries, and secrets | Machine-local paths (→ gitignored `.better-env/profiles/`), raw secrets |
+| `.config/devcraft.toml` | Shared `devcraft` declaration of `[docs]` gate settings and `[env]` local datasets, models, binaries, and secrets | Machine-local paths (→ gitignored `.devcraft/profiles/`), raw secrets, worker-local preferences |
 | `ROADMAP.md` | Agreed near-term tasks and `@owner` assignment; human-editable, agent-authorized; prune completed rows once shipped | Unagreed proposals (→ `.agents/notes/proposed/`), architectural rationale (→ `.agents/notes/implemented/`) |
 | `.agents/notes/` | Durable decision and empirical conclusion records (`proposed/`, `implemented/`, `concluded/`, `rejected/`, `archived/`) | Ephemeral review dumps (→ `.agents/scratch/`), current reference specs (→ `docs/`) |
 | `.agents/records/` | Bounded empirical studies (`<study-id>/README.md` + compact summaries; large artifacts stay outside git); sealed in place once `Status: concluded` | Current runnable pipeline docs (→ `docs/`), raw datasets or checkpoints |
@@ -30,7 +30,7 @@ This file defines document tiers, `i18n-en-zh` bilingual pairing rules, and main
 ## Language and i18n
 
 - Mode: `i18n-en-zh` (`language_primary=en`).
-- Exception: [basic_instruction.md](../basic_instruction.md) is excluded in [docs-check.conf](../docs-check.conf) and preserved verbatim in Chinese as the read-only topic prompt.
+- Exception: [basic_instruction.md](../basic_instruction.md) is excluded in [.config/devcraft.toml](../.config/devcraft.toml) and preserved verbatim in Chinese as the read-only topic prompt.
 
 ### Mirrored EN/ZH pairing (`i18n-en-zh`)
 
@@ -56,8 +56,8 @@ source_sha256: <64-hex-sha256-of-foo.md>
 
 ## Wordcount budgets
 
-[docs-check.conf](../docs-check.conf) pins token ceilings for `AGENTS.md`, `docs/AGENTS.md`, `README.md`, `docs/architecture.md`, `docs/theory.md`, and `ROADMAP.md`. When `make docs` (`check-docs.sh`) fails on `BD010`:
+[.config/devcraft.toml](../.config/devcraft.toml) (`[docs.budgets]`) pins token ceilings for `AGENTS.md`, `docs/AGENTS.md`, `README.md`, `docs/architecture.md`, `docs/theory.md`, and `ROADMAP.md`. When `make docs` (`check-docs.sh`) fails on `BD010`:
 
 1. **Relocate** content owned by a narrower tier and leave a one-line link.
 2. **Condense** prose while preserving every factual proposition.
-3. **Raise** the ceiling in [docs-check.conf](../docs-check.conf) only when required facts genuinely need the space, and justify the diff in the commit.
+3. **Raise** the ceiling in [.config/devcraft.toml](../.config/devcraft.toml) only when required facts genuinely need the space, and justify the diff in the commit.

@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# better-codebase: allow-no-strict -- sourced into caller shells; set -e would abort interactive sessions
+# devcraft: allow-no-strict -- sourced into caller shells; set -e would abort interactive sessions
 # Environment activation script for real2sim-layered (hosted on handzero PFS)
 
 export REAL2SIM_ROOT="${REAL2SIM_ROOT:-/home/wangziyu-s/pfs/project/handzero/real2sim-layered}"
