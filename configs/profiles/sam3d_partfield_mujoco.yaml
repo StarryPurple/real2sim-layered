@@ -1,0 +1,13 @@
+profile_name: sam3d_partfield_mujoco
+mask_tracker: sam2_bidir
+depth_camera: null
+asset_lifter: sam3d_objects
+part_decomposer: partfield
+reasoner:
+  plugin_id: vlm_factorized
+  model_id: Qwen/Qwen3.5-27B
+  max_refinement_rounds: 2
+physics_backend: mujoco
+visual_renderer: blender_4_2
+allow_plugin_shift: false
+on_unsupported_capability: abstain_ood

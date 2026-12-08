@@ -1,0 +1,12 @@
+profile_name: smoke_cpu_mujoco
+mask_tracker: alpha_cc
+depth_camera: canonical_floor
+asset_lifter: procedural_proxy
+part_decomposer: passthrough
+reasoner:
+  plugin_id: heuristic_factorized
+  max_refinement_rounds: 2
+physics_backend: mujoco
+visual_renderer: mujoco_egl
+allow_plugin_shift: false
+on_unsupported_capability: abstain_ood

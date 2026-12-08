@@ -1,4 +1,4 @@
-"""Pure Pydantic domain contracts: dataset, IKG (G_int), scene (S_0), layered trace, and eval."""
+"""Pure domain base models: dataset metadata, cameras, visual metrics, and perception bundles."""
 
 from __future__ import annotations
 
@@ -6,28 +6,16 @@ from enum import StrEnum
 from pathlib import Path
 from typing import Literal
 
-from pydantic import BaseModel, Field, model_validator
+from pydantic import BaseModel, Field
 
 Vec3 = tuple[float, float, float]
+QuatWxyz = tuple[float, float, float, float]
 RgbaColor = tuple[float, float, float, float]
 PrimitiveKind = Literal["box", "sphere", "cylinder", "capsule"]
-WindowSource = Literal["vlm_ikg", "visual_motion", "both"]
-ExecutionMode = Literal[
-    "kinematic",
-    "physics_sim",
-    "fallback_deformable",
-    "fallback_topological",
-    "fallback_kinematic",
-]
-
-
-# ---------------------------------------------------------------------------
-# Dataset & physical regime taxonomy
-# ---------------------------------------------------------------------------
 
 
 class PhysicalRegime(StrEnum):
-    """Five physically heterogeneous interaction regimes in MVOIK-4D."""
+    """External MVOIK-4D evaluation strata (never used as internal routing labels)."""
 
     RIGID = "rigid"
     OCCLUDED_KINEMATIC = "occluded_kinematic"
@@ -37,7 +25,7 @@ class PhysicalRegime(StrEnum):
 
 
 class MvoikCase(BaseModel):
-    """Metadata and frame paths for one MVOIK-4D interaction case."""
+    """Metadata and frame paths for one MVOIK-4D interaction clip."""
 
     case_id: str
     split: str = "with_gt"
@@ -60,219 +48,120 @@ class ProbeCaseSpec(BaseModel):
 
 
 class ProbeManifest(BaseModel):
-    """Canonical 5-case cross-regime probe split for rapid iteration."""
+    """Canonical cross-regime probe split for rapid iteration."""
 
-    name: str = "mvoik4d_with_gt_probe_v1"
+    name: str = "mvoik4d_with_gt_probe"
     split: str = "with_gt"
     cases: list[ProbeCaseSpec]
 
 
-# ---------------------------------------------------------------------------
-# Interaction Knowledge Graph (G_int)
-# ---------------------------------------------------------------------------
-
-
-class AssetBackend(StrEnum):
-    """Selectable geometry backends compared under H3."""
-
-    PROCEDURAL_BLENDER = "procedural_blender"
-    SIM_PROXY = "sim_proxy"
-    IMAGE_TO_3D_SIM = "image_to_3d_sim"
-
-
-class ObjectEntity(BaseModel):
-    """One participating object (or tool/hand) identified in the video."""
-
-    object_id: str = Field(description="Short snake_case identifier, e.g., 'red_cup' or 'knife'.")
-    label: str = Field(description="Semantic object category or description.")
-    primitive_proxy: str = Field(
-        default="box",
-        description="Coarse geometry primitive: box, sphere, cylinder, capsule, or mesh.",
-    )
-    is_dynamic: bool = Field(
-        default=True,
-        description="Whether this object moves or deforms during the clip.",
-    )
-    material_hint: str = Field(
-        default="rigid_solid",
-        description="Coarse material prior: rigid_solid, soft_elastic, fruit_cuttable, paper_thin, or fluid.",
-    )
-
-
-class InteractionInterval(BaseModel):
-    """One temporal segment of multi-object interaction."""
-
-    start_frame: int = Field(ge=0)
-    end_frame: int = Field(ge=0)
-    subject_id: str
-    object_id: str
-    action: str = Field(
-        description="Action verb phrase, e.g., 'pushes', 'covers', 'presses', 'cuts'."
-    )
-    contact_expected: bool = Field(default=True)
-    occlusion_expected: bool = Field(default=False)
-    requires_physics_escalation: bool = Field(
-        default=False,
-        description="True when gravity, collision, support transfer, or tipping requires local physics verification.",
-    )
-    regime: PhysicalRegime = Field(default=PhysicalRegime.RIGID)
-
-    @model_validator(mode="after")
-    def _ensure_ordered_interval(self) -> InteractionInterval:
-        if self.end_frame < self.start_frame:
-            self.start_frame, self.end_frame = self.end_frame, self.start_frame
-        return self
-
-
-class InteractionGraph(BaseModel):
-    """Layer-1 structured Interaction Knowledge Graph (G_int) extracted by VLM."""
-
-    case_id: str
-    summary: str = Field(description="One-sentence physical description of the scene interaction.")
-    dominant_regime: PhysicalRegime
-    recommended_backend: AssetBackend = Field(default=AssetBackend.SIM_PROXY)
-    objects: list[ObjectEntity] = Field(min_length=1)
-    intervals: list[InteractionInterval] = Field(min_length=1)
-    confidence: float = Field(default=0.5, ge=0.0, le=1.0)
-
-
-# ---------------------------------------------------------------------------
-# Coarse 4D scene specification (S_0) and Layered Execution Trace
-# ---------------------------------------------------------------------------
-
-
-class KeyframePose(BaseModel):
-    """One timed 3D pose keyframe for a scene object."""
-
-    frame_idx: int = Field(ge=0)
-    position: Vec3
-    euler_xyz: Vec3 = (0.0, 0.0, 0.0)
-    scale: Vec3 = (1.0, 1.0, 1.0)
-
-
-class SceneObjectSpec(BaseModel):
-    """Coarse geometry, material, and kinematic trajectory for one scene object."""
-
-    object_id: str
-    label: str
-    primitive: PrimitiveKind = "box"
-    size_m: Vec3 = Field(
-        default=(0.08, 0.08, 0.08),
-        description="Half-extents (hx, hy, hz) in meters.",
-    )
-    color_rgba: RgbaColor = (0.5, 0.5, 0.5, 1.0)
-    mass_kg: float = Field(default=0.3, gt=0.0)
-    friction: float = Field(default=0.6, ge=0.0, le=2.0)
-    is_dynamic: bool = True
-    material_hint: str = "rigid_solid"
-    visual_mesh_path: str | None = Field(
-        default=None,
-        description="Optional visual mesh path (.obj) generated by image_to_3d_sim.",
-    )
-    texture_path: str | None = Field(
-        default=None,
-        description="Optional baked 2D UV texture path (.png) for visual_mesh_path.",
-    )
-    collision_mesh_paths: list[str] = Field(
-        default_factory=list,
-        description="Optional CoACD convex collision hull paths (.obj) for MuJoCo physics.",
-    )
-    keyframes: list[KeyframePose] = Field(min_length=1)
-
-
 class CameraSpec(BaseModel):
-    """Pinhole camera pose targeting the scene center."""
+    """Pinhole camera pose and intrinsics for rendering and projection."""
 
     name: str
     position: Vec3
-    target: Vec3 = (0.0, 0.0, 0.12)
-    fov_y_deg: float = Field(default=49.1, gt=5.0, lt=140.0)
+    target: Vec3 = (0.0, 0.0, 0.08)
+    up: Vec3 = (0.0, 0.0, 1.0)
+    fov_deg: float = Field(default=45.0, gt=5.0, lt=160.0)
+    width: int = Field(default=320, ge=32)
+    height: int = Field(default=240, ge=32)
 
 
-class CoarseSceneSpec(BaseModel):
-    """Layer-1/2/3 editable 4D scene hypothesis compiled to MJCF or Blender."""
+class KeyframePose(BaseModel):
+    """One timed 3D pose keyframe for a scene entity or part."""
 
-    case_id: str
-    backend: AssetBackend
-    regime: PhysicalRegime
-    num_frames: int = Field(ge=1)
-    fps: float = Field(default=24.0, gt=0.0)
-    floor_z: float = 0.0
-    cameras: list[CameraSpec] = Field(min_length=1)
-    objects: list[SceneObjectSpec] = Field(min_length=1)
-    notes: list[str] = Field(default_factory=list)
-
-
-class EscalationWindow(BaseModel):
-    """Temporal window selected for Layer-2 local physics escalation."""
-
-    start_frame: int = Field(ge=0)
-    end_frame: int = Field(ge=0)
-    source: WindowSource
-    reason: str
-
-
-class AnomalyReport(BaseModel):
-    """Layer-3 failure-aware anomaly detection and fallback routing decision."""
-
-    triggered: bool
-    non_rigid_shape_cv: float = Field(default=0.0, ge=0.0)
-    physics_tracking_err_m: float = Field(default=0.0, ge=0.0)
-    silhouette_drop: float = Field(default=0.0)
-    fallback_mode: ExecutionMode = "physics_sim"
-    reason: str = ""
-
-
-# ---------------------------------------------------------------------------
-# Dual-axis evaluation reports
-# ---------------------------------------------------------------------------
+    frame_idx: int = Field(ge=0)
+    position: Vec3
+    quat_wxyz: QuatWxyz = (1.0, 0.0, 0.0, 0.0)
+    scale: Vec3 = (1.0, 1.0, 1.0)
 
 
 class ViewVisualMetrics(BaseModel):
-    """Per-view visual comparison metrics against MVOIK-4D RGBA ground truth."""
+    """Aggregated visual metrics for one evaluation camera viewpoint."""
 
     view_name: str
     num_frames: int = Field(ge=1)
     silhouette_iou: float = Field(ge=0.0, le=1.0)
     masked_psnr_db: float
-    masked_mae: float = Field(ge=0.0, le=1.0)
+    masked_mae: float = Field(ge=0.0)
     patch_cosine_sim: float = Field(ge=-1.0, le=1.0)
 
 
 class VisualMetrics(BaseModel):
-    """Aggregated multi-view visual fidelity metrics for one case."""
+    """Multi-view aggregated visual fidelity metrics."""
 
     mean_silhouette_iou: float = Field(ge=0.0, le=1.0)
     mean_masked_psnr_db: float
-    mean_masked_mae: float = Field(ge=0.0, le=1.0)
+    mean_masked_mae: float = Field(ge=0.0)
     mean_patch_cosine_sim: float = Field(ge=-1.0, le=1.0)
     per_view: list[ViewVisualMetrics] = Field(default_factory=list)
 
 
-class PhysicsMetrics(BaseModel):
-    """Deterministic physical verification diagnostics from MuJoCo."""
+class InstanceTrackBundle(BaseModel):
+    """Temporal instance mask tracking output from a MaskTracker plugin."""
 
-    simulator: str = "mujoco"
-    num_steps: int = Field(ge=1)
-    stable: bool
-    object_permanence_ok: bool
-    max_penetration_m: float = Field(ge=0.0)
-    floating_frame_ratio: float = Field(ge=0.0, le=1.0)
-    support_stability_score: float = Field(ge=0.0, le=1.0)
-    trajectory_tracking_err_m: float = Field(default=0.0, ge=0.0)
-    counterfactual_survival: bool
-    notes: list[str] = Field(default_factory=list)
+    cutoff_frame: int = Field(ge=1)
+    frame_indices: list[int] = Field(default_factory=list)
+    instance_ids: list[str] = Field(default_factory=list)
+    visibility_by_instance: dict[str, list[float]] = Field(default_factory=dict)
+    area_ratio_by_instance: dict[str, list[float]] = Field(default_factory=dict)
+    mean_flow_mag: list[float] = Field(default_factory=list)
+    contact_proximity_px: list[float] = Field(default_factory=list)
+    detected_split_frame: int | None = None
+    detected_compression_peak: int | None = None
+    anomalous_occlusion_pairs: list[tuple[str, str]] = Field(default_factory=list)
+    tracker_id: str = "unspecified"
 
 
-class DualAxisReport(BaseModel):
-    """Combined visual + physical evaluation report for one MVOIK-4D case."""
+class CameraDepthBundle(BaseModel):
+    """Estimated camera parameters, metric scale, and floor plane from DepthCamera plugin."""
 
-    case_id: str
-    regime: PhysicalRegime
-    method_tag: str
-    execution_mode: ExecutionMode = "kinematic"
-    anomaly_triggered: bool = False
-    visual: VisualMetrics | None = None
-    physics: PhysicsMetrics | None = None
-    wall_time_s: float = Field(default=0.0, ge=0.0)
-    vlm_tokens_used: int = Field(default=0, ge=0)
+    estimator_id: str
+    metric_scale: bool = True
+    floor_z_m: float = 0.0
+    floor_normal: Vec3 = (0.0, 0.0, 1.0)
+    camera: CameraSpec = Field(
+        default_factory=lambda: CameraSpec(name="input", position=(0.0, -1.2, 0.55))
+    )
+    depth_stats_m: dict[str, tuple[float, float]] = Field(default_factory=dict)
+
+
+class LiftedAssetRecord(BaseModel):
+    """One 3D asset lifted for an entity (optionally carrying scene-aligned pose and parts)."""
+
+    entity_id: str
+    mesh_path: Path | None = None
+    primitive_fallback: PrimitiveKind = "box"
+    size_m: Vec3 = (0.08, 0.08, 0.08)
+    scene_position: Vec3 | None = None
+    scene_quat_wxyz: QuatWxyz | None = None
+    pre_segmented_part_paths: dict[str, Path] = Field(default_factory=dict)
+
+
+class LiftedAssetBundle(BaseModel):
+    """Collection of lifted 3D assets from an AssetLifter plugin."""
+
+    lifter_id: str
+    provides_scene_pose: bool = False
+    provides_parts: bool = False
+    assets: dict[str, LiftedAssetRecord] = Field(default_factory=dict)
+
+
+class PartGeometryNode(BaseModel):
+    """One mechanical part node in a multi-granularity decomposition."""
+
+    part_id: str
+    entity_id: str
+    label: str
+    mesh_path: Path | None = None
+    primitive: PrimitiveKind = "box"
+    size_m: Vec3 = (0.06, 0.06, 0.06)
+    local_offset_m: Vec3 = (0.0, 0.0, 0.0)
+
+
+class MultiGranularityPartGraph(BaseModel):
+    """Entity -> Part decomposition with contact adjacency across sibling parts."""
+
+    decomposer_id: str
+    parts_by_entity: dict[str, list[PartGeometryNode]] = Field(default_factory=dict)
+    internal_adjacency: list[tuple[str, str]] = Field(default_factory=list)

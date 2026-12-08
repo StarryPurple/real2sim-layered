@@ -18,11 +18,11 @@ from real2sim_layered.eval import (
     run_leak_free_prefix_check,
 )
 from real2sim_layered.schemas import (
-    LayeredMode,
+    ActivationMode,
     MvoikCase,
     PerturbationMetrics,
     PhysicalRegime,
-    UnifiedPhysicsDiagnostics,
+    PhysicsDiagnostics,
 )
 
 
@@ -218,11 +218,12 @@ def test_dual_track_report_assembly_and_markdown_across_regimes() -> None:
     )
     rigid_report = assemble_dual_track_report(
         rigid_case,
-        method_tag="layered_v1",
-        committed_modes={"brick": LayeredMode.L3_RIGID},
+        method_tag="factorized",
+        committed_modes={"brick": ActivationMode.L3_AUTONOMOUS},
         recon_pred_by_view={"eval_0": [pred_good, pred_good]},
         recon_gt_by_view={"eval_0": [gt_frame, gt_frame]},
-        physics=UnifiedPhysicsDiagnostics(
+        physics=PhysicsDiagnostics(
+            backend_id="mujoco",
             num_steps=100,
             stable=True,
             scale_normalized_max_pen=0.012,
@@ -234,7 +235,7 @@ def test_dual_track_report_assembly_and_markdown_across_regimes() -> None:
             ),
         ),
         prefix_forecast=rigid_forecast,
-        meta=DualTrackRunMeta(wall_time_s=3.45, router_tokens_used=512),
+        meta=DualTrackRunMeta(wall_time_s=3.45, reasoner_tokens_used=512),
     )
 
     split_case = _make_case("0021_melon_cut_1", PhysicalRegime.TOPOLOGICAL_SPLIT, num_frames=10)
@@ -247,11 +248,15 @@ def test_dual_track_report_assembly_and_markdown_across_regimes() -> None:
     )
     split_report = assemble_dual_track_report(
         split_case,
-        method_tag="layered_v1",
-        committed_modes={"knife": LayeredMode.L1_CARRY, "melon_a": LayeredMode.L3_RIGID},
+        method_tag="factorized",
+        committed_modes={
+            "knife": ActivationMode.L1_DRIVEN,
+            "melon_a": ActivationMode.L3_AUTONOMOUS,
+        },
         recon_pred_by_view={"eval_0": [pred_shifted, pred_shifted]},
         recon_gt_by_view={"eval_0": [gt_frame, gt_frame]},
-        physics=UnifiedPhysicsDiagnostics(
+        physics=PhysicsDiagnostics(
+            backend_id="mujoco",
             num_steps=100,
             stable=True,
             warning_flags={"BADQACC": 1},
@@ -265,7 +270,7 @@ def test_dual_track_report_assembly_and_markdown_across_regimes() -> None:
             ),
         ),
         prefix_forecast=split_forecast,
-        meta=DualTrackRunMeta(wall_time_s=5.10, router_tokens_used=640),
+        meta=DualTrackRunMeta(wall_time_s=5.10, reasoner_tokens_used=640),
     )
 
     deform_case = _make_case("0013_sponge_press_1", PhysicalRegime.DEFORMABLE, num_frames=10)
@@ -278,16 +283,17 @@ def test_dual_track_report_assembly_and_markdown_across_regimes() -> None:
     )
     deform_report = assemble_dual_track_report(
         deform_case,
-        method_tag="layered_v1",
-        committed_modes={"sponge": LayeredMode.L3_FLEX},
+        method_tag="factorized",
+        committed_modes={"sponge": ActivationMode.L3_AUTONOMOUS},
         recon_pred_by_view={"eval_0": [pred_shifted, pred_shifted]},
         recon_gt_by_view={"eval_0": [gt_frame, gt_frame]},
-        physics=UnifiedPhysicsDiagnostics(
+        physics=PhysicsDiagnostics(
+            backend_id="mujoco",
             num_steps=120,
             stable=True,
             scale_normalized_max_pen=0.031,
             handover_max_vel_jump_mps=0.08,
-            elastic_fallback_used=True,
+            cavity_conflict_detected=True,
             perturbation=PerturbationMetrics(
                 eligible_bodies=1,
                 survived_bodies=0,
@@ -296,32 +302,33 @@ def test_dual_track_report_assembly_and_markdown_across_regimes() -> None:
             ),
         ),
         prefix_forecast=deform_forecast,
-        meta=DualTrackRunMeta(wall_time_s=7.25, router_tokens_used=700),
+        meta=DualTrackRunMeta(wall_time_s=7.25, reasoner_tokens_used=700),
     )
 
     ood_case = _make_case("0042_water_pour_1", PhysicalRegime.MULTIPHYSICS_OOD, num_frames=10)
     ood_report = assemble_dual_track_report(
         ood_case,
-        method_tag="layered_v1",
-        committed_modes={"water": LayeredMode.L0_OOD},
+        method_tag="factorized",
+        committed_modes={"water": ActivationMode.L0_OOD},
         recon_pred_by_view=None,
         recon_gt_by_view={"eval_0": [gt_frame, gt_frame]},
-        physics=UnifiedPhysicsDiagnostics(
+        physics=PhysicsDiagnostics(
+            backend_id="mujoco",
             num_steps=1,
             stable=True,
             perturbation=PerturbationMetrics(abstained_count=1),
         ),
         prefix_forecast=None,
-        meta=DualTrackRunMeta(wall_time_s=0.40, router_tokens_used=280),
+        meta=DualTrackRunMeta(wall_time_s=0.40, reasoner_tokens_used=280),
     )
 
     assert rigid_report.recon_mean_iou == pytest.approx(1.0)
     assert rigid_report.wall_time_s == pytest.approx(3.45)
-    assert rigid_report.router_tokens_used == 512
+    assert rigid_report.reasoner_tokens_used == 512
     assert split_report.prefix_forecast is not None
     assert split_report.prefix_forecast.missing_child_penalty == pytest.approx(0.25)
     assert deform_report.physics is not None
-    assert deform_report.physics.elastic_fallback_used is True
+    assert deform_report.physics.cavity_conflict_detected is True
     assert ood_report.recon_mean_iou == 0.0
     assert ood_report.prefix_forecast is None
 
@@ -340,10 +347,10 @@ def test_dual_track_report_assembly_and_markdown_across_regimes() -> None:
     assert "0021_melon_cut_1" in table
     assert "0013_sponge_press_1" in table
     assert "0042_water_pour_1" in table
-    assert "L3_RIGID" in table
-    assert "L3_FLEX" in table
+    assert "L3_AUTONOMOUS" in table
+    assert "L1_DRIVEN" in table
     assert "L0_OOD" in table
-    assert "elastic_fallback" in table
+    assert "cavity_conflict" in table
     assert "abstain=1 (L0_OOD)" in table
     assert "warn=2" in table
     assert "0.25" in table

@@ -99,7 +99,6 @@ max-args = 8
 
 [tool.ruff.lint.per-file-ignores]
 "src/real2sim_layered/cli.py" = ["T201"]  # CLI entrypoint prints user-facing tables/status
-"src/real2sim_layered/train_cli.py" = ["T201"]  # Training CLI prints user-facing status
 "scripts/*.py" = ["T201"]  # CLI helper scripts print status output
 "tests/*.py" = ["T201"]
 

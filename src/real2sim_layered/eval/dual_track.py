@@ -14,18 +14,18 @@ from pydantic import BaseModel
 
 from real2sim_layered.eval.metrics import evaluate_multiview_rgba
 from real2sim_layered.schemas import (
-    DualTrackEvalReport,
-    LayeredMode,
+    ActivationMode,
+    DualTrackReport,
     MvoikCase,
+    PhysicsDiagnostics,
     PrefixForecastMetrics,
-    UnifiedPhysicsDiagnostics,
 )
 
 _ABSTENTION_MODES = frozenset(
     {
-        LayeredMode.L0_OOD,
-        LayeredMode.L0_LOW_GAIN,
-        LayeredMode.L0_INFEASIBLE,
+        ActivationMode.L0_OOD,
+        ActivationMode.L0_LOW_GAIN,
+        ActivationMode.L0_INFEASIBLE,
     }
 )
 
@@ -36,10 +36,13 @@ class _CorruptedTailSentinel:
 
 @dataclass(frozen=True)
 class DualTrackRunMeta:
-    """Execution cost metadata attached to a dual-track evaluation report."""
+    """Execution cost and backend metadata attached to a dual-track evaluation report."""
 
+    backend_id: str = "unspecified"
     wall_time_s: float = 0.0
-    router_tokens_used: int = 0
+    reasoner_tokens_used: int = 0
+    refinement_rounds: int = 0
+    plugin_shift_warnings: tuple[str, ...] = ()
 
 
 def compute_prefix_cutoff(num_frames: int, prefix_ratio: float = 0.8) -> int:
@@ -225,15 +228,16 @@ def assemble_dual_track_report(
     case: MvoikCase,
     *,
     method_tag: str,
-    committed_modes: dict[str, LayeredMode],
+    committed_modes: dict[str, ActivationMode],
     recon_pred_by_view: dict[str, list[np.ndarray]] | None = None,
     recon_gt_by_view: dict[str, list[np.ndarray]] | None = None,
-    physics: UnifiedPhysicsDiagnostics | None = None,
+    physics: PhysicsDiagnostics | None = None,
     prefix_forecast: PrefixForecastMetrics | None = None,
     meta: DualTrackRunMeta | None = None,
-) -> DualTrackEvalReport:
-    """Assemble a decoupled DualTrackEvalReport from Track A recon/physics and Track B forecast."""
+) -> DualTrackReport:
+    """Assemble a decoupled DualTrackReport from Track A recon/physics and Track B forecast."""
     run_meta = meta or DualTrackRunMeta()
+    backend_id = physics.backend_id if physics is not None else run_meta.backend_id
     recon_mean_iou = 0.0
     recon_masked_psnr_db = 0.0
     recon_patch_cosine_sim = 0.0
@@ -243,10 +247,11 @@ def assemble_dual_track_report(
         recon_masked_psnr_db = visual.mean_masked_psnr_db
         recon_patch_cosine_sim = visual.mean_patch_cosine_sim
 
-    return DualTrackEvalReport(
+    return DualTrackReport(
         case_id=case.case_id,
         regime=case.regime,
         method_tag=method_tag,
+        backend_id=backend_id,
         committed_modes=dict(committed_modes),
         recon_available=recon_pred_by_view is not None and recon_gt_by_view is not None,
         recon_mean_iou=recon_mean_iou,
@@ -254,21 +259,23 @@ def assemble_dual_track_report(
         recon_patch_cosine_sim=recon_patch_cosine_sim,
         physics=physics,
         prefix_forecast=prefix_forecast,
+        refinement_rounds=run_meta.refinement_rounds,
+        plugin_shift_warnings=list(run_meta.plugin_shift_warnings),
         wall_time_s=run_meta.wall_time_s,
-        router_tokens_used=run_meta.router_tokens_used,
+        reasoner_tokens_used=run_meta.reasoner_tokens_used,
     )
 
 
-def _format_modes(committed_modes: dict[str, LayeredMode]) -> str:
-    """Format committed per-object modes compactly."""
+def _format_modes(committed_modes: dict[str, ActivationMode]) -> str:
+    """Format committed per-entity activation modes compactly."""
     if not committed_modes:
         return "—"
     unique_modes = sorted({mode.value for mode in committed_modes.values()})
     return f"`{','.join(unique_modes)}`"
 
 
-def _format_abstentions_and_warnings(rep: DualTrackEvalReport) -> str:
-    """Summarize L0 abstentions, solver warnings, instability, and elastic fallback flags."""
+def _format_abstentions_and_warnings(rep: DualTrackReport) -> str:
+    """Summarize L0 abstentions, solver warnings, cavity conflicts, and instability flags."""
     tags: list[str] = []
     abstain_modes = sorted(
         {mode.value for mode in rep.committed_modes.values() if mode in _ABSTENTION_MODES}
@@ -286,16 +293,16 @@ def _format_abstentions_and_warnings(rep: DualTrackEvalReport) -> str:
         )
         if warn_count > 0:
             tags.append(f"warn={warn_count}")
-        if rep.physics.elastic_fallback_used:
-            tags.append("elastic_fallback")
+        if rep.physics.cavity_conflict_detected:
+            tags.append("cavity_conflict")
         if not rep.physics.stable:
             tags.append("unstable")
 
     return ", ".join(tags) if tags else "none"
 
 
-def _format_report_row(rep: DualTrackEvalReport, *, rollout_only: bool) -> str:
-    """Format one DualTrackEvalReport as a single Markdown table row."""
+def _format_report_row(rep: DualTrackReport, *, rollout_only: bool) -> str:
+    """Format one DualTrackReport as a single Markdown table row."""
     modes = _format_modes(rep.committed_modes)
     show_recon = rep.recon_available is not False and not rollout_only
     recon_iou = "—" if not show_recon else f"{rep.recon_mean_iou:.3f}"
@@ -319,7 +326,7 @@ def _format_report_row(rep: DualTrackEvalReport, *, rollout_only: bool) -> str:
 
 
 def format_dual_track_markdown(
-    reports: list[DualTrackEvalReport], *, rollout_only: bool = False
+    reports: list[DualTrackReport], *, rollout_only: bool = False
 ) -> str:
     """Render a compact dual-track (Track A recon/physics + Track B 80% forecast) Markdown table."""
     header = (

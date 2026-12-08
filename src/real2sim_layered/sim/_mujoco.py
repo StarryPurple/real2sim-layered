@@ -12,7 +12,7 @@ from typing import TYPE_CHECKING, Any, ClassVar, TypeAlias, cast
 import mujoco
 import numpy as np
 
-from real2sim_layered.schemas import CompiledTopologyPlan, ConstraintKind
+from real2sim_layered.schemas import FactorizedSceneIR, MechanicsConstraintKind
 
 _mj: Any = cast(Any, mujoco)
 
@@ -102,22 +102,27 @@ WeldSchedule = Mapping[int, str | Iterable[str | WeldEvent]]
 ResolvedWeldSchedule = dict[int, dict[int, bool]]
 
 
-def build_weld_schedule(
-    plan: CompiledTopologyPlan, steps_per_frame: float, num_steps: int
+def build_coupling_schedule(
+    ir: FactorizedSceneIR, steps_per_frame: float, num_steps: int
 ) -> dict[int, list[WeldEvent]]:
-    """Convert predeclared weld changes from source frames to solver step boundaries."""
+    """Convert bilateral/cohesive coupling changes from IR frames to MuJoCo step boundaries."""
     events: dict[int, list[WeldEvent]] = defaultdict(list)
-    for weld in plan.constraints:
-        if weld.kind != ConstraintKind.WELD:
+    releasable_kinds = {
+        MechanicsConstraintKind.BILATERAL_COUPLING,
+        MechanicsConstraintKind.COHESIVE_INTERFACE,
+    }
+    for constraint in ir.constraints:
+        if constraint.kind not in releasable_kinds:
             continue
-        if weld.active_from_frame > 0 and (
-            weld.release_frame is None or weld.active_from_frame < weld.release_frame
+        if constraint.active_from_frame > 0 and (
+            constraint.release_frame is None
+            or constraint.active_from_frame < constraint.release_frame
         ):
-            step = min(num_steps - 1, round(weld.active_from_frame * steps_per_frame))
-            events[step].append(WeldEvent(weld.constraint_id, True))
-        if weld.release_frame is not None:
-            step = min(num_steps - 1, round(weld.release_frame * steps_per_frame))
-            events[step].append(WeldEvent(weld.constraint_id, False))
+            step = min(num_steps - 1, round(constraint.active_from_frame * steps_per_frame))
+            events[step].append(WeldEvent(constraint.constraint_id, True))
+        if constraint.release_frame is not None and not constraint.persistent:
+            step = min(num_steps - 1, round(constraint.release_frame * steps_per_frame))
+            events[step].append(WeldEvent(constraint.constraint_id, False))
     return events
 
 

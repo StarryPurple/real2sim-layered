@@ -1,48 +1,46 @@
-"""Unified OpenAI-compatible VLM client with Pydantic structured IKG extraction."""
+"""OpenAI-compatible Vision-Language client for factorized scene reasoning."""
 
 from __future__ import annotations
 
 import base64
+import hashlib
 import io
 import json
 import re
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Protocol
+from typing import Any, Protocol, cast
 
 from openai import OpenAI
 from PIL import Image
 from pydantic import ValidationError
 
-from real2sim_layered.schemas import (
-    AssetBackend,
-    InteractionGraph,
-    MvoikCase,
-    PhysicalRegime,
-    VlmConfig,
-)
+from real2sim_layered.schemas import FactorizedSceneIR, MvoikCase, PhysicsDiagnostics, VlmConfig
 from real2sim_layered.tools.mvoik4d import anonymize_case_token, sample_frame_indices
 
-_SYSTEM_PROMPT = """\
-You are a physical 4D scene understanding agent for Real2Sim reconstruction.
+FACTORIZED_SYSTEM_PROMPT = """\
+You are a physical 4D scene reasoning agent for Real2Sim reconstruction.
 Given ordered RGBA key frames from a monocular video of multi-object interactions,
-output ONLY a single valid JSON object conforming strictly to the requested schema.
-Do not wrap prose outside the JSON object.
+output ONLY a single valid JSON object conforming strictly to FactorizedSceneIR.
+Never output prose outside the JSON object.
 
-Regime definitions:
-- "rigid": gravity, tipping, sliding, collision, or support transfer between rigid solids.
-- "occluded_kinematic": rigid objects covering, uncovering, or shuffling other objects (occlusion / permanence).
-- "deformable": elastic or soft-body compression, squeezing, bending, or folding under contact.
-- "topological_split": cutting, slicing, or peeling that splits one object into multiple parts.
-- "multiphysics_ood": combustion, liquids, fluid jets, or airflow outside rigid/elastic mechanics.
-
-Backend definitions:
-- "procedural_blender": parametric procedural primitives in Blender.
-- "sim_proxy": simulation-ready primitive/convex proxies in MuJoCo/Blender.
-- "image_to_3d_sim": detailed mesh lifting with convex decomposition.
+Orthogonal physical rules:
+- Decompose each physical object into Entity (separable unit: topology, forcing, observability)
+  and one or more Parts (constitutive mechanics, contact interface, internal boundary_attachment).
+- Never force separability and deformability into mutually exclusive labels: e.g., a detached
+  backpack is ONE detachable entity with stiff shell part + flexible_1d_2d strap parts joined
+  by persistent boundary_attachment constraints.
+- Use engine-agnostic mechanics constraints only: bilateral_coupling, cohesive_interface,
+  boundary_attachment, revolute_joint, prismatic_joint, pairwise_contact_exclusion,
+  hollow_shell_collider.
 """
 
 _JSON_BLOCK_RE = re.compile(r"```(?:json)?\s*(\{.*?\})\s*```", re.DOTALL)
+
+
+def factorized_prompt_digest() -> str:
+    """Return deterministic SHA-256 fingerprint of the active system prompt template."""
+    return hashlib.sha256(FACTORIZED_SYSTEM_PROMPT.encode("utf-8")).hexdigest()
 
 
 class _CompletionsEndpoint(Protocol):
@@ -88,10 +86,13 @@ def compute_union_alpha_bbox(
             x1 = max(x1, bx1)
             y1 = max(y1, by1)
 
-    if x0 is None or y0 is None or img_w == 0 or img_h == 0:
+    if x0 is None or y0 is None or img_w <= 0 or img_h <= 0:
         return None
-    pad_x = round(max(1, x1 - x0) * pad_ratio)
-    pad_y = round(max(1, y1 - y0) * pad_ratio)
+
+    bw = max(1, x1 - x0)
+    bh = max(1, y1 - y0)
+    pad_x = round(bw * pad_ratio)
+    pad_y = round(bh * pad_ratio)
     return (
         max(0, x0 - pad_x),
         max(0, y0 - pad_y),
@@ -100,190 +101,129 @@ def compute_union_alpha_bbox(
     )
 
 
-def encode_frame_data_url(
+def _encode_image_data_url(
     path: Path,
+    *,
     max_side: int = 512,
-    crop_bbox: tuple[int, int, int, int] | None = None,
+    crop_box: tuple[int, int, int, int] | None = None,
 ) -> str:
-    """Composite an RGBA frame onto white background, optionally crop to ROI, and JPEG-encode."""
     with Image.open(path) as img:
         rgba = img.convert("RGBA")
-        if crop_bbox is not None:
-            rgba = rgba.crop(crop_bbox)
-        bg = Image.new("RGBA", rgba.size, (255, 255, 255, 255))
-        composited = Image.alpha_composite(bg, rgba).convert("RGB")
-        width, height = composited.size
-        longest = max(width, height)
-        if longest > max_side:
-            scale = max_side / float(longest)
-            composited = composited.resize(
-                (max(1, round(width * scale)), max(1, round(height * scale))),
-                Image.Resampling.BILINEAR,
-            )
+        if crop_box is not None:
+            rgba = rgba.crop(crop_box)
+        bg = Image.new("RGB", rgba.size, (255, 255, 255))
+        bg.paste(rgba, mask=rgba.getchannel("A"))
+        bg.thumbnail((max_side, max_side), Image.Resampling.BILINEAR)
         buf = io.BytesIO()
-        composited.save(buf, format="JPEG", quality=85)
+        bg.save(buf, format="JPEG", quality=85)
     b64 = base64.b64encode(buf.getvalue()).decode("ascii")
     return f"data:image/jpeg;base64,{b64}"
 
 
-def extract_json_payload(raw_text: str) -> dict[str, Any]:
-    """Extract the first JSON object from model output (handles optional markdown code fences)."""
-    cleaned = raw_text.strip()
-    if "</think>" in cleaned:
-        cleaned = cleaned.split("</think>", 1)[1].strip()
-    fence = _JSON_BLOCK_RE.search(cleaned)
-    if fence:
-        cleaned = fence.group(1).strip()
-    start = cleaned.find("{")
-    end = cleaned.rfind("}")
-    if start == -1 or end == -1 or end <= start:
-        raise ValueError(f"No JSON object found in VLM output: {raw_text[:200]!r}")
-    parsed = json.loads(cleaned[start : end + 1])
-    if not isinstance(parsed, dict):
-        raise ValueError("Parsed VLM JSON payload must be an object.")
-    return parsed
+def _extract_json_text(raw_text: str) -> str:
+    match = _JSON_BLOCK_RE.search(raw_text)
+    if match is not None:
+        return match.group(1).strip()
+    start = raw_text.find("{")
+    end = raw_text.rfind("}")
+    if start != -1 and end > start:
+        return raw_text[start : end + 1].strip()
+    return raw_text.strip()
 
 
-def _anonymize_case_id(case_id: str) -> str:
-    """Strip semantic action/object words from MVOIK-4D folder names to avoid prompt leakage."""
-    return anonymize_case_token(case_id)
-
-
-def _build_ikg_prompt(
-    case: MvoikCase,
-    sampled_indices: list[int],
-    *,
-    blind_case_id: bool = True,
-) -> str:
-    prompt_id = _anonymize_case_id(case.case_id) if blind_case_id else case.case_id
-    regimes = " | ".join(PhysicalRegime)
-    backends = " | ".join(AssetBackend)
-    schema_hint = {
-        "case_id": prompt_id,
-        "summary": "One-sentence description of what physically happens.",
-        "dominant_regime": regimes,
-        "recommended_backend": backends,
-        "objects": [
-            {
-                "object_id": "snake_case_id",
-                "label": "short object label",
-                "primitive_proxy": "box | sphere | cylinder | capsule | mesh",
-                "is_dynamic": True,
-                "material_hint": "rigid_solid | soft_elastic | fruit_cuttable | paper_thin | fluid",
-            }
-        ],
-        "intervals": [
-            {
-                "start_frame": 0,
-                "end_frame": case.num_frames - 1,
-                "subject_id": "snake_case_id",
-                "object_id": "snake_case_id",
-                "action": "verb phrase",
-                "contact_expected": True,
-                "occlusion_expected": False,
-                "requires_physics_escalation": True,
-                "regime": regimes,
-            }
-        ],
-        "confidence": 0.8,
-    }
-    return (
-        f"Clip ID: {prompt_id}\n"
-        f"Total frames: {case.num_frames} (sampled frame indices shown in order: {sampled_indices}).\n"
-        "Infer everything strictly from the provided visual frames.\n"
-        "Analyze the interacting objects, contact/occlusion intervals, and physical regime.\n"
-        "Return ONLY valid JSON matching this schema example (replace placeholder values):\n"
-        f"{json.dumps(schema_hint, indent=2)}"
-    )
-
-
-@dataclass(frozen=True)
-class VlmExtractionResult:
-    """Validated InteractionGraph plus token accounting and raw response text."""
-
-    graph: InteractionGraph
-    prompt_tokens: int
-    completion_tokens: int
-    total_tokens: int
-    raw_text: str
-
-
+@dataclass
 class OpenAICompatVlmClient:
-    """Unified OpenAI-compatible VLM client targeting local Qwen3.5-4B or remote APIs."""
+    """OpenAI-compatible Vision-Language client emitting validated FactorizedSceneIR."""
 
-    def __init__(self, config: VlmConfig, client: ChatCompletionsClient | None = None) -> None:
-        self.config = config
-        self._client: Any = client or OpenAI(
-            base_url=config.base_url,
-            api_key=config.api_key,
-            timeout=config.timeout_s,
-        )
+    config: VlmConfig
+    client: ChatCompletionsClient | None = None
 
-    def extract_ikg(
+    def _get_client(self) -> ChatCompletionsClient:
+        if self.client is None:
+            self.client = cast(
+                ChatCompletionsClient,
+                OpenAI(
+                    base_url=self.config.base_url,
+                    api_key=self.config.api_key,
+                    timeout=self.config.timeout_s,
+                ),
+            )
+        return self.client
+
+    def propose_ir(
         self,
         case: MvoikCase,
-        max_frames: int = 6,
-        image_max_side: int = 512,
-        max_attempts: int = 2,
         *,
-        blind_case_id: bool = True,
-    ) -> VlmExtractionResult:
-        """Sample frames from `case`, query the VLM, and validate an InteractionGraph."""
-        indices = sample_frame_indices(case.num_frames, max_frames=max_frames)
-        sampled_paths = [case.input_frames[idx] for idx in indices]
-        crop_bbox = compute_union_alpha_bbox(sampled_paths)
-        prompt_text = _build_ikg_prompt(case, indices, blind_case_id=blind_case_id)
-        content: list[dict[str, Any]] = [{"type": "text", "text": prompt_text}]
-        for frame_path in sampled_paths:
-            data_url = encode_frame_data_url(
-                frame_path, max_side=image_max_side, crop_bbox=crop_bbox
-            )
-            content.append({"type": "image_url", "image_url": {"url": data_url}})
+        max_frames: int = 6,
+        cutoff_frame: int | None = None,
+    ) -> FactorizedSceneIR:
+        """Propose an initial FactorizedSceneIR strictly from anonymized prefix frames."""
+        visible_frames = (
+            case.input_frames[:cutoff_frame] if cutoff_frame is not None else case.input_frames
+        )
+        indices = sample_frame_indices(len(visible_frames), max_frames=max_frames)
+        sampled_paths = [visible_frames[idx] for idx in indices]
+        crop_box = compute_union_alpha_bbox(sampled_paths)
+        case_token = anonymize_case_token(case.case_id)
+        schema_json = json.dumps(FactorizedSceneIR.model_json_schema(), indent=2)
 
-        messages: list[dict[str, Any]] = [
-            {"role": "system", "content": _SYSTEM_PROMPT},
-            {"role": "user", "content": content},
+        content: list[dict[str, Any]] = [
+            {
+                "type": "text",
+                "text": (
+                    f"Analyze clip '{case_token}' ({len(visible_frames)} visible frames; "
+                    f"sampled indices {indices}) and output valid JSON matching:\n{schema_json}"
+                ),
+            }
         ]
+        content.extend(
+            {
+                "type": "image_url",
+                "image_url": {"url": _encode_image_data_url(path, crop_box=crop_box)},
+            }
+            for path in sampled_paths
+        )
+        return self._call_and_parse(content, case_token=case_token)
 
-        last_err: Exception | None = None
-        total_prompt = 0
-        total_completion = 0
-        raw_text = ""
+    def refine_ir(
+        self,
+        ir: FactorizedSceneIR,
+        diagnostics: PhysicsDiagnostics,
+        *,
+        round_idx: int,
+    ) -> FactorizedSceneIR:
+        """Revise a FactorizedSceneIR given structured PhysicsDiagnostics from the simulator."""
+        prompt = (
+            f"Diagnostic revision round {round_idx}. Fix physical anomalies while preserving "
+            "valid orthogonal axes and Entity/Part granularity. Return updated FactorizedSceneIR JSON.\n"
+            f"Current IR:\n{ir.model_dump_json(indent=2)}\n"
+            f"Simulator Diagnostics:\n{diagnostics.model_dump_json(indent=2)}"
+        )
+        return self._call_and_parse([{"type": "text", "text": prompt}], case_token=ir.case_token)
 
-        for _ in range(max_attempts):
-            response = self._client.chat.completions.create(
-                model=self.config.model,
-                messages=messages,
-                max_tokens=self.config.max_tokens,
-                temperature=self.config.temperature,
-            )
-            usage = response.usage
-            if usage is not None:
-                total_prompt += int(usage.prompt_tokens or 0)
-                total_completion += int(usage.completion_tokens or 0)
-            raw_text = response.choices[0].message.content or ""
-            try:
-                payload = extract_json_payload(raw_text)
-                payload["case_id"] = case.case_id
-                graph = InteractionGraph.model_validate(payload)
-                return VlmExtractionResult(
-                    graph=graph,
-                    prompt_tokens=total_prompt,
-                    completion_tokens=total_completion,
-                    total_tokens=total_prompt + total_completion,
-                    raw_text=raw_text,
-                )
-            except (ValueError, json.JSONDecodeError, ValidationError) as exc:
-                last_err = exc
-                messages.append({"role": "assistant", "content": raw_text})
-                messages.append(
-                    {
-                        "role": "user",
-                        "content": (
-                            f"Previous output failed schema validation: {exc}. "
-                            "Return ONLY a corrected JSON object with valid enum values."
-                        ),
-                    }
-                )
-
-        raise RuntimeError(f"VLM IKG extraction failed after {max_attempts} attempts: {last_err}")
+    def _call_and_parse(
+        self, user_content: list[dict[str, Any]], *, case_token: str
+    ) -> FactorizedSceneIR:
+        resp = self._get_client().chat.completions.create(
+            model=self.config.model,
+            messages=[
+                {"role": "system", "content": FACTORIZED_SYSTEM_PROMPT},
+                {"role": "user", "content": user_content},
+            ],
+            temperature=self.config.temperature,
+            max_tokens=self.config.max_tokens,
+        )
+        raw_text = str(resp.choices[0].message.content or "")
+        tokens_used = int(getattr(getattr(resp, "usage", None), "total_tokens", 0) or 0)
+        try:
+            payload = json.loads(_extract_json_text(raw_text))
+            ir = FactorizedSceneIR.model_validate(payload)
+        except (json.JSONDecodeError, ValidationError) as exc:
+            raise ValueError(f"VLM output failed FactorizedSceneIR validation: {exc}") from exc
+        return ir.model_copy(
+            update={
+                "case_token": case_token,
+                "reasoner_tag": f"vlm:{self.config.model}",
+                "reasoner_tokens_used": tokens_used,
+            }
+        )
