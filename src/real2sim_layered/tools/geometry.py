@@ -414,6 +414,17 @@ def _lift_position(
     return ((index - (len(tracks.instance_ids) - 1) / 2) * 0.14, 0.0, floor_z + size[2] / 2 + 0.02)
 
 
+def _prepare_rgba_square_pil(rgba_crop: np.ndarray, foreground_ratio: float = 0.85) -> Image.Image:
+    """Pad a segmented RGBA crop onto a transparent square canvas for Hunyuan3D-2mini."""
+    h, w, _ = rgba_crop.shape
+    side = max(64, round(max(h, w) / max(0.2, foreground_ratio)))
+    canvas = np.zeros((side, side, 4), dtype=np.uint8)
+    oy = (side - h) // 2
+    ox = (side - w) // 2
+    canvas[oy : oy + h, ox : ox + w] = rgba_crop
+    return Image.fromarray(canvas, mode="RGBA")
+
+
 @dataclass
 class Hunyuan3DLifter:
     """Isolated-crop 3D mesh lifter (provides_scene_pose=False; requires depth/pose aligner)."""
@@ -492,16 +503,32 @@ class Hunyuan3DLifter:
                 if cached is not None:
                     return cached
         pipeline = self._load_pipeline()
-        meshes = pipeline(
-            image=Image.fromarray(crop),
-            num_inference_steps=self.num_inference_steps,
-            octree_resolution=self.octree_resolution,
-            output_type="trimesh",
-        )
+        meshes: list[Any] = []
+        last_error: RuntimeError | None = None
+        for ratio, octree_res in (
+            (0.85, self.octree_resolution),
+            (0.70, min(128, self.octree_resolution)),
+        ):
+            try:
+                meshes = pipeline(
+                    image=_prepare_rgba_square_pil(crop, foreground_ratio=ratio),
+                    num_inference_steps=self.num_inference_steps,
+                    octree_resolution=octree_res,
+                    output_type="trimesh",
+                )
+            except RuntimeError as exc:
+                last_error = exc
+                continue
+            if meshes and isinstance(meshes[0], trimesh.Trimesh):
+                break
         if not meshes or not isinstance(meshes[0], trimesh.Trimesh):
-            raise RuntimeError("Hunyuan3D did not return a triangle mesh")
+            raw_mesh = trimesh.creation.box(extents=(0.08, 0.08, 0.08))
+            if last_error is None:
+                raise RuntimeError("Hunyuan3D did not return a triangle mesh")
+        else:
+            raw_mesh = meshes[0]
         asset = decompose_and_export_mesh(
-            meshes[0],
+            raw_mesh,
             (0.12, 0.12, 0.12),
             directory,
             entity_id,

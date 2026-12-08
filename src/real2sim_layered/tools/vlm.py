@@ -190,10 +190,66 @@ def compute_union_alpha_bbox(
     )
 
 
+_COMPACT_IR_CONTRACT = """\
+Required JSON schema (output ONLY valid JSON, no markdown, no explanation):
+{
+  "case_token": "<string>",
+  "num_frames": <int>,
+  "fps": 10.0,
+  "floor_z_m": 0.0,
+  "entities": [
+    {
+      "entity_id": "<use detected entity_id>",
+      "label": "<short object name>",
+      "topology": "intact|detachable_coupling|fission_split|articulated_joint|merging_adhesion",
+      "forcing": "autonomous|agent_grasp|tool_mediated|self_actuated",
+      "observability": "fully_visible|contact_occluded|enclosed_unobserved",
+      "is_kinematic_carrier": false,
+      "split_parent_id": null,
+      "parts": [
+        {
+          "part_id": "<use detected part_id>",
+          "label": "<part name>",
+          "constitutive": "rigid|elastic_solid|flexible_1d_2d|plastic_or_fracture|fluid_or_multiphysics",
+          "interface": "convex_hull|hollow_cavity|boundary_attachment|friction_support",
+          "stiffness_tier": "soft|medium|stiff",
+          "primitive": "box|sphere|cylinder|capsule",
+          "size_m": [0.08, 0.08, 0.08],
+          "mass_kg": 0.2
+        }
+      ],
+      "keyframes": [
+        {"frame_idx": 0, "position": [0.0, 0.0, 0.12], "quat_wxyz": [1.0, 0.0, 0.0, 0.0]}
+      ]
+    }
+  ],
+  "constraints": [
+    {
+      "constraint_id": "<id>",
+      "kind": "bilateral_coupling|cohesive_interface|boundary_attachment|revolute_joint|prismatic_joint|pairwise_contact_exclusion|hollow_shell_collider",
+      "part_a": "<part_id>",
+      "part_b": "<part_id>",
+      "persistent": false,
+      "active_from_frame": 0,
+      "release_frame": null
+    }
+  ],
+  "handover_windows": [],
+  "notes": []
+}
+Rules:
+- Keep coordinates within tabletop workspace: x in [-0.28, 0.28], y in [-0.20, 0.20], z >= floor_z_m + size_m[2]/2 + 0.005 (z <= 0.45).
+- For fluid/combustion/syringe/pouring scenes outside solid mechanics, set part constitutive="fluid_or_multiphysics" so the engine routes to L0_OOD.
+- For hollow container containment (cups/lids covering objects), set interface="hollow_cavity" and include hollow_shell={"container_part_id": "...", "occupant_entity_id": "...", "open_face": "-z"}.
+- For cutting/splitting into 2 halves, emit 2 entities with topology="fission_split", split_parent_id="parent", and a cohesive_interface constraint with release_frame.
+- For elastic squeezing/compression, set constitutive="elastic_solid", stiffness_tier="soft", and continuum={"dim": 3, "grid_counts": [3, 3, 3], "spacing_m": [0.025, 0.025, 0.025]}.
+"""
+
+
 def _encode_image_data_url(
     path: Path,
     *,
-    max_side: int = 512,
+    max_side: int = 384,
     crop_box: tuple[int, int, int, int] | None = None,
 ) -> str:
     with Image.open(path) as img:
@@ -266,7 +322,6 @@ class OpenAICompatVlmClient:
         sampled_paths = [visible_frames[idx] for idx in indices]
         crop_box = compute_union_alpha_bbox(sampled_paths)
         case_token = anonymize_case_token(case.case_id)
-        schema_json = json.dumps(FactorizedSceneIR.model_json_schema(), indent=2)
 
         content: list[dict[str, Any]] = [
             {
@@ -279,7 +334,7 @@ class OpenAICompatVlmClient:
                     "observed; do not describe later frames as observations. "
                     "Centroids use full-original-frame pixels, not cropped image coordinates.\n"
                     f"Perception:\n{_perception_context(tracks, parts, depth, visible_count)}\n"
-                    f"Output valid JSON matching:\n{schema_json}"
+                    f"{_COMPACT_IR_CONTRACT}"
                 ),
             }
         ]
