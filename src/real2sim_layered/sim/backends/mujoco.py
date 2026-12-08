@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Iterable
 from dataclasses import dataclass
+from itertools import pairwise
 from typing import Any, cast
 from xml.etree import ElementTree as ET
 
@@ -28,7 +29,6 @@ from real2sim_layered.schemas.pipeline import BackendCapabilitySpec
 from real2sim_layered.sim._mujoco import (
     ScopedContactFilter,
     body_name_id,
-    body_pair_min_distance,
     eq_name_id,
     load_mjcf_model,
     mj_forward,
@@ -109,6 +109,11 @@ def _parent_constraints(ir: FactorizedSceneIR) -> dict[str, MechanicsConstraintS
             and constraint.kind != MechanicsConstraintKind.BOUNDARY_ATTACHMENT
         ):
             continue
+        if all(
+            parts[identity][0].is_kinematic_carrier
+            for identity in (constraint.part_a, constraint.part_b)
+        ):
+            continue
         if constraint.part_b in parents:
             raise ValueError(f"Multiple structural parents for {constraint.part_b}")
         if parts[constraint.part_a][1].constitutive != ConstitutiveKind.RIGID:
@@ -122,6 +127,71 @@ def _parent_constraints(ir: FactorizedSceneIR) -> dict[str, MechanicsConstraintS
             raise ValueError("Articulated joints require rigid children")
         parents[constraint.part_b] = constraint
     return parents
+
+
+def _mesh_geoms(body: ET.Element, part: PartSpec, asset: ET.Element) -> None:
+    if part.mesh_path is None:
+        raise ValueError("Mesh geometry requires a visual mesh path")
+    visual_name = f"{part.part_id}_vis"
+    ET.SubElement(asset, "mesh", name=visual_name, file=str(part.mesh_path.resolve()))
+    appearance = {"rgba": _numbers(part.rgba)}
+    if part.texture_path is not None:
+        ET.SubElement(
+            asset,
+            "texture",
+            name=f"{part.part_id}_tex",
+            type="2d",
+            file=str(part.texture_path.resolve()),
+        )
+        ET.SubElement(
+            asset,
+            "material",
+            name=f"{part.part_id}_mat",
+            texture=f"{part.part_id}_tex",
+            specular="0.2",
+            shininess="0.2",
+        )
+        appearance = {"material": f"{part.part_id}_mat"}
+    if not part.collision_mesh_paths:
+        ET.SubElement(
+            body,
+            "geom",
+            {},
+            name=part.part_id,
+            type="mesh",
+            mesh=visual_name,
+            mass=str(part.mass_kg),
+            friction="0.8 0.005 0.0001",
+            **appearance,
+        )
+        return
+    ET.SubElement(
+        body,
+        "geom",
+        {},
+        name=visual_name,
+        type="mesh",
+        mesh=visual_name,
+        contype="0",
+        conaffinity="0",
+        group="1",
+        mass="0",
+        **appearance,
+    )
+    for index, path in enumerate(part.collision_mesh_paths):
+        name = f"{part.part_id}_col_{index}"
+        ET.SubElement(asset, "mesh", name=name, file=str(path.resolve()))
+        ET.SubElement(
+            body,
+            "geom",
+            name=name,
+            type="mesh",
+            mesh=name,
+            group="3",
+            rgba="0 0 0 0",
+            mass=str(part.mass_kg / len(part.collision_mesh_paths)),
+            friction="0.8 0.005 0.0001",
+        )
 
 
 def _add_geoms(body: ET.Element, part: PartSpec, asset: ET.Element) -> None:
@@ -143,8 +213,8 @@ def _add_geoms(body: ET.Element, part: PartSpec, asset: ET.Element) -> None:
     if any(not np.isfinite(size) or size <= 0 for size in part.size_m):
         raise ValueError(f"Part dimensions must be positive and finite: {part.part_id}")
     if part.mesh_path is not None:
-        ET.SubElement(asset, "mesh", name=part.part_id, file=str(part.mesh_path.resolve()))
-        geometry = {"type": "mesh", "mesh": part.part_id}
+        _mesh_geoms(body, part, asset)
+        return
     else:
         half = np.asarray(part.size_m) / 2
         size = (
@@ -242,9 +312,7 @@ class _SceneLowering:
         parent = self.add_part(relation.part_a) if relation else self.world
         parent_pose = _pose(*self.parts[relation.part_a]) if relation else None
         pose = _relative_pose(_pose(entity, part), parent_pose)
-        if part.constitutive != ConstitutiveKind.RIGID:
-            if entity.is_kinematic_carrier:
-                raise ValueError("Kinematic carriers require rigid parts")
+        if part.constitutive != ConstitutiveKind.RIGID and not entity.is_kinematic_carrier:
             _add_flex(parent, part, pose, relation is not None)
             self.bodies[part_id] = parent
         else:
@@ -280,6 +348,11 @@ class _SceneLowering:
         equality = ET.SubElement(self.root, "equality")
         for constraint in constraints:
             if constraint.kind not in _WELDS:
+                continue
+            if all(
+                self.parts[identity][0].is_kinematic_carrier
+                for identity in (constraint.part_a, constraint.part_b)
+            ):
                 continue
             if any(
                 self.parts[part_id][1].constitutive != ConstitutiveKind.RIGID
@@ -344,6 +417,41 @@ class _Snapshot:
     model: Any
     state: dict[str, Any]
     muted_pairs: frozenset[tuple[int, int]]
+    manual_constraints: frozenset[str] = frozenset()
+
+
+def _interpolate_entity_pose(
+    entity: EntitySpec, frame_f: float
+) -> tuple[np.ndarray, Rotation] | None:
+    if not entity.keyframes:
+        return None
+    ordered = sorted(entity.keyframes, key=lambda key: key.frame_idx)
+    if len(ordered) == 1 or frame_f <= ordered[0].frame_idx:
+        k0 = ordered[0]
+        return np.asarray(k0.position, dtype=float), Rotation.from_quat(
+            k0.quat_wxyz, scalar_first=True
+        )
+    if frame_f >= ordered[-1].frame_idx:
+        k1 = ordered[-1]
+        return np.asarray(k1.position, dtype=float), Rotation.from_quat(
+            k1.quat_wxyz, scalar_first=True
+        )
+    for left, right in pairwise(ordered):
+        if left.frame_idx <= frame_f <= right.frame_idx:
+            span = max(1e-9, float(right.frame_idx - left.frame_idx))
+            alpha = (frame_f - left.frame_idx) / span
+            pos = (1.0 - alpha) * np.asarray(left.position, dtype=float) + alpha * np.asarray(
+                right.position, dtype=float
+            )
+            q_left = np.asarray(left.quat_wxyz, dtype=float)
+            q_right = np.asarray(right.quat_wxyz, dtype=float)
+            if float(np.dot(q_left, q_right)) < 0.0:
+                q_right = -q_right
+            q_mix = (1.0 - alpha) * q_left + alpha * q_right
+            norm = float(np.linalg.norm(q_mix))
+            q_unit = q_mix / norm if norm > 1e-12 else np.array([1.0, 0.0, 0.0, 0.0])
+            return pos, Rotation.from_quat(q_unit, scalar_first=True)
+    return None
 
 
 class MuJoCoSession:
@@ -358,12 +466,8 @@ class MuJoCoSession:
             constraint.constraint_id: constraint for constraint in self._ir.constraints
         }
         self._muted_pairs: set[tuple[int, int]] = set()
-        for constraint in self._ir.constraints:
-            if constraint.kind == MechanicsConstraintKind.PAIRWISE_CONTACT_EXCLUSION:
-                active = constraint.active_from_frame == 0 and (
-                    constraint.persistent or constraint.release_frame != 0
-                )
-                self.set_pair_collision(constraint.part_a, constraint.part_b, not active)
+        self._manual_constraints: set[str] = set()
+        self._apply_timeline_at_time(0.0)
         self._forward()
 
     @property
@@ -380,24 +484,77 @@ class MuJoCoSession:
         with ScopedContactFilter.mute(self.data, self._muted_pairs):
             mj_forward(self.model, self.data)
 
+    def _apply_kinematic_poses(self, frame_f: float) -> None:
+        for entity in self._ir.entities:
+            if not entity.is_kinematic_carrier or len(entity.keyframes) < 2:
+                continue
+            pose = _interpolate_entity_pose(entity, frame_f)
+            if pose is None:
+                continue
+            origin, rotation = pose
+            quat_wxyz = rotation.as_quat(scalar_first=True)
+            for part in entity.parts:
+                body_id = body_name_id(self.model, part.part_id)
+                if body_id is None:
+                    continue
+                mocap_id = int(self.model.body_mocapid[body_id])
+                if mocap_id >= 0:
+                    self.data.mocap_pos[mocap_id] = origin + rotation.apply(part.local_offset_m)
+                    self.data.mocap_quat[mocap_id] = quat_wxyz
+
+    def _apply_scheduled_constraints(self, frame_f: float) -> None:
+        for constraint in self._ir.constraints:
+            cid = constraint.constraint_id
+            if cid in self._manual_constraints:
+                continue
+            active = frame_f >= constraint.active_from_frame and (
+                constraint.persistent
+                or constraint.release_frame is None
+                or frame_f < constraint.release_frame
+            )
+            if constraint.kind == MechanicsConstraintKind.PAIRWISE_CONTACT_EXCLUSION:
+                body_a, body_b = self._body(constraint.part_a), self._body(constraint.part_b)
+                pair = (min(body_a, body_b), max(body_a, body_b))
+                if active:
+                    self._muted_pairs.add(pair)
+                else:
+                    self._muted_pairs.discard(pair)
+            elif constraint.kind in _WELDS:
+                eq_id = eq_name_id(self.model, cid)
+                if eq_id is not None:
+                    self.data.eq_active[eq_id] = active
+
+    def _apply_timeline_at_time(self, sim_time_s: float) -> None:
+        frame_f = sim_time_s * self._ir.fps
+        self._apply_kinematic_poses(frame_f)
+        self._apply_scheduled_constraints(frame_f)
+
     def step(self, num_steps: int = 1) -> None:
         if num_steps < 0:
             raise ValueError("num_steps must be nonnegative")
-        with ScopedContactFilter.mute(self.data, self._muted_pairs):
-            for _ in range(num_steps):
+        for _ in range(num_steps):
+            self._apply_timeline_at_time(float(self.data.time))
+            with ScopedContactFilter.mute(self.data, self._muted_pairs):
                 mj_step(self.model, self.data)
-            mj_forward(self.model, self.data)
+        self._apply_timeline_at_time(float(self.data.time))
+        self._forward()
 
     def snapshot(self) -> _Snapshot:
         state = snapshot_mj_state(self.model, self.data)
         state["qfrc_applied"] = self.data.qfrc_applied.copy()
         state["xfrc_applied"] = self.data.xfrc_applied.copy()
-        return _Snapshot(self.model, state, frozenset(self._muted_pairs))
+        return _Snapshot(
+            self.model,
+            state,
+            frozenset(self._muted_pairs),
+            frozenset(self._manual_constraints),
+        )
 
     def restore(self, snap: Any) -> None:
         if not isinstance(snap, _Snapshot) or snap.model is not self.model:
             raise ValueError("Snapshot must belong to this session's model")
         self._muted_pairs = set(snap.muted_pairs)
+        self._manual_constraints = set(snap.manual_constraints)
         self.data.qfrc_applied[:] = snap.state["qfrc_applied"]
         self.data.xfrc_applied[:] = snap.state["xfrc_applied"]
         with ScopedContactFilter.mute(self.data, self._muted_pairs):
@@ -407,6 +564,7 @@ class MuJoCoSession:
         constraint = self._constraints.get(constraint_id)
         if constraint is None:
             raise ValueError(f"Unknown constraint: {constraint_id!r}")
+        self._manual_constraints.add(constraint_id)
         if constraint.kind == MechanicsConstraintKind.PAIRWISE_CONTACT_EXCLUSION:
             self.set_pair_collision(constraint.part_a, constraint.part_b, not active)
         elif constraint.kind in _WELDS:
@@ -430,9 +588,25 @@ class MuJoCoSession:
         self._forward()
 
     def pair_signed_distance(self, part_a: str, part_b: str) -> float:
-        return body_pair_min_distance(
-            self.model, self.data, self._body(part_a), self._body(part_b), distmax=float("inf")
+        _mj.mj_kinematics(self.model, self.data)
+        return min(
+            (
+                float(_mj.mj_geomDistance(self.model, self.data, first, second, float("inf"), None))
+                for first in self._collision_geoms(part_a)
+                for second in self._collision_geoms(part_b)
+            ),
+            default=float("inf"),
         )
+
+    def _collision_geoms(self, part_id: str) -> list[int]:
+        body_id = self._body(part_id)
+        start = int(self.model.body_geomadr[body_id])
+        stop = start + int(self.model.body_geomnum[body_id])
+        return [
+            identity
+            for identity in range(start, stop)
+            if self.model.geom_contype[identity] or self.model.geom_conaffinity[identity]
+        ]
 
     def inject_state(self, state: HandoverState) -> None:
         """Write the primary freejoint's world pose and MuJoCo tangent velocity."""
@@ -478,7 +652,11 @@ class MuJoCoSession:
         )
 
     def render_views(
-        self, cameras: list[CameraSpec], frame_indices: list[int]
+        self,
+        cameras: list[CameraSpec],
+        frame_indices: list[int],
+        *,
+        scheduled_handovers: list[tuple[int, HandoverState]] | None = None,
     ) -> dict[str, list[np.ndarray]]:
         """Render absolute frame times at IR fps without changing the session state."""
         if len({camera.name for camera in cameras}) != len(cameras):
@@ -489,8 +667,19 @@ class MuJoCoSession:
             raise ValueError("Cannot render frames preceding the current simulation time")
         checkpoint = self.snapshot()
         frames: dict[str, dict[int, np.ndarray]] = {camera.name: {} for camera in cameras}
+        pending = sorted(scheduled_handovers or [], key=lambda item: item[0])
+        handover_idx = 0
         try:
             for frame in sorted(set(frame_indices)):
+                while handover_idx < len(pending) and pending[handover_idx][0] <= frame:
+                    h_frame, h_state = pending[handover_idx]
+                    h_steps = round(
+                        (h_frame / self._ir.fps - self.data.time) / self.model.opt.timestep
+                    )
+                    if h_steps > 0:
+                        self.step(h_steps)
+                    self.inject_state(h_state)
+                    handover_idx += 1
                 steps = round((frame / self._ir.fps - self.data.time) / self.model.opt.timestep)
                 self.step(max(0, steps))
                 for camera in cameras:
@@ -515,7 +704,11 @@ class MuJoCoSession:
         self.model.vis.global_.offheight = max(height, camera.height)
         try:
             with _mj.Renderer(self.model, height=camera.height, width=camera.width) as renderer:
-                renderer.update_scene(self.data)
+                options = _mj.MjvOption()
+                options.geomgroup[3] = 0
+                options.geomgroup[5] = 1
+                renderer.disable_segmentation_rendering()
+                renderer.update_scene(self.data, scene_option=options)
                 for view in renderer.scene.camera:
                     view.pos[:] = camera.position
                     view.forward[:] = direction
@@ -524,6 +717,17 @@ class MuJoCoSession:
                     view.frustum_top = view.frustum_near * np.tan(np.deg2rad(camera.fov_deg) / 2)
                     view.frustum_bottom = -view.frustum_top
                 rgb = renderer.render().astype(np.float32) / 255
-                return np.concatenate((rgb, np.ones((*rgb.shape[:2], 1), dtype=np.float32)), axis=2)
+                renderer.enable_segmentation_rendering()
+                try:
+                    segmentation = renderer.render()
+                finally:
+                    renderer.disable_segmentation_rendering()
+                floor_id = _mj.mj_name2id(self.model, _mj.mjtObj.mjOBJ_GEOM, "__floor")
+                foreground = (segmentation[..., 1] == _mj.mjtObj.mjOBJ_GEOM) & (
+                    segmentation[..., 0] != floor_id
+                )
+                foreground |= segmentation[..., 1] == _mj.mjtObj.mjOBJ_FLEX
+                alpha = foreground.astype(np.float32)[..., None]
+                return np.concatenate((rgb, alpha), axis=2)
         finally:
             self.model.vis.global_.offwidth, self.model.vis.global_.offheight = width, height

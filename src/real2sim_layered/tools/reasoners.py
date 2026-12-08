@@ -21,6 +21,7 @@ from real2sim_layered.schemas import (
     MultiGranularityPartGraph,
     MvoikCase,
     ObservabilityKind,
+    PartGeometryNode,
     PartSpec,
     PhysicsDiagnostics,
     SlotCapabilitySpec,
@@ -44,6 +45,54 @@ from real2sim_layered.tools.trackers import (
 from real2sim_layered.tools.vlm import OpenAICompatVlmClient
 
 
+def _mechanical_parts(nodes: list[PartGeometryNode], *, elastic: bool = False) -> list[PartSpec]:
+    return [
+        PartSpec(
+            part_id=node.part_id,
+            label=node.label,
+            constitutive=ConstitutiveKind.ELASTIC_SOLID if elastic else ConstitutiveKind.RIGID,
+            interface=InterfaceKind.CONVEX_HULL,
+            stiffness_tier=StiffnessTier.SOFT if elastic else StiffnessTier.STIFF,
+            primitive=node.primitive,
+            mesh_path=node.mesh_path,
+            texture_path=node.texture_path,
+            collision_mesh_paths=node.collision_mesh_paths,
+            rgba=node.mean_rgba,
+            size_m=node.size_m,
+            local_offset_m=node.local_offset_m,
+            continuum=ContinuumPartSpec(dim=3) if elastic else None,
+        )
+        for node in nodes
+    ]
+
+
+def _tracked_keyframes(
+    entity: EntitySpec,
+    case: MvoikCase,
+    tracks: InstanceTrackBundle,
+    visible_frames: int,
+    floor_z: float,
+) -> list[KeyframePose]:
+    """Map normalized pixel centroids into canonical tabletop frustum above floor_z."""
+    centroids = tracks.centroids_px_by_instance.get(entity.entity_id)
+    if centroids is None:
+        return entity.keyframes
+    half_z = max((part.size_m[2] for part in entity.parts), default=0.06) * 0.5
+    z_floor_clear = floor_z + half_z + 0.005
+    return [
+        KeyframePose(
+            frame_idx=frame,
+            position=(
+                (center_x / case.width - 0.5) * 0.56,
+                0.0,
+                z_floor_clear + max(0.0, min(1.0, 1.0 - center_y / case.height)) * 0.34,
+            ),
+        )
+        for frame, (center_x, center_y) in zip(tracks.frame_indices, centroids, strict=True)
+        if 0 <= frame < visible_frames
+    ]
+
+
 @dataclass
 class HeuristicFactorizedReasoner:
     """Deterministic cue-driven factorized reasoner for offline CPU tests and ablations."""
@@ -65,14 +114,23 @@ class HeuristicFactorizedReasoner:
         depth: CameraDepthBundle | None = None,
         cutoff_frame: int | None = None,
     ) -> FactorizedSceneIR:
-        visible_frames = cutoff_frame if cutoff_frame is not None else tracks.cutoff_frame
+        if cutoff_frame is not None and cutoff_frame < 1:
+            raise ValueError("cutoff_frame must be positive")
+        visible_frames = min(tracks.cutoff_frame, case.num_frames, len(case.input_frames))
+        if cutoff_frame is not None:
+            visible_frames = min(visible_frames, cutoff_frame)
+        if visible_frames < 1:
+            raise ValueError("MvoikCase has no visible input frames within cutoff_frame")
         floor_z = depth.floor_z_m if depth is not None else 0.0
         token = anonymize_case_token(case.case_id)
         entities: list[EntitySpec] = []
         constraints: list[MechanicsConstraintSpec] = []
         windows: list[HandoverWindow] = []
 
-        if tracks.detected_split_frame is not None:
+        if (
+            tracks.detected_split_frame is not None
+            and 0 <= tracks.detected_split_frame < visible_frames
+        ):
             split_f = tracks.detected_split_frame
             left_part = PartSpec(
                 part_id="obj_left",
@@ -88,6 +146,10 @@ class HeuristicFactorizedReasoner:
                 interface=InterfaceKind.CONVEX_HULL,
                 size_m=(0.04, 0.04, 0.04),
             )
+            left_parts = _mechanical_parts(parts.parts_by_entity.get("obj_left", [])) or [left_part]
+            right_parts = _mechanical_parts(parts.parts_by_entity.get("obj_right", [])) or [
+                right_part
+            ]
             entities.extend(
                 [
                     EntitySpec(
@@ -96,7 +158,7 @@ class HeuristicFactorizedReasoner:
                         topology=TopologyKind.FISSION_SPLIT,
                         forcing=ForcingKind.AUTONOMOUS,
                         split_parent_id="obj_parent",
-                        parts=[left_part],
+                        parts=left_parts,
                         keyframes=[
                             KeyframePose(frame_idx=0, position=(-0.045, 0.0, floor_z + 0.08))
                         ],
@@ -107,7 +169,7 @@ class HeuristicFactorizedReasoner:
                         topology=TopologyKind.FISSION_SPLIT,
                         forcing=ForcingKind.AUTONOMOUS,
                         split_parent_id="obj_parent",
-                        parts=[right_part],
+                        parts=right_parts,
                         keyframes=[
                             KeyframePose(frame_idx=0, position=(0.045, 0.0, floor_z + 0.08))
                         ],
@@ -119,8 +181,8 @@ class HeuristicFactorizedReasoner:
                 MechanicsConstraintSpec(
                     constraint_id=cid,
                     kind=MechanicsConstraintKind.COHESIVE_INTERFACE,
-                    part_a="obj_left",
-                    part_b="obj_right",
+                    part_a=left_parts[0].part_id,
+                    part_b=right_parts[0].part_id,
                     persistent=False,
                     active_from_frame=0,
                     release_frame=split_f,
@@ -136,25 +198,12 @@ class HeuristicFactorizedReasoner:
                 )
             )
         else:
-            is_elastic = tracks.detected_compression_peak is not None
-            const_kind = ConstitutiveKind.ELASTIC_SOLID if is_elastic else ConstitutiveKind.RIGID
-            stiffness = StiffnessTier.SOFT if is_elastic else StiffnessTier.STIFF
+            is_elastic = (
+                tracks.detected_compression_peak is not None
+                and 0 <= tracks.detected_compression_peak < visible_frames
+            )
             for idx, (entity_id, nodes) in enumerate(sorted(parts.parts_by_entity.items())):
-                entity_parts = [
-                    PartSpec(
-                        part_id=node.part_id,
-                        label=node.label,
-                        constitutive=const_kind,
-                        interface=InterfaceKind.CONVEX_HULL,
-                        stiffness_tier=stiffness,
-                        primitive=node.primitive,
-                        mesh_path=node.mesh_path,
-                        size_m=node.size_m,
-                        local_offset_m=node.local_offset_m,
-                        continuum=ContinuumPartSpec(dim=3) if is_elastic else None,
-                    )
-                    for node in nodes
-                ]
+                entity_parts = _mechanical_parts(nodes, elastic=is_elastic)
                 entities.append(
                     EntitySpec(
                         entity_id=entity_id,
@@ -181,6 +230,9 @@ class HeuristicFactorizedReasoner:
                     keyframes=[KeyframePose(frame_idx=0, position=(0.0, 0.0, floor_z + 0.08))],
                 )
             )
+
+        for entity in entities:
+            entity.keyframes = _tracked_keyframes(entity, case, tracks, visible_frames, floor_z)
 
         return FactorizedSceneIR(
             case_token=token,
@@ -257,8 +309,9 @@ class VlmFactorizedReasoner:
         depth: CameraDepthBundle | None = None,
         cutoff_frame: int | None = None,
     ) -> FactorizedSceneIR:
-        _ = (tracks, parts, depth)
-        return self.client.propose_ir(case, cutoff_frame=cutoff_frame)
+        return self.client.propose_ir(
+            case, tracks=tracks, parts=parts, depth=depth, cutoff_frame=cutoff_frame
+        )
 
     def refine(
         self,

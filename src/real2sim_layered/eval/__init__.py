@@ -2,6 +2,15 @@
 
 from __future__ import annotations
 
+from real2sim_layered.eval.artifacts import (
+    CaseArtifactPaths,
+    CaseStageArtifacts,
+    composite_rgba_on_studio_bg,
+    export_case_artifacts,
+    export_comparison_video_mp4,
+    export_diagnostic_contact_sheet,
+    export_rgba_video_mp4,
+)
 from real2sim_layered.eval.dual_track import (
     DualTrackRunMeta,
     assemble_dual_track_report,
@@ -17,13 +26,20 @@ from real2sim_layered.eval.metrics import (
 )
 
 __all__ = [
+    "CaseArtifactPaths",
+    "CaseStageArtifacts",
     "DualTrackRunMeta",
     "assemble_dual_track_report",
+    "composite_rgba_on_studio_bg",
     "compute_frame_visual_metrics",
     "compute_lineage_missing_child_penalty",
     "compute_prefix_cutoff",
     "evaluate_multiview_rgba",
     "evaluate_prefix_tail_forecast",
+    "export_case_artifacts",
+    "export_comparison_video_mp4",
+    "export_diagnostic_contact_sheet",
+    "export_rgba_video_mp4",
     "format_dual_track_markdown",
     "run_leak_free_prefix_check",
 ]

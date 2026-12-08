@@ -1,46 +1,35 @@
 # 架构契约
 
-Python 包位于 `src/real2sim_layered/`。仓库检查命令与研究表述分别见 [AGENTS.md](../AGENTS.md) 和 [theory.zh.md](theory.zh.md)。
+核心 Python 包位于 `src/real2sim_layered/`。常驻命令见 [AGENTS.md](../AGENTS.md)，演进中的数学理论架构见 [docs/theory.zh.md](theory.zh.md) 与 [paper/theory.zh.typ](../paper/theory.zh.typ)。
 
-## 模块职责与导入边界
+## 模块归属与依赖边界
 
-[tach.toml](../tach.toml) 校验下表的包内导入关系。新增模块随实现一并注册。
+[tach.toml](../tach.toml) 以 `exact = true` 强约束包内依赖；新增或变更模块导入关系时需同步更新。
 
-| 模块 | 职责 | 可导入的包内模块 |
+| 模块 | 职责 | 包内依赖 |
 | :--- | :--- | :--- |
-| `schemas/` | `models.py` 与 `layered.py` 定义数据、拓扑、路由、交接和报告的 Pydantic 契约。`config.py` 解析运行时配置。 | 无 |
-| `tools/` | `mvoik4d.py` 与 `vlm.py` 加载视频并提取 IKG。`perception.py` 提取 RGBA 掩码和光流线索。`router.py` 提供启发式路由与零样本 VLM 路由。`image_to_3d.py` 调用 Hunyuan3D 重建网格。 | `schemas` |
-| `sim/` | `mujoco_builder.py` 与 `blender_builder.py` 构建基线场景。`decompose.py` 剖分和分解网格。`cavity.py` 构建容器壁。`topology_compiler.py` 将预声明约束和柔性笼编译为统一 MuJoCo 模型。`diagnostics.py` 评估仿真。 | `schemas` |
-| `agent/` | `layer1.py`、`layer2.py` 与 `layer3.py` 分别负责粗场景基线、局部物理升级与异常回退。`topology.py` 编译路由决策。`handover.py` 生成释放状态候选。`rollout.py` 执行 MuJoCo 仿真、OOD 弃权及柔顺刚体回退，并记录交接候选。 | `schemas`、`sim`、`tools` |
-| `eval/` | `metrics.py` 评估双轴基线。`dual_track.py` 对传入的重建与留出预测帧评分，并格式化报告。 | `schemas`、`sim` |
-| `train/` | 基于 MuJoCo 的 SimTrans、离散 SFT 导出、带有效性门禁的 GRPO 工具及流匹配交接预测。 | `schemas` |
-| `cli.py` | 数据集检查、IKG 提取、原有基线与 v2 仿真。 | `schemas`、`tools`、`eval`、`agent` |
-| `scripts/train_vlm_sft_grpo.py` | 离散路由器的 LoRA 训练。 | `agent`、`schemas`、`sim`、`train` |
-| `train_cli.py` | `gen-simtrans`、`build-sft` 与 `train-flow`。 | `train` |
+| `schemas/` | `models.py` 定义数据集、相机、感知轨迹与视觉指标契约；`ir.py` 定义双平面正交 `FactorizedSceneIR` 与引擎无关力学原语；`pipeline.py` 定义能力声明、`ArtifactManifest`、`PipelineProfile` 与插件协议；`config.py` 解析 `.config/devcraft.toml [env]` 与 `.devcraft/profiles/` 本地绑定。 | 无 |
+| `tools/` | `mvoik4d.py` 加载 MVOIK-4D 样本、匿名化案例标识并执行严格因果前缀截断；`trackers.py` 提取 RGBA 实例轨迹与目标裁剪图（`alpha_cc`、`sam2_bidir`、`sam3`）；`geometry.py` 估计相机与地面（`canonical_floor`、`moge_metric`）、重建带纹理 3D 网格与 CoACD 碰撞体（`procedural_proxy`、`hunyuan3d_2`、`sam3d_objects`）并构建多粒度部件图（`passthrough`、`partfield`）；`vlm.py` 与 `reasoners.py` 执行启发式或 OpenAI 兼容 VLM 推理与诊断修订。 | `schemas` |
+| `sim/` | `registry.py` 强制零默认后端显式注册与能力核验；`backends/mujoco.py` 将 `FactorizedSceneIR` 原语降阶编译为 MJCF（纹理视觉网格 + CoACD 碰撞凸包、`<flexcomp>` 柔性体与边界固结锚点、空腔壳体、运行时约束开关、状态回写与基于分割掩码的真实 RGBA EGL 渲染）；`cavity.py`、`decompose.py`、`_mujoco.py` 与 `diagnostics.py` 提供空腔构建、网格剖分/凸分解、状态快照与物理诊断。 | `schemas` |
+| `agent/` | `preflight.py` 加载 YAML 配置并执行三态（`PASS`/`WARN_SHIFT`/`BLOCK`）接线与 `artifact_manifest.json` 门禁；`worthiness.py` 执行 `N1–N3` 资格与 `Delta_phys` 裁决；`handover.py` 执行可观测度加权 `Phi_bridge`、`omega x r` 去尖峰与事务式净空注入；`refiner.py` 执行有界 `K` 轮诊断修订；`orchestrator.py` 编排 Stage 1–5 闭环。 | `schemas`、`sim` |
+| `eval/` | `metrics.py` 评估多视角 RGBA 轮廓与外观指标；`dual_track.py` 计算 Track A（`100%` 重建）与 Track B（`80%` 前缀续演及尾帧破坏不变性校验）；`artifacts.py` 导出全链路分阶段资产（`01_perception` 至 `05_renders_and_videos`）、H.264 MP4 视频、GT 与重建并排对比视频及诊断联系表。 | `schemas` |
+| `cli.py` | 配置驱动入口：`probe-inspect`、`validate-profile`、`reconstruct-case`、`eval-dual-track`。 | `schemas`、`tools`、`sim`、`eval`、`agent` |
 
-## 分层 v2 执行
+## 管线配置与零默认启动门禁
 
-- `run-layered-v2` 将代理场景的仿真摘要写入 JSON。`--router vlm` 选择零样本 VLM 路由，默认使用启发式路由。
-- `eval-dual-track` 通过 EGL 在标准视角 `eval_0`–`eval_3` 渲染已编译的 MJCF。Track A 对全片采样帧评分。Track B 只用前 80% 路由，对所有留出帧评分。分裂案例按二分后应有的两个子体计算缺失惩罚。
-- `eval-dual-track --no-render` 跳过视觉评分。渲染失败时继续计算物理指标。报告用横线标记缺失的指标，并展示可用的穿透量、释放速度突变和定时冲量扰动存活率。
-- Hunyuan3D 预剖分和带度量深度的双向 SAM2 见[架构提案](../.agents/notes/proposed/architecture/2026-12-04-layered-topology-handover-dual-system.zh.md)。
+- 每次运行显式指定 `configs/profiles/` 下的 YAML 配置（`smoke_cpu_mujoco.yaml`、`hunyuan3d_qwen27b_mujoco.yaml`、`hunyuan3d_moge_partfield_mujoco.yaml`、`sam3d_partfield_mujoco.yaml`），必须显式声明各工具槽位与非空 `physics_backend`。
+- 当 `physics_backend` 未注册、`asset_lifter.provides_scene_pose=False` 却缺少 `depth_camera`，或检查点 `artifact_manifest.json` 与 `IR_SCHEMA_VERSION`、`axes_taxonomy_digest()`、Prompt 摘要或 `hard_requires` 冲突时，`run_preflight_checks` 阻断启动（`BLOCK`）；仅当 `allow_plugin_shift=true` 时跨插件漂移降级为 `WARN_SHIFT`。
+- `reconstruct-case` 将全链路中间与结果资产写入 `<out-dir>/<case_id>/`：`01_perception/`、`02_assets_3d/`、`03_factorized_ir/`、`04_simulation/`（含编译后的 `scene.xml`）与 `05_renders_and_videos/`（各视角 `.mp4`、并排对比 `.mp4`、诊断联系表 `.png`、`report.json` 与 `report.md`）。
 
-## 集群训练
+## 运行时不变式
 
-- `gen-simtrans --workers` 设置 MuJoCo 数据生成的进程数。
-- `train-flow --device auto` 在 CUDA 可用时使用 CUDA。`--hidden-dim`、`--num-layers`、`--steps`、`--batch-size`、`--lr` 和 `--out-ckpt` 配置训练和检查点输出。
-- `scripts/train_vlm_sft_grpo.py --stage sft` 读取 `--sft` 指定的 JSONL。`--stage grpo` 读取 `--manifest` 和 `--sft-adapter`。两个阶段均依赖 Transformers 和 PEFT，并将 LoRA 适配器写入 `--out`。
-- 训练器接收文本形式的动态线索。GRPO 根据 MuJoCo 仿真终点的物体位置计算代理体积 IoU，与合成参考仿真比较。`--dry-run` 在 CPU 上用合成候选组验证 SFT 和 GRPO 的参数更新。
+1. **确定性环境激活**：GPU PyTorch、无头 MuJoCo（`MUJOCO_GL=egl`）、随附 Blender 4.2 与 `tools/Hunyuan3D-2`（含 `transformers` v5 DINOv2 键名重映射垫片）统一经 `source scripts/env.sh` 激活，严禁在 `src/real2sim_layered/` 内硬编码机器路径。
+2. **单一环境配置归口**：`schemas/config.py` 是 `.config/devcraft.toml [env]`、`.devcraft/profiles/` 与 dotenv 解析的唯一入口，`ast-grep` 禁止 `src/` 内零散读取 `os.environ`。
+3. **边界校验与显式错误**：外部 YAML、VLM JSON、清单与 IR 均通过 Pydantic 边界校验，`ast-grep` 禁止静默吞异常（`except ...: pass`）。
+4. **抑制指令纪律**：所有 `# noqa`、`# pyright: ignore` 与 `# shellcheck disable=` 必须附带具体行内理由，且由 `ruff` `RUF100` 保证无陈旧抑制。
+5. **仓库边界**：`.venv/`、`data/`、`cache/`、`tools/`、`tmp/`、`.agents/scratch/`、`.devcraft/`、`outputs/` 与本地编译的 `paper/*.pdf` 均保持在 git 跟踪之外。
 
-## 运行时不变量
+## 排除项与外部治理门禁
 
-1. **确定性运行时激活**。GPU PyTorch、无头 MuJoCo（`MUJOCO_GL=egl`）、内置 Blender 4.2（`tools/blender-4.2.9-linux-x64` 与 `tools/syslibs`）以及上游 Hunyuan3D-2 源码（`tools/Hunyuan3D-2`，含 `transformers` v5 兼容垫片）均通过 `source scripts/env.sh` 激活，严禁在 `src/real2sim_layered/` 中硬编码本机路径。
-2. **配置**。`schemas/config.py` 解析 `.devcraft/profiles/` 的绑定，并加载环境变量与 dotenv 配置。共享本地资源在 [.config/devcraft.toml](../.config/devcraft.toml)（`[env]`）中声明。`ast-grep` 禁止分散读取环境变量。
-3. **显式边界契约**。外部输入（VLM 输出、数据集清单、仿真参数）在模块边界经 Pydantic 一次性校验。`ast-grep` 禁止静默吞异常（`except ...: pass`）。
-4. **抑制注释卫生**。每条 `# noqa`、`# pyright: ignore` 或 `# shellcheck disable=` 必须附具体行内理由，优先消除根因（`ruff` `RUF100` 强制清除过时抑制）。
-5. **可复现产物隔离**。本地虚拟环境（`.venv/`）、数据集（`data/`）、模型缓存（`cache/`）、工具二进制（`tools/`）、临时草稿（`tmp/`、`.agents/scratch/`）、本机环境配置（`.devcraft/`）与实验输出（`outputs/`）均保持在 git 跟踪之外。
-
-## 排除项与外部 `devcraft` 门禁
-
-- **Blender 嵌入式运行时**。`src/real2sim_layered/sim/blender_worker.py` 运行于 Blender 4.2 内嵌 Python（`bpy`/`mathutils`），因此被 `pyright`、`tach`、`vulture` 与 `deptry` 排除，由 `ruff` 负责格式化与 lint。
-- **外部 `devcraft` 门禁**。静态文档（`docs-check`）、Bash（`bash-check`）与环境契约（`env-validate`）门禁直接消费自 `StarryPurple/devcraft`（在 [.pre-commit-config.yaml](../.pre-commit-config.yaml) 锁定提交 `225a191`，并通过 [Makefile](../Makefile) 中的 `${DEVCRAFT_HOME:-$HOME/.local/share/devcraft}/gates/` 调用。离线集群需预先同步该提交并设置 `DEVCRAFT_HOME`）。
+- **Blender 内嵌运行时**：`src/real2sim_layered/sim/blender_worker.py` 在 Blender 4.2 内嵌 Python（`bpy`/`mathutils`）中运行，因此 `pyright`、`tach`、`vulture` 与 `deptry` 排除该文件，仅保留 `ruff` 格式化与静态检查。
+- **外部 `devcraft` 门禁**：文档、Bash 与本地资源契约门禁由 `StarryPurple/devcraft` 提供（在 [.pre-commit-config.yaml](../.pre-commit-config.yaml) 中锁定版本），经 `${DEVCRAFT_HOME:-$HOME/.local/share/devcraft}/gates/` 执行。

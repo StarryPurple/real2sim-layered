@@ -7,6 +7,7 @@ import hashlib
 import io
 import json
 import re
+from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Protocol, cast
@@ -15,7 +16,17 @@ from openai import OpenAI
 from PIL import Image
 from pydantic import ValidationError
 
-from real2sim_layered.schemas import FactorizedSceneIR, MvoikCase, PhysicsDiagnostics, VlmConfig
+from real2sim_layered.schemas import (
+    CameraDepthBundle,
+    FactorizedSceneIR,
+    InstanceTrackBundle,
+    MultiGranularityPartGraph,
+    MvoikCase,
+    PartGeometryNode,
+    PartSpec,
+    PhysicsDiagnostics,
+    VlmConfig,
+)
 from real2sim_layered.tools.mvoik4d import anonymize_case_token, sample_frame_indices
 
 FACTORIZED_SYSTEM_PROMPT = """\
@@ -25,6 +36,10 @@ output ONLY a single valid JSON object conforming strictly to FactorizedSceneIR.
 Never output prose outside the JSON object.
 
 Orthogonal physical rules:
+- Plane I describes independent intrinsic axes: entity topology and forcing,
+  part constitutive mechanics and contact interface.
+- Plane II describes epistemic observability independently of Plane I.
+  Solver activation is derived downstream, never an unconstrained physical label.
 - Decompose each physical object into Entity (separable unit: topology, forcing, observability)
   and one or more Parts (constitutive mechanics, contact interface, internal boundary_attachment).
 - Never force separability and deformability into mutually exclusive labels: e.g., a detached
@@ -35,7 +50,81 @@ Orthogonal physical rules:
   hollow_shell_collider.
 """
 
-_JSON_BLOCK_RE = re.compile(r"```(?:json)?\s*(\{.*?\})\s*```", re.DOTALL)
+_JSON_BLOCK_RE = re.compile(r"```(?:json)?\s*(.*?)```", re.DOTALL | re.IGNORECASE)
+_THINK_BLOCK_RE = re.compile(r"<think\b[^>]*>.*?</think\s*>", re.DOTALL | re.IGNORECASE)
+_GEOMETRY_FIELDS = (
+    "primitive",
+    "mesh_path",
+    "texture_path",
+    "collision_mesh_paths",
+    "size_m",
+    "local_offset_m",
+)
+
+
+def _preserve_part_geometry(
+    ir: FactorizedSceneIR, sources: Mapping[str, PartGeometryNode | PartSpec]
+) -> FactorizedSceneIR:
+    """Restore lifted 3D meshes/textures by exact part_id, entity_id, or ordered fallback."""
+    if not sources:
+        return ir.model_copy(deep=True)
+    revised = ir.model_copy(deep=True)
+    by_entity: dict[str, list[PartGeometryNode | PartSpec]] = {}
+    for source in sources.values():
+        if isinstance(source, PartGeometryNode):
+            by_entity.setdefault(source.entity_id, []).append(source)
+    ordered_sources = list(sources.values())
+    fallback_cursor = 0
+    for entity in revised.entities:
+        entity_pool = by_entity.get(entity.entity_id, [])
+        for index, part in enumerate(entity.parts):
+            source = sources.get(part.part_id)
+            if source is None and index < len(entity_pool):
+                source = entity_pool[index]
+            if source is None and fallback_cursor < len(ordered_sources):
+                source = ordered_sources[fallback_cursor]
+            if source is None:
+                continue
+            fallback_cursor += 1
+            geometry = source.model_dump(include=set(_GEOMETRY_FIELDS))
+            geometry["rgba"] = source.rgba if isinstance(source, PartSpec) else source.mean_rgba
+            entity.parts[index] = PartSpec.model_validate(part.model_dump() | geometry)
+    return revised
+
+
+def _perception_context(
+    tracks: InstanceTrackBundle | None,
+    parts: MultiGranularityPartGraph | None,
+    depth: CameraDepthBundle | None,
+    visible_frames: int,
+) -> str:
+    context: dict[str, Any] = {}
+    if tracks is not None:
+        context["detected_entity_ids"] = tracks.instance_ids
+        context["centroids_px_by_instance"] = {
+            entity_id: [
+                {"frame_idx": frame, "centroid_px": centroid}
+                for frame, centroid in zip(tracks.frame_indices, centroids, strict=True)
+                if 0 <= frame < visible_frames
+            ]
+            for entity_id, centroids in tracks.centroids_px_by_instance.items()
+        }
+        for field in ("detected_split_frame", "detected_compression_peak"):
+            frame = getattr(tracks, field)
+            if frame is not None and 0 <= frame < visible_frames:
+                context[field] = frame
+    if parts is not None:
+        context["detected_parts_by_entity"] = {
+            entity_id: [
+                node.model_dump(mode="json", include={"part_id", "primitive", "size_m"})
+                for node in nodes
+            ]
+            for entity_id, nodes in parts.parts_by_entity.items()
+        }
+        context["internal_adjacency"] = parts.internal_adjacency
+    if depth is not None:
+        context["camera_depth"] = depth.model_dump(mode="json", exclude={"estimator_id"})
+    return json.dumps(context)
 
 
 def factorized_prompt_digest() -> str:
@@ -115,19 +204,23 @@ def _encode_image_data_url(
         bg.paste(rgba, mask=rgba.getchannel("A"))
         bg.thumbnail((max_side, max_side), Image.Resampling.BILINEAR)
         buf = io.BytesIO()
-        bg.save(buf, format="JPEG", quality=85)
+        bg.save(buf, format="PNG")
     b64 = base64.b64encode(buf.getvalue()).decode("ascii")
-    return f"data:image/jpeg;base64,{b64}"
+    return f"data:image/png;base64,{b64}"
 
 
 def _extract_json_text(raw_text: str) -> str:
+    raw_text = _THINK_BLOCK_RE.sub("", raw_text)
+    raw_text = re.split(r"</think\s*>", raw_text, flags=re.IGNORECASE)[-1]
+    if re.search(r"<think\b", raw_text, flags=re.IGNORECASE):
+        raise ValueError("VLM output contains an unterminated think block")
     match = _JSON_BLOCK_RE.search(raw_text)
     if match is not None:
-        return match.group(1).strip()
+        raw_text = match.group(1)
     start = raw_text.find("{")
-    end = raw_text.rfind("}")
-    if start != -1 and end > start:
-        return raw_text[start : end + 1].strip()
+    if start != -1:
+        _, end = json.JSONDecoder().raw_decode(raw_text[start:])
+        return raw_text[start : start + end]
     return raw_text.strip()
 
 
@@ -155,13 +248,21 @@ class OpenAICompatVlmClient:
         case: MvoikCase,
         *,
         max_frames: int = 6,
+        tracks: InstanceTrackBundle | None = None,
+        parts: MultiGranularityPartGraph | None = None,
+        depth: CameraDepthBundle | None = None,
         cutoff_frame: int | None = None,
     ) -> FactorizedSceneIR:
         """Propose an initial FactorizedSceneIR strictly from anonymized prefix frames."""
-        visible_frames = (
-            case.input_frames[:cutoff_frame] if cutoff_frame is not None else case.input_frames
-        )
-        indices = sample_frame_indices(len(visible_frames), max_frames=max_frames)
+        if cutoff_frame is not None and cutoff_frame < 1:
+            raise ValueError("cutoff_frame must be positive")
+        visible_count = min(len(case.input_frames), case.num_frames)
+        if cutoff_frame is not None:
+            visible_count = min(visible_count, cutoff_frame)
+        if tracks is not None:
+            visible_count = min(visible_count, tracks.cutoff_frame)
+        visible_frames = case.input_frames[:visible_count]
+        indices = sample_frame_indices(len(visible_frames), max_frames=min(max_frames, 6))
         sampled_paths = [visible_frames[idx] for idx in indices]
         crop_box = compute_union_alpha_bbox(sampled_paths)
         case_token = anonymize_case_token(case.case_id)
@@ -172,7 +273,13 @@ class OpenAICompatVlmClient:
                 "type": "text",
                 "text": (
                     f"Analyze clip '{case_token}' ({len(visible_frames)} visible frames; "
-                    f"sampled indices {indices}) and output valid JSON matching:\n{schema_json}"
+                    f"sampled indices {indices}; full clip length {case.num_frames}; "
+                    f"original image size {case.width}x{case.height}). "
+                    "Use the detected entity and part IDs unchanged. Only prefix evidence is "
+                    "observed; do not describe later frames as observations. "
+                    "Centroids use full-original-frame pixels, not cropped image coordinates.\n"
+                    f"Perception:\n{_perception_context(tracks, parts, depth, visible_count)}\n"
+                    f"Output valid JSON matching:\n{schema_json}"
                 ),
             }
         ]
@@ -183,7 +290,13 @@ class OpenAICompatVlmClient:
             }
             for path in sampled_paths
         )
-        return self._call_and_parse(content, case_token=case_token)
+        ir = self._call_and_parse(content, case_token=case_token)
+        sources = {
+            node.part_id: node
+            for nodes in (parts.parts_by_entity.values() if parts is not None else [])
+            for node in nodes
+        }
+        return _preserve_part_geometry(ir, sources)
 
     def refine_ir(
         self,
@@ -199,7 +312,10 @@ class OpenAICompatVlmClient:
             f"Current IR:\n{ir.model_dump_json(indent=2)}\n"
             f"Simulator Diagnostics:\n{diagnostics.model_dump_json(indent=2)}"
         )
-        return self._call_and_parse([{"type": "text", "text": prompt}], case_token=ir.case_token)
+        revised = self._call_and_parse([{"type": "text", "text": prompt}], case_token=ir.case_token)
+        return _preserve_part_geometry(
+            revised, {part.part_id: part for entity in ir.entities for part in entity.parts}
+        )
 
     def _call_and_parse(
         self, user_content: list[dict[str, Any]], *, case_token: str

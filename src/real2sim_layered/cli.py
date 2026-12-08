@@ -1,11 +1,469 @@
-"""Command-line interface for dataset inspection and factorized 4D Real2Sim workflows."""
+"""Explicit-profile reconstruction, artifact export, and dual-track evaluation CLI."""
 
 from __future__ import annotations
 
 import argparse
+import inspect
+import json
+import math
+import time
+from dataclasses import dataclass
 from pathlib import Path
+from typing import Any
 
-from real2sim_layered.tools import DEFAULT_PROBE_MANIFEST
+import numpy as np
+import yaml
+
+from real2sim_layered.agent import (
+    SceneExecutionResult,
+    execute_factorized_scene,
+    load_pipeline_profile,
+    run_preflight_checks,
+)
+from real2sim_layered.eval import (
+    CaseArtifactPaths,
+    CaseStageArtifacts,
+    DualTrackRunMeta,
+    assemble_dual_track_report,
+    evaluate_prefix_tail_forecast,
+    export_case_artifacts,
+    format_dual_track_markdown,
+)
+from real2sim_layered.schemas import (
+    ActivationMode,
+    AssetLifterProtocol,
+    CameraSpec,
+    DualTrackReport,
+    FactorizedReasonerProtocol,
+    FactorizedSceneIR,
+    HandoverState,
+    MvoikCase,
+    PhysicalRegime,
+    PipelineProfile,
+    PrefixForecastMetrics,
+    PreflightOutcome,
+    PreflightReport,
+    RuntimeConfig,
+    SlotCapabilitySpec,
+    TopologyKind,
+    resolve_hunyuan3d_dir,
+)
+from real2sim_layered.sim import MuJoCoBackend, build_backend_registry
+from real2sim_layered.tools import (
+    DEFAULT_PROBE_MANIFEST,
+    AlphaConnectedComponentTracker,
+    CanonicalFloorDepthEstimator,
+    HeuristicFactorizedReasoner,
+    Hunyuan3DLifter,
+    OpenAICompatVlmClient,
+    PassthroughPartDecomposer,
+    ProceduralProxyLifter,
+    VlmFactorizedReasoner,
+    build_slot_capabilities,
+    list_cases,
+    load_case,
+    load_rgba_frame,
+    sample_frame_indices,
+    truncate_case_prefix,
+)
+
+
+@dataclass(frozen=True)
+class ReconstructionOptions:
+    """Execution controls shared by single-case and benchmark entry points."""
+
+    num_steps: int = 60
+    max_frames: int = 12
+    device: str | None = None
+    vlm_url: str | None = None
+    vlm_model: str | None = None
+    no_render: bool = False
+    prefix_only: bool = False
+
+
+@dataclass
+class ReconstructionRun:
+    """Report, serialized evidence, and paths produced by one reconstruction."""
+
+    report: DualTrackReport
+    artifacts: CaseArtifactPaths
+    stages: CaseStageArtifacts
+
+
+def resolve_mvoik4d_root() -> Path:
+    """Resolve the dataset through the repository-owned local-resource contract."""
+    return RuntimeConfig.from_env().dataset_root
+
+
+def resolve_outputs_root() -> Path:
+    """Resolve the output root through the repository-owned local-resource contract."""
+    return RuntimeConfig.from_env().outputs_root
+
+
+def _profile_preflight(
+    profile: PipelineProfile,
+) -> tuple[dict[str, SlotCapabilitySpec], PreflightReport]:
+    available = build_slot_capabilities()
+    active: dict[str, SlotCapabilitySpec] = {}
+    errors = []
+    for slot in (
+        "mask_tracker",
+        "depth_camera",
+        "asset_lifter",
+        "part_decomposer",
+        "reasoner",
+        "visual_renderer",
+    ):
+        plugin = profile.reasoner.plugin_id if slot == "reasoner" else getattr(profile, slot)
+        if plugin is None and slot == "depth_camera":
+            continue
+        if plugin not in available:
+            errors.append(f"Unknown {slot} plugin: {plugin!r}")
+        else:
+            active[slot] = available[plugin]
+    report = run_preflight_checks(profile, active, build_backend_registry())
+    report.errors.extend(errors)
+    if report.errors:
+        report.outcome = PreflightOutcome.BLOCK
+    return active, report
+
+
+def _require_profile(profile: PipelineProfile) -> dict[str, SlotCapabilitySpec]:
+    active, report = _profile_preflight(profile)
+    if report.outcome == PreflightOutcome.BLOCK:
+        raise ValueError("Preflight blocked: " + "; ".join(report.errors))
+    supported = {
+        "mask_tracker": {"alpha_cc"},
+        "depth_camera": {"canonical_floor"},
+        "asset_lifter": {"procedural_proxy", "hunyuan3d_2"},
+        "part_decomposer": {"passthrough"},
+        "reasoner": {"heuristic_factorized", "vlm_factorized"},
+        "visual_renderer": {"mujoco_egl"},
+    }
+    for slot, plugins in supported.items():
+        selected = profile.reasoner.plugin_id if slot == "reasoner" else getattr(profile, slot)
+        if selected not in plugins:
+            raise ValueError(f"CLI has no implementation for {slot}={selected!r}")
+    return active
+
+
+def _optional_kwargs(factory: Any, values: dict[str, Any]) -> dict[str, Any]:
+    parameters = inspect.signature(factory).parameters
+    return {key: value for key, value in values.items() if key in parameters and value is not None}
+
+
+def _make_lifter(
+    profile: PipelineProfile, options: ReconstructionOptions, out_dir: Path
+) -> AssetLifterProtocol:
+    if profile.asset_lifter == "procedural_proxy":
+        return ProceduralProxyLifter()
+    return Hunyuan3DLifter(
+        repo_dir=resolve_hunyuan3d_dir(),
+        **_optional_kwargs(
+            Hunyuan3DLifter, {"out_dir": out_dir / "02_assets_3d", "device": options.device}
+        ),
+    )
+
+
+def _make_reasoner(
+    profile: PipelineProfile, options: ReconstructionOptions
+) -> FactorizedReasonerProtocol:
+    if profile.reasoner.plugin_id == "heuristic_factorized":
+        return HeuristicFactorizedReasoner()
+    config = RuntimeConfig.from_env().vlm
+    updates = {"base_url": options.vlm_url, "model": options.vlm_model or profile.reasoner.model_id}
+    config = config.model_copy(
+        update={key: value for key, value in updates.items() if value is not None}
+    )
+    return VlmFactorizedReasoner(client=OpenAICompatVlmClient(config=config))
+
+
+def _execute_stages(
+    case: MvoikCase, profile: PipelineProfile, options: ReconstructionOptions, out_dir: Path
+) -> tuple[CaseStageArtifacts, SceneExecutionResult]:
+    active = _require_profile(profile)
+    if options.num_steps < 1 or options.max_frames < 1:
+        raise ValueError("num_steps and max_frames must be positive")
+    out_dir.mkdir(parents=True, exist_ok=True)
+    tracker = AlphaConnectedComponentTracker(
+        **_optional_kwargs(
+            AlphaConnectedComponentTracker, {"crop_out_dir": out_dir / "01_perception" / "crops"}
+        )
+    )
+    tracks = tracker.track(case, max_frames=options.max_frames)
+    depth = CanonicalFloorDepthEstimator().estimate(case)
+    assets = _make_lifter(profile, options, out_dir).lift(case, tracks, depth)
+    parts = PassthroughPartDecomposer().decompose(assets)
+    reasoner = _make_reasoner(profile, options)
+    initial = reasoner.propose(case, tracks, parts, depth=depth)
+    result = execute_factorized_scene(
+        initial,
+        profile,
+        build_backend_registry(),
+        slot_caps=active,
+        reasoner=reasoner,
+        num_steps=options.num_steps,
+    )
+    return CaseStageArtifacts(
+        tracks=tracks,
+        depth=depth,
+        assets=assets,
+        part_graph=parts,
+        ir_initial=initial,
+        ir_final=result.ir,
+        revisions=result.revisions,
+        execution_result=result.model_dump(mode="json"),
+    ), result
+
+
+def _render_dimensions(case: MvoikCase, max_width: int = 640) -> tuple[int, int]:
+    width = max(32, case.width)
+    height = max(32, case.height)
+    if width > max_width:
+        scale = max_width / float(width)
+        width = max_width
+        height = max(32, round(height * scale))
+    return width, height
+
+
+def _canonical_cameras(case: MvoikCase, stages: CaseStageArtifacts) -> list[CameraSpec]:
+    """Canonical MVOIK-4D / HAT-4D camera ring (49.1 deg FOV)."""
+    width, height = _render_dimensions(case)
+    target = (0.0, 0.0, stages.depth.floor_z_m + 0.14)
+    distance = 1.15
+    specs = (
+        ("input", -30.0, 12.0),
+        ("eval_0", 0.0, 10.0),
+        ("eval_1", 90.0, 10.0),
+        ("eval_2", 180.0, 10.0),
+        ("eval_3", 45.0, 58.0),
+    )
+    tx, ty, tz = target
+    cameras: list[CameraSpec] = []
+    for name, az_deg, el_deg in specs:
+        az = math.radians(az_deg)
+        el = math.radians(el_deg)
+        horiz = distance * math.cos(el)
+        cameras.append(
+            CameraSpec(
+                name=name,
+                position=(
+                    tx + horiz * math.sin(az),
+                    ty - horiz * math.cos(az),
+                    tz + distance * math.sin(el),
+                ),
+                target=target,
+                fov_deg=49.1,
+                width=width,
+                height=height,
+            )
+        )
+    return cameras
+
+
+def _committed_render_ir(result: SceneExecutionResult) -> FactorizedSceneIR | None:
+    """Build the executable rendering IR honoring committed L0/L1/L3 modes."""
+    kept = []
+    for entity in result.ir.entities:
+        mode = result.committed_modes.get(entity.entity_id)
+        if mode == ActivationMode.L0_OOD:
+            continue
+        kinematic = entity.is_kinematic_carrier or mode in {
+            ActivationMode.L1_DRIVEN,
+            ActivationMode.L0_LOW_GAIN,
+            ActivationMode.L0_INFEASIBLE,
+        }
+        kept.append(entity.model_copy(update={"is_kinematic_carrier": kinematic}, deep=True))
+    if not kept:
+        return None
+    kept_parts = {part.part_id for entity in kept for part in entity.parts}
+    return result.ir.model_copy(
+        update={
+            "entities": kept,
+            "constraints": [
+                c
+                for c in result.ir.constraints
+                if c.part_a in kept_parts and c.part_b in kept_parts
+            ],
+        },
+        deep=True,
+    )
+
+
+def _scheduled_handovers(result: SceneExecutionResult) -> list[tuple[int, HandoverState]]:
+    window_start: dict[str, int] = {}
+    for window in result.ir.handover_windows:
+        for entity_id in window.entity_ids:
+            window_start.setdefault(entity_id, window.start_frame)
+    return [
+        (window_start.get(state.entity_id, 0), state)
+        for state in result.handover_states
+        if result.committed_modes.get(state.entity_id) == ActivationMode.L3_AUTONOMOUS
+    ]
+
+
+def _render_execution(
+    case: MvoikCase,
+    stages: CaseStageArtifacts,
+    result: SceneExecutionResult,
+    indices: list[int],
+    *,
+    no_render: bool,
+) -> tuple[dict[str, list[np.ndarray]], str | None]:
+    backend = MuJoCoBackend()
+    render_ir = _committed_render_ir(result)
+    if render_ir is None or any(backend.capability.missing_for(render_ir)):
+        return {}, None
+    session = backend.compile(render_ir)
+    views = (
+        {}
+        if no_render
+        else session.render_views(
+            _canonical_cameras(case, stages),
+            indices,
+            scheduled_handovers=_scheduled_handovers(result),
+        )
+    )
+    return views, session.mjcf_xml
+
+
+def _load_gt(
+    case: MvoikCase, indices: list[int], *, include_input: bool = False
+) -> dict[str, list[np.ndarray]]:
+    paths = dict(case.eval_views)
+    if include_input:
+        paths["input"] = case.input_frames
+    views = {}
+    for name, frames in paths.items():
+        if name not in {"input", "eval_0", "eval_1", "eval_2", "eval_3"}:
+            raise ValueError(f"No canonical camera for GT view {name!r}")
+        if len(frames) != case.num_frames:
+            raise ValueError(f"Unsynchronized GT view {name!r}: {len(frames)} != {case.num_frames}")
+        target_size = _render_dimensions(case)
+        views[name] = [load_rgba_frame(frames[index], target_size=target_size) for index in indices]
+    return views
+
+
+def _tail_indices(total_frames: int, cutoff: int, max_frames: int) -> list[int]:
+    tail_len = total_frames - cutoff
+    if tail_len <= max_frames:
+        return list(range(cutoff, total_frames))
+    return [cutoff + offset for offset in sample_frame_indices(tail_len, max_frames=max_frames)]
+
+
+def reconstruct_prefix_forecast(
+    case: MvoikCase,
+    profile: PipelineProfile,
+    options: ReconstructionOptions,
+    out_dir: Path,
+) -> tuple[CaseStageArtifacts, dict[str, list[np.ndarray]]]:
+    """Run every inference stage on an isolated 80% prefix and render the held-out horizon."""
+    prefix, cutoff = truncate_case_prefix(case, 0.8)
+    stages, result = _execute_stages(prefix, profile, options, out_dir)
+    tail = _tail_indices(case.num_frames, cutoff, options.max_frames)
+    views, _ = _render_execution(prefix, stages, result, tail, no_render=options.no_render)
+    return stages, views
+
+
+def _split_lineage_slots(ir: FactorizedSceneIR) -> list[str]:
+    """Map predicted split children deterministically to canonical lineage slots."""
+    children = [
+        entity
+        for entity in ir.entities
+        if entity.split_parent_id is not None or entity.topology == TopologyKind.FISSION_SPLIT
+    ]
+    if not children:
+        children = [entity for entity in ir.entities if not entity.is_kinematic_carrier]
+    return [f"child_{idx}" for idx in range(len(children))]
+
+
+def _forecast_metrics(
+    case: MvoikCase,
+    profile: PipelineProfile,
+    options: ReconstructionOptions,
+    out_dir: Path,
+) -> PrefixForecastMetrics | None:
+    if options.no_render or not case.eval_views or case.num_frames < 2:
+        return None
+    stages, predicted = reconstruct_prefix_forecast(
+        case, profile, options, out_dir / "prefix_forecast"
+    )
+    (out_dir / "prefix_forecast" / "stages.json").write_text(
+        stages.model_dump_json(indent=2), encoding="utf-8"
+    )
+    if not predicted:
+        return None
+    _, cutoff = truncate_case_prefix(case, 0.8)
+    tail = _tail_indices(case.num_frames, cutoff, options.max_frames)
+    gt = _load_gt(case, tail)
+    is_split = case.regime == PhysicalRegime.TOPOLOGICAL_SPLIT
+    metrics = evaluate_prefix_tail_forecast(
+        predicted,
+        gt,
+        total_frames=case.num_frames,
+        expected_child_ids=["child_0", "child_1"] if is_split else [],
+        predicted_child_ids=_split_lineage_slots(stages.ir_final) if is_split else [],
+    )
+    return metrics
+
+
+def reconstruct_case_pipeline(
+    case: MvoikCase,
+    profile: PipelineProfile,
+    out_dir: Path,
+    *,
+    options: ReconstructionOptions | None = None,
+) -> ReconstructionRun:
+    """Reconstruct and export one case; Track B never consumes full-clip proposals."""
+    options = options or ReconstructionOptions()
+    started = time.perf_counter()
+    visible = truncate_case_prefix(case, 0.8)[0] if options.prefix_only else case
+    stages, result = _execute_stages(visible, profile, options, out_dir)
+    indices = sample_frame_indices(visible.num_frames, max_frames=options.max_frames)
+    predicted, xml = _render_execution(
+        visible, stages, result, indices, no_render=options.no_render
+    )
+    gt = _load_gt(visible, indices, include_input=True) if predicted else {}
+    eval_gt = {name: frames for name, frames in gt.items() if name != "input"}
+    forecast = None if options.prefix_only else _forecast_metrics(case, profile, options, out_dir)
+    warnings = list(result.preflight.warnings)
+    if xml is None:
+        warnings.append(
+            "MJCF and renders unavailable: final IR requires unsupported backend mechanics."
+        )
+    if not options.prefix_only and not options.no_render and case.eval_views and forecast is None:
+        warnings.append("Track B unavailable: insufficient frames or unsupported prefix mechanics.")
+    if predicted:
+        warnings.append("Canonical cameras are uncalibrated.")
+    report = assemble_dual_track_report(
+        visible,
+        method_tag=profile.profile_name,
+        committed_modes=result.committed_modes,
+        recon_pred_by_view=predicted if eval_gt else None,
+        recon_gt_by_view=eval_gt or None,
+        physics=result.diagnostics,
+        prefix_forecast=forecast,
+        meta=DualTrackRunMeta(
+            backend_id=result.backend_id,
+            wall_time_s=time.perf_counter() - started,
+            reasoner_tokens_used=result.ir.reasoner_tokens_used,
+            refinement_rounds=len(result.revisions),
+            plugin_shift_warnings=tuple(warnings),
+        ),
+    )
+    fps = stages.ir_final.fps
+    if len(indices) > 1:
+        fps *= (len(indices) - 1) / (indices[-1] - indices[0])
+    paths = export_case_artifacts(
+        out_dir,
+        stages=stages,
+        report=report,
+        gt_views=gt,
+        pred_views=predicted,
+        mjcf_xml=xml,
+        fps=fps,
+    )
+    return ReconstructionRun(report=report, artifacts=paths, stages=stages)
 
 
 def _cmd_probe_inspect() -> None:
@@ -15,12 +473,85 @@ def _cmd_probe_inspect() -> None:
         print(f"  - {spec.case_id} [{spec.regime.value}]: {spec.rationale}")
 
 
+def _safe_component(value: str) -> str:
+    if not value or Path(value).name != value or value in {".", ".."}:
+        raise ValueError(f"Expected a single path component, got {value!r}")
+    return value
+
+
+def _cmd_reconstruct(args: argparse.Namespace, profile: PipelineProfile) -> None:
+    _require_profile(profile)
+    dataset_root = args.dataset_root if args.dataset_root is not None else resolve_mvoik4d_root()
+    out_root = (
+        args.out_dir
+        if args.out_dir is not None
+        else resolve_outputs_root() / _safe_component(profile.profile_name)
+    )
+    if args.case:
+        case_ids = [args.case]
+    elif args.probe:
+        case_ids = [spec.case_id for spec in DEFAULT_PROBE_MANIFEST.cases]
+    else:
+        case_ids = list_cases(dataset_root)
+    if not case_ids:
+        raise ValueError("No cases selected")
+    options = ReconstructionOptions(
+        num_steps=args.num_steps,
+        max_frames=args.max_frames,
+        device=args.device,
+        vlm_url=args.vlm_url,
+        vlm_model=args.vlm_model,
+        no_render=args.no_render,
+        prefix_only=args.prefix_only,
+    )
+    reports = []
+    for case_id in case_ids:
+        case = load_case(dataset_root, _safe_component(case_id))
+        run = reconstruct_case_pipeline(case, profile, out_root / case_id, options=options)
+        reports.append(run.report)
+        print(f"{case_id}: {run.artifacts.root_dir}")
+    if args.command == "eval-dual-track":
+        (out_root / "summary_dual_track.json").write_text(
+            json.dumps([report.model_dump(mode="json") for report in reports], indent=2),
+            encoding="utf-8",
+        )
+        (out_root / "summary_dual_track.md").write_text(
+            format_dual_track_markdown(reports, rollout_only=args.no_render) + "\n",
+            encoding="utf-8",
+        )
+
+
+def _add_execution_arguments(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument("--profile", type=Path, required=True)
+    parser.add_argument("--dataset-root", type=Path)
+    parser.add_argument("--out-dir", type=Path)
+    parser.add_argument("--num-steps", type=int, default=60)
+    parser.add_argument("--max-frames", type=int, default=12)
+    parser.add_argument("--device")
+    parser.add_argument("--vlm-url")
+    parser.add_argument("--vlm-model")
+    parser.add_argument("--no-render", action="store_true")
+    parser.set_defaults(prefix_only=False, probe=False)
+
+
 def _build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="real2sim-layered")
     sub = parser.add_subparsers(dest="command", required=True)
-    sub.add_parser("probe-inspect", help="Inspect the cross-regime MVOIK-4D probe manifest.")
-    p_profile = sub.add_parser("validate-profile", help="Validate an explicit pipeline profile.")
-    p_profile.add_argument("--profile", type=Path, required=True, help="Pipeline profile YAML.")
+    sub.add_parser("probe-inspect", help="Inspect the cross-regime probe manifest.")
+    validation = sub.add_parser("validate-profile", help="Validate all declared profile slots.")
+    validation.add_argument("--profile", type=Path, required=True)
+    reconstruction = sub.add_parser("reconstruct-case", help="Reconstruct and export all stages.")
+    _add_execution_arguments(reconstruction)
+    reconstruction.add_argument("--case", required=True)
+    reconstruction.add_argument("--prefix-only", action="store_true")
+    evaluation = sub.add_parser(
+        "eval-dual-track", help="Evaluate explicit cases with leak-free forecasting."
+    )
+    _add_execution_arguments(evaluation)
+    selection = evaluation.add_mutually_exclusive_group(required=True)
+    selection.add_argument("--case")
+    selection.add_argument("--probe", action="store_true")
+    selection.add_argument("--all-cases", action="store_true")
     return parser
 
 
@@ -28,10 +559,19 @@ def main(argv: list[str] | None = None) -> None:
     args = _build_parser().parse_args(argv)
     if args.command == "probe-inspect":
         _cmd_probe_inspect()
-    elif args.command == "validate-profile":
-        if not args.profile.is_file():
-            raise FileNotFoundError(f"Pipeline profile not found: {args.profile}")
-        print(f"Profile path verified: {args.profile}")
+        return
+    try:
+        profile = load_pipeline_profile(args.profile)
+        if args.command == "validate-profile":
+            _, report = _profile_preflight(profile)
+            print(report.model_dump_json(indent=2))
+            if report.outcome == PreflightOutcome.BLOCK:
+                raise SystemExit(1)
+        else:
+            _cmd_reconstruct(args, profile)
+    except (OSError, ValueError, RuntimeError, yaml.YAMLError) as error:
+        print(f"ERROR: {error}")
+        raise SystemExit(1) from error
 
 
 if __name__ == "__main__":

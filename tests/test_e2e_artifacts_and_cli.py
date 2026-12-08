@@ -1,0 +1,332 @@
+"""Real CPU simulation, EGL rendering, H.264 decoding, and prefix isolation checks."""
+
+from __future__ import annotations
+
+import json
+import os
+import subprocess
+import sys
+from pathlib import Path
+from xml.etree import ElementTree
+
+import imageio
+import numpy as np
+import pytest
+import yaml
+from PIL import Image
+
+from real2sim_layered.cli import main
+from real2sim_layered.eval import (
+    CaseArtifactPaths,
+    composite_rgba_on_studio_bg,
+    export_comparison_video_mp4,
+    export_rgba_video_mp4,
+)
+
+CASE_ID = "0004_brick_fall_1"
+PROFILE = Path("configs/profiles/smoke_cpu_mujoco.yaml").resolve()
+REPO_ROOT = Path(__file__).resolve().parents[1]
+
+
+@pytest.fixture
+def dataset(tmp_path: Path) -> Path:
+    root = tmp_path / "dataset"
+    directories = [root / "with_gt" / "input" / CASE_ID]
+    directories.extend(
+        root / "with_gt" / "eval_gt" / CASE_ID / f"eval_{index}" for index in range(4)
+    )
+    for directory in directories:
+        directory.mkdir(parents=True)
+        for index in range(10):
+            rgba = np.zeros((49, 65, 4), dtype=np.uint8)
+            rgba[5 + index : 17 + index, 25:39] = (180, 90, 40, 255)
+            Image.fromarray(rgba).save(directory / f"{index:04d}.png")
+    return root
+
+
+def _run_cli(arguments: list[str]) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(
+        [sys.executable, "-m", "real2sim_layered.cli", *arguments],
+        cwd=REPO_ROOT,
+        env={**os.environ, "PYTHONPATH": str(REPO_ROOT / "src"), "MUJOCO_GL": "egl"},
+        capture_output=True,
+        text=True,
+        timeout=180,
+        check=False,
+    )
+
+
+def _assert_video(path: Path, expected_count: int) -> None:
+    assert path.stat().st_size > 100
+    reader = imageio.get_reader(path, format="FFMPEG")
+    with reader:
+        frames = list(reader.iter_data())
+        metadata = reader.get_meta_data()
+    assert len(frames) == expected_count
+    assert metadata["codec"] == "h264"
+    assert frames[0].dtype == np.uint8
+    assert frames[0].shape[0] % 2 == 0
+    assert frames[0].shape[1] % 2 == 0
+    assert float(frames[0].std()) > 1
+
+
+def test_validate_profile_passes(capsys: pytest.CaptureFixture[str]) -> None:
+    main(["validate-profile", "--profile", str(PROFILE)])
+    report = json.loads(capsys.readouterr().out)
+    assert report["outcome"] == "PASS"
+    assert report["errors"] == []
+    assert report["warnings"] == []
+    assert report["skip_pose_aligner"] is False
+
+
+@pytest.mark.parametrize("content", ["profile_name: broken", "[invalid yaml", "{}"])
+def test_validate_malformed_profile_fails(tmp_path: Path, content: str) -> None:
+    profile = tmp_path / "invalid.yaml"
+    profile.write_text(content)
+    with pytest.raises(SystemExit) as error:
+        main(["validate-profile", "--profile", str(profile)])
+    assert error.value.code == 1
+
+
+@pytest.mark.parametrize(
+    ("slot", "plugin"),
+    [
+        ("mask_tracker", "unknown"),
+        ("mask_tracker", "canonical_floor"),
+        ("physics_backend", "missing"),
+    ],
+)
+def test_preflight_rejects_unknown_and_mismatched_slots(
+    tmp_path: Path, slot: str, plugin: str, capsys: pytest.CaptureFixture[str]
+) -> None:
+    payload = yaml.safe_load(PROFILE.read_text())
+    payload[slot] = plugin
+    profile = tmp_path / "bad_slot.yaml"
+    profile.write_text(yaml.safe_dump(payload))
+    with pytest.raises(SystemExit) as error:
+        main(["validate-profile", "--profile", str(profile)])
+    assert error.value.code == 1
+    report = json.loads(capsys.readouterr().out)
+    assert report["outcome"] == "BLOCK"
+    assert report["errors"]
+
+
+def test_reconstruct_case_exports_real_stages_and_media(dataset: Path, tmp_path: Path) -> None:
+    output = tmp_path / "artifacts"
+    process = _run_cli(
+        [
+            "reconstruct-case",
+            "--profile",
+            str(PROFILE),
+            "--case",
+            CASE_ID,
+            "--dataset-root",
+            str(dataset),
+            "--out-dir",
+            str(output),
+            "--num-steps",
+            "4",
+            "--max-frames",
+            "3",
+        ]
+    )
+    assert process.returncode == 0, process.stdout + process.stderr
+    root = output / CASE_ID
+    paths = CaseArtifactPaths.model_validate_json((root / "artifact_paths.json").read_text())
+    for directory in (
+        paths.perception_dir,
+        paths.assets_dir,
+        paths.ir_dir,
+        paths.sim_dir,
+        paths.media_dir,
+    ):
+        assert directory.is_dir()
+    for path in (
+        paths.tracks_json,
+        paths.depth_json,
+        paths.assets_manifest_json,
+        paths.part_graph_json,
+        paths.ir_initial_json,
+        paths.ir_final_json,
+        paths.revisions_json,
+        paths.execution_result_json,
+    ):
+        assert path.is_file()
+        assert isinstance(json.loads(path.read_text()), (dict, list))
+    assert paths.mjcf_xml is not None
+    assert ElementTree.parse(paths.mjcf_xml).getroot().tag == "mujoco"
+    from real2sim_layered.sim._mujoco import load_mjcf_model
+
+    model = load_mjcf_model(paths.mjcf_xml.read_text())
+    assert model.nbody > 1
+    report = json.loads(paths.report_json.read_text())
+    assert report["recon_available"] is True
+    assert report["prefix_forecast"]["cutoff_frame"] == 8
+    assert report["prefix_forecast"]["tail_frames_scored"] == 2
+    assert CASE_ID in paths.report_md.read_text()
+    assert paths.contact_sheet_png is not None
+    with Image.open(paths.contact_sheet_png) as sheet:
+        assert sheet.format == "PNG"
+        assert sheet.width >= 1000
+        assert float(np.asarray(sheet).std()) > 10
+    assert set(paths.view_videos) == {"input", "eval_0", "eval_1", "eval_2", "eval_3"}
+    for video in paths.view_videos.values():
+        _assert_video(video, 3)
+    assert paths.comparison_video_mp4 is not None
+    _assert_video(paths.comparison_video_mp4, 3)
+    prefix_stages = json.loads((root / "prefix_forecast" / "stages.json").read_text())
+    assert prefix_stages["tracks"]["cutoff_frame"] == 8
+    assert prefix_stages["ir_initial"]["num_frames"] == 8
+
+
+def test_eval_dual_track_writes_summary(dataset: Path, tmp_path: Path) -> None:
+    output = tmp_path / "benchmark"
+    process = _run_cli(
+        [
+            "eval-dual-track",
+            "--profile",
+            str(PROFILE),
+            "--case",
+            CASE_ID,
+            "--dataset-root",
+            str(dataset),
+            "--out-dir",
+            str(output),
+            "--num-steps",
+            "3",
+            "--max-frames",
+            "2",
+            "--no-render",
+        ]
+    )
+    assert process.returncode == 0, process.stdout + process.stderr
+    summary = json.loads((output / "summary_dual_track.json").read_text())
+    assert [report["case_id"] for report in summary] == [CASE_ID]
+    assert summary[0]["recon_available"] is False
+    assert summary[0]["prefix_forecast"] is None
+    assert CASE_ID in (output / "summary_dual_track.md").read_text()
+    paths = CaseArtifactPaths.model_validate_json(
+        (output / CASE_ID / "artifact_paths.json").read_text()
+    )
+    assert paths.view_videos == {}
+    assert paths.comparison_video_mp4 is None
+    assert paths.contact_sheet_png is None
+    assert paths.mjcf_xml is not None
+    assert paths.mjcf_xml.is_file()
+
+
+def test_full_prefix_pipeline_is_invariant_to_tail_corruption(
+    dataset: Path, tmp_path: Path
+) -> None:
+    program = """
+import sys
+from pathlib import Path
+import numpy as np
+from real2sim_layered.agent import load_pipeline_profile
+from real2sim_layered.cli import ReconstructionOptions, reconstruct_prefix_forecast
+from real2sim_layered.eval import run_leak_free_prefix_check
+from real2sim_layered.tools import load_case
+
+case = load_case(Path(sys.argv[1]), '0004_brick_fall_1')
+profile = load_pipeline_profile(Path(sys.argv[2]))
+options = ReconstructionOptions(num_steps=4, max_frames=3)
+output = Path(sys.argv[3])
+calls = []
+def forecast(prefix):
+    assert len(prefix) == 8
+    stages, views = reconstruct_prefix_forecast(case, profile, options, output)
+    assert stages.tracks.cutoff_frame == 8
+    assert stages.ir_initial.num_frames == 8
+    assert all(index < 8 for index in stages.tracks.frame_indices)
+    assert set(views) == {'input', 'eval_0', 'eval_1', 'eval_2', 'eval_3'}
+    assert all(len(frames) == 2 for frames in views.values())
+    calls.append(1)
+    return {'stages': stages.model_dump(mode='json'), 'views': views}
+valid, clean = run_leak_free_prefix_check(forecast, case.input_frames)
+assert valid and len(calls) == 2
+for path in case.input_frames[8:]:
+    path.write_bytes(b'corrupted held-out frame')
+for paths in case.eval_views.values():
+    for path in paths:
+        path.write_bytes(b'GT must never enter prefix inference')
+corrupted = forecast(case.input_frames[:8])
+assert clean['stages'] == corrupted['stages']
+for name in clean['views']:
+    for expected, actual in zip(clean['views'][name], corrupted['views'][name], strict=True):
+        np.testing.assert_array_equal(expected, actual)
+"""
+    process = subprocess.run(
+        [sys.executable, "-c", program, str(dataset), str(PROFILE), str(tmp_path / "forecast")],
+        cwd=REPO_ROOT,
+        env={**os.environ, "PYTHONPATH": str(REPO_ROOT / "src"), "MUJOCO_GL": "egl"},
+        capture_output=True,
+        text=True,
+        timeout=180,
+        check=False,
+    )
+    assert process.returncode == 0, process.stdout + process.stderr
+
+
+def test_prefix_only_never_reads_tail_or_eval_frames(dataset: Path, tmp_path: Path) -> None:
+    for directory in (dataset / "with_gt" / "eval_gt" / CASE_ID).iterdir():
+        for path in directory.glob("*.png"):
+            path.write_bytes(b"unreadable eval GT")
+    input_dir = dataset / "with_gt" / "input" / CASE_ID
+    for index in (8, 9):
+        (input_dir / f"{index:04d}.png").write_bytes(b"unreadable tail")
+    output = tmp_path / "prefix"
+    process = _run_cli(
+        [
+            "reconstruct-case",
+            "--profile",
+            str(PROFILE),
+            "--case",
+            CASE_ID,
+            "--dataset-root",
+            str(dataset),
+            "--out-dir",
+            str(output),
+            "--prefix-only",
+            "--num-steps",
+            "3",
+            "--max-frames",
+            "2",
+            "--no-render",
+        ]
+    )
+    assert process.returncode == 0, process.stdout + process.stderr
+    initial = json.loads((output / CASE_ID / "03_factorized_ir" / "ir_initial.json").read_text())
+    assert initial["num_frames"] == 8
+
+
+def test_rgba_composite_preserves_pixels_and_pads_odd_dimensions() -> None:
+    rgba = np.zeros((3, 5, 4), dtype=np.float32)
+    rgba[0, 0] = (1, 0, 0, 1)
+    rgba[0, 1] = (1, 0, 0, 0.5)
+    image = composite_rgba_on_studio_bg(rgba, (1, 1, 1))
+    assert image.shape == (4, 6, 3)
+    np.testing.assert_array_equal(image[0, 0], [255, 0, 0])
+    np.testing.assert_array_equal(image[0, 1], [255, 128, 128])
+    np.testing.assert_array_equal(image[-1, -1], [255, 255, 255])
+
+
+def test_media_export_resizes_predictions_and_decodes(tmp_path: Path) -> None:
+    gt = np.zeros((49, 65, 4), dtype=np.float32)
+    gt[10:25, 15:30] = (1, 0, 0, 1)
+    pred = np.zeros((32, 32, 4), dtype=np.float32)
+    pred[5:15, 5:15] = (0, 1, 0, 1)
+    comparison = export_comparison_video_mp4([gt, gt], [pred, pred], tmp_path / "comparison.mp4")
+    video = export_rgba_video_mp4([gt, gt], tmp_path / "view.mp4")
+    _assert_video(comparison, 2)
+    _assert_video(video, 2)
+
+
+def test_media_export_rejects_empty_and_misaligned_sequences(tmp_path: Path) -> None:
+    frame = np.ones((32, 32, 4), dtype=np.float32)
+    with pytest.raises(ValueError, match="nonempty"):
+        export_rgba_video_mp4([], tmp_path / "empty.mp4")
+    with pytest.raises(ValueError, match="equal"):
+        export_comparison_video_mp4([frame], [], tmp_path / "mismatch.mp4")
+    with pytest.raises(ValueError, match="positive"):
+        export_rgba_video_mp4([frame], tmp_path / "bad_fps.mp4", fps=0)
+    assert not list(tmp_path.glob("*.mp4"))

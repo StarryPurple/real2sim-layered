@@ -1,68 +1,65 @@
 # real2sim-layered
 
-Layered common-sense Real2Sim agent with local physics escalation and anomaly fallback for reconstructing dynamic 4D multi-object interactions from monocular video on **MVOIK-4D**. (中文版：[README.zh.md](README.zh.md))
+Discontinuity-aware factorized Real2Sim agent reconstructing executable, perturbable 4D multi-object interactions from monocular video on **MVOIK-4D**. (中文版：[README.zh.md](README.zh.md))
 
-> **Project status**: MVOIK-4D `with_gt` loader, 5-case cross-regime probe set, delivered-trajectory MuJoCo+RGBA dual-axis evaluator, local `Qwen/Qwen3.5-4B` OpenAI-compatible VLM pipeline, and the full **Layer-1 → Layer-2 → Layer-3** pipeline across three geometry backends (`sim_proxy`, `procedural_blender`, and `image_to_3d_sim` using Hunyuan3D-2mini-turbo+CoACD at `HEAD`; the recorded `2026-11-27` 30-case / 360-run benchmark evaluated TripoSR+CoACD) are operational.
+> **Current state**: Two-plane orthogonal `FactorizedSceneIR` (`Entity -> Part`, engine-agnostic mechanics primitives), zero-default capability-checked `MuJoCoBackend` (textured visual meshes, CoACD convex hulls, pinned `<flexcomp>` continuum parts, hollow cavities, segmentation-backed RGBA EGL rendering), Stage 1–5 behavioral engine (`N1–N3`, `Phi_bridge`, `Delta_phys`, bounded `K`-round diagnostic refiner), `Hunyuan3D-2mini` + OpenAI-compatible VLM plugins, and full stage-by-stage MP4 video/contact-sheet export are operational.
 
 ## Quick start
 
-1. Activate the local environment (PFS caches, `.venv`, bundled Blender 4.2, `syslibs`, `MUJOCO_GL=egl`):
+1. Activate the local environment (PFS caches, `.venv`, bundled Blender 4.2, `syslibs`, `MUJOCO_GL=egl`) and verify hardware:
 
 ```sh
 source scripts/env.sh
-```
-
-2. Verify PyTorch CUDA, headless MuJoCo EGL offscreen rendering, and headless Blender 4.2 rigid-body simulation:
-
-```sh
 make check-env
 ```
 
-3. Download MVOIK-4D (`with_gt` first or full dataset, resumable):
+2. Download `MVOIK-4D/with_gt` (resumable):
 
 ```sh
 python scripts/download_mvoik4d.py --no-proxy --workers 24 --allow-patterns "with_gt/**"
 ```
 
-4. Inspect the 5-case cross-regime probe set and run the dual-axis smoke evaluation:
+3. Inspect the 5-case cross-regime probe set and validate an explicit pipeline profile:
 
 ```sh
 python -m real2sim_layered.cli probe-inspect
-python -m real2sim_layered.cli eval-smoke --out outputs/eval_smoke_probe.json
+python -m real2sim_layered.cli validate-profile --profile configs/profiles/smoke_cpu_mujoco.yaml
 ```
 
-5. Serve local `Qwen/Qwen3.5-4B` (OpenAI-compatible), extract `G_int`, and run the Layer-1 baseline or 4-way layering ablation:
+4. Reconstruct a scene end-to-end (exporting all intermediate perception/3D/IR/MJCF assets, multi-view MP4 videos, GT comparison video, and diagnostic contact sheet):
 
 ```sh
-python scripts/serve_vlm.py --model Qwen/Qwen3.5-4B --device cuda:2 --port 8000 --no-proxy
-python -m real2sim_layered.cli extract-ikg --max-frames 6 --out-dir outputs/ikg_probe_qwen35_4b_roi
-python -m real2sim_layered.cli run-layer1 --backend all --ikg-dir outputs/ikg_probe_qwen35_4b_roi --max-frames 6
-python -m real2sim_layered.cli run-ablation --backend sim_proxy --ikg-dir outputs/ikg_probe_qwen35_4b_roi --max-frames 6
-python -m real2sim_layered.cli run-ablation --backend image_to_3d_sim --ikg-dir outputs/ikg_probe_qwen35_4b_roi --max-frames 6
+python -m real2sim_layered.cli reconstruct-case \
+  --profile configs/profiles/smoke_cpu_mujoco.yaml \
+  --case 0004_brick_fall_1 \
+  --out-dir outputs/smoke_run
 ```
 
-6. Run code quality, `devcraft` documentation/env gates, and test checks:
+5. Run GPU mesh lifting + zero-shot `Qwen/Qwen3.5-27B` closed-loop dual-track evaluation (`Track A` 100% recon + `Track B` 80% prefix forecast):
+
+```sh
+python scripts/serve_vlm.py --model Qwen/Qwen3.5-27B --device cuda:0 --port 8000 --no-proxy
+python -m real2sim_layered.cli eval-dual-track \
+  --profile configs/profiles/hunyuan3d_qwen27b_mujoco.yaml \
+  --probe --device cuda:1 --vlm-url http://127.0.0.1:8000/v1 \
+  --out-dir outputs/qwen27b_hunyuan3d_probe
+```
+
+6. Run repository lint, `devcraft` docs/env gates, and tests:
 
 ```sh
 make check
 ```
 
-### Layered v2
-
-Run a proxy-scene rollout and inspect the full-video and prefix-only diagnostics. See the [architecture contract](docs/architecture.md#layered-v2-execution).
-
-```sh
-python -m real2sim_layered.cli run-layered-v2 --case 0004_brick_fall_1 --out outputs/layered-v2.json
-python -m real2sim_layered.cli eval-dual-track --case 0004_brick_fall_1
-```
-
 ## Repository layout
 
 ```text
-src/real2sim_layered/  Core Python package
+src/real2sim_layered/  Core package (schemas, tools, sim, agent, eval, cli)
+configs/profiles/      Explicit zero-default pipeline profile YAMLs
 scripts/               env.sh, check_env.py, download_mvoik4d.py, serve_vlm.py
 tests/                 Automated pytest suite
 docs/                  Documentation contract (AGENTS.md), bilingual architecture & theory (en + zh)
+paper/                 Bilingual Typst working theory drafts (theory.typ, theory.zh.typ) & figures
 .config/devcraft.toml  Unified devcraft [docs] + [env] repository contract
 ROADMAP.md             Agreed near-term task board
 basic_instruction.md   Original Chinese research topic brief
@@ -73,8 +70,7 @@ basic_instruction.md   Original Chinese research topic brief
 ## Key references
 
 - [AGENTS.md](AGENTS.md): Standing rules and verification commands.
-- [docs/architecture.md](docs/architecture.md) ([中文](docs/architecture.zh.md)): Module boundaries, invariants, and exclusions.
-- [docs/theory.md](docs/theory.md) ([中文](docs/theory.zh.md)): Working formulation (research hypotheses and assumptions; not current implementation spec).
-- [.config/devcraft.toml](.config/devcraft.toml): Shared documentation gate and local-resource contract for datasets, models, binaries, and secrets.
+- [docs/architecture.md](docs/architecture.md) ([中文](docs/architecture.zh.md)): Module boundaries, invariants, and profile contracts.
+- [docs/theory.md](docs/theory.md) ([中文](docs/theory.zh.md)): Working theoretical formulation and falsifiable hypotheses (Typst paper drafts: [paper/theory.typ](paper/theory.typ), [paper/theory.zh.typ](paper/theory.zh.typ)).
+- [.config/devcraft.toml](.config/devcraft.toml): Shared documentation gate and local-resource contract.
 - [ROADMAP.md](ROADMAP.md): Agreed near-term task board.
-- [basic_instruction.md](basic_instruction.md): Original topic description and reference links (HAT-4D, BVB, AHa-3D, L4GM, DreamScene4D).
