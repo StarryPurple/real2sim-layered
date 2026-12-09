@@ -24,15 +24,20 @@ _JSON_FENCE_RE = re.compile(r"```(?:json)?\s*(.*?)```", re.DOTALL | re.IGNORECAS
 
 _DISCOVERY_PROMPT = """\
 You are a precise object detector for 4D physical interaction scenes.
-Inspect the provided ordered video frames (composite on white background) and list EVERY distinct
-physical object that moves, interacts, contacts, covers, cuts, presses, or appears in the scene.
+Inspect the provided ordered video frames. Bright pixels inside the cyan outline are the
+segmented target foreground; dimmed pixels outside the outline show contextual background
+(tabletop, room, and human hands/arms).
+List EVERY distinct physical target object INSIDE the bright foreground mask that moves,
+interacts, contacts, covers, cuts, presses, or appears in the scene.
 IMPORTANT:
-- Separate touching objects! E.g. a knife touching an apple is TWO objects: "knife" and "apple".
-- Two cups touching or side-by-side plus a hidden ball revealed later are THREE objects:
-  "white cup", "orange cup", "green ball".
-- Two stacked or colliding blocks are TWO objects: "top green block", "bottom green block".
-- A pressing stick touching a ball is TWO objects: "pressing rod", "green ball".
-- Ignore hands/arms if they are not segmented into the foreground, or label only foreground objects.
+- DO NOT label human hands, fingers, wrists, arms, tables, or room background—ONLY list
+  bright foreground objects inside the cyan mask!
+- Separate touching objects, EVEN IF they share the same color! E.g.:
+  * a knife touching an apple -> TWO objects: "knife", "apple"
+  * a green pressing pen/stick touching a green wire spring ball -> TWO objects: "green stick", "green wire ball"
+  * two stacked/colliding green blocks -> TWO objects: "top green block", "bottom green block"
+  * two cups plus a clip plus a hidden ball -> "black clip", "white cup", "orange cup", "green ball"
+  * a transparent syringe drawing/ejecting brown liquid -> "plastic syringe", "brown liquid puddle"
 Return ONLY a JSON object with this exact schema (no markdown, no explanation):
 {
   "objects": [
@@ -49,14 +54,30 @@ Emit at most 6 distinct objects.
 """
 
 
+def _has_real_background(rgba: np.ndarray) -> bool:
+    bg = rgba[rgba[..., 3] < 16, :3]
+    return bg.size >= 64 and float(bg.std()) > 5.0
+
+
 def _encode_rgb_on_white(rgba_path: Path, max_side: int = 512) -> str:
     with Image.open(rgba_path) as img:
-        rgba = img.convert("RGBA")
-        bg = Image.new("RGB", rgba.size, (255, 255, 255))
-        bg.paste(rgba, mask=rgba.getchannel("A"))
-        bg.thumbnail((max_side, max_side), Image.Resampling.BILINEAR)
-        buf = io.BytesIO()
-        bg.save(buf, format="PNG")
+        rgba = np.asarray(img.convert("RGBA"))
+    alpha = rgba[..., 3:4].astype(np.float32) / 255.0
+    rgb = rgba[..., :3].astype(np.float32)
+    if _has_real_background(rgba):
+        # Keep real tabletop/hand context dimmed at 42% and outline the bright target foreground.
+        comp = rgb * alpha + (rgb * 0.42 + 18.0) * (1.0 - alpha)
+        fg_u8 = (rgba[..., 3] >= 128).astype(np.uint8) * 255
+        contours, _ = cv2.findContours(fg_u8, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+        comp_u8 = np.clip(comp, 0, 255).astype(np.uint8)
+        cv2.drawContours(comp_u8, contours, -1, (0, 230, 230), thickness=2)
+        pil_img = Image.fromarray(comp_u8, mode="RGB")
+    else:
+        comp_u8 = np.clip(rgb * alpha + 255.0 * (1.0 - alpha), 0, 255).astype(np.uint8)
+        pil_img = Image.fromarray(comp_u8, mode="RGB")
+    pil_img.thumbnail((max_side, max_side), Image.Resampling.BILINEAR)
+    buf = io.BytesIO()
+    pil_img.save(buf, format="PNG")
     return "data:image/png;base64," + base64.b64encode(buf.getvalue()).decode("ascii")
 
 
@@ -412,6 +433,63 @@ class GroundedSam2Tracker:
             refined.append({"label": seed["label"], "sampled_pos": pos, "box_px": best_box})
         return refined[: self.max_instances]
 
+    @staticmethod
+    def _box_has_foreground(
+        box: tuple[float, float, float, float], fg: np.ndarray, min_pixels: int = 25
+    ) -> bool:
+        xi0, yi0, xi1, yi1 = int(box[0]), int(box[1]), int(box[2]), int(box[3])
+        sub = fg[yi0:yi1, xi0:xi1]
+        return sub.size > 0 and int(sub.sum()) >= min_pixels
+
+    @staticmethod
+    def _match_dets_to_boxes(
+        seeds: list[dict[str, Any]],
+        prev_boxes: list[tuple[float, float, float, float]],
+        frame_dets: list[tuple[str, tuple[float, float, float, float], float]],
+        width: int,
+        height: int,
+    ) -> list[tuple[float, float, float, float]]:
+        out = list(prev_boxes)
+        if not frame_dets:
+            return out
+        cost = np.zeros((len(seeds), len(frame_dets)), dtype=float)
+        for i, seed in enumerate(seeds):
+            for j, (det_lbl, det_box, det_score) in enumerate(frame_dets):
+                iou = _box_iou(prev_boxes[i], det_box)
+                lbl_match = (
+                    seed["label"].lower() in det_lbl.lower()
+                    or det_lbl.lower() in seed["label"].lower()
+                )
+                cost[i, j] = -(iou + (0.25 if lbl_match else 0.0) + 0.15 * det_score)
+        rows, cols = linear_sum_assignment(cost)
+        for r, c in zip(rows, cols, strict=True):
+            if -cost[r, c] > 0.22:
+                out[r] = _expand_box(frame_dets[c][1], width, height, ratio=0.04)
+        return out
+
+    def _build_bidirectional_boxes(
+        self,
+        seeds: list[dict[str, Any]],
+        dets_by_frame: list[list[tuple[str, tuple[float, float, float, float], float]]],
+        width: int,
+        height: int,
+    ) -> list[list[tuple[float, float, float, float]]]:
+        n_inst = len(seeds)
+        n_frames = len(dets_by_frame)
+        prompt_boxes: list[list[tuple[float, float, float, float]]] = [
+            [s["box_px"] for s in seeds] for _ in range(n_frames)
+        ]
+        for i, seed in enumerate(seeds):
+            s_pos = max(0, min(n_frames - 1, int(seed["sampled_pos"])))
+            prompt_boxes[s_pos][i] = seed["box_px"]
+            for direction in (range(s_pos + 1, n_frames), range(s_pos - 1, -1, -1)):
+                cur = seed["box_px"]
+                for t in direction:
+                    cand = [cur if k == i else prompt_boxes[t][k] for k in range(n_inst)]
+                    cur = self._match_dets_to_boxes(seeds, cand, dets_by_frame[t], width, height)[i]
+                    prompt_boxes[t][i] = cur
+        return prompt_boxes
+
     def _propagate_masks(
         self,
         seeds: list[dict[str, Any]],
@@ -420,36 +498,49 @@ class GroundedSam2Tracker:
         width: int,
         height: int,
     ) -> list[list[np.ndarray]]:
+        """Propagate boxes bidirectionally from each seed's best frame, then segment with SAM 2.1."""
         n_inst = len(seeds)
+        n_frames = len(rgb_pils)
         seed_labels = [s["label"] for s in seeds]
-        current_boxes: list[tuple[float, float, float, float]] = [s["box_px"] for s in seeds]
-        masks_per_frame: list[list[np.ndarray]] = []
-        for t, (rgb_pil, fg) in enumerate(zip(rgb_pils, fg_alphas, strict=True)):
-            frame_dets = self._detect_gdino(rgb_pil, seed_labels, fg, threshold=0.20)
-            prompt_boxes = list(current_boxes)
-            if frame_dets:
-                cost = np.zeros((n_inst, len(frame_dets)), dtype=float)
-                for i in range(n_inst):
-                    for j, (det_lbl, det_box, det_score) in enumerate(frame_dets):
-                        iou = _box_iou(current_boxes[i], det_box)
-                        lbl_match = (
-                            seeds[i]["label"].lower() in det_lbl.lower()
-                            or det_lbl.lower() in seeds[i]["label"].lower()
-                        )
-                        cost[i, j] = -(iou + (0.25 if lbl_match else 0.0) + 0.15 * det_score)
-                rows, cols = linear_sum_assignment(cost)
-                for r, c in zip(rows, cols, strict=True):
-                    if -cost[r, c] > 0.22:
-                        prompt_boxes[r] = _expand_box(frame_dets[c][1], width, height, ratio=0.04)
+        dets_by_frame = [
+            self._detect_gdino(rgb_pil, seed_labels, fg, threshold=0.20)
+            for rgb_pil, fg in zip(rgb_pils, fg_alphas, strict=True)
+        ]
+        prompt_boxes = self._build_bidirectional_boxes(seeds, dets_by_frame, width, height)
+        anchor_t = int(np.median([int(s["sampled_pos"]) for s in seeds])) if seeds else 0
+        order = list(range(anchor_t, n_frames)) + list(range(anchor_t - 1, -1, -1))
+        masks_per_frame: list[list[np.ndarray]] = [
+            [np.zeros((height, width), dtype=bool) for _ in range(n_inst)] for _ in range(n_frames)
+        ]
+        prev_masks_boxes = {i: seeds[i]["box_px"] for i in range(n_inst)}
+        for t in order:
+            fg = fg_alphas[t]
+            frame_boxes = list(prompt_boxes[t])
             for i, seed in enumerate(seeds):
                 if t == seed["sampled_pos"]:
-                    prompt_boxes[i] = seed["box_px"]
-            seg_masks = self._segment_with_sam2(rgb_pil, prompt_boxes, fg)
-            masks_per_frame.append(seg_masks)
-            for i, m in enumerate(seg_masks):
+                    frame_boxes[i] = seed["box_px"]
+                elif (
+                    t != anchor_t
+                    and _box_iou(frame_boxes[i], prev_masks_boxes[i]) < 0.12
+                    and self._box_has_foreground(prev_masks_boxes[i], fg)
+                ):
+                    frame_boxes[i] = prev_masks_boxes[i]
+            active_ids = [
+                i
+                for i in range(n_inst)
+                if t == seeds[i]["sampled_pos"] or self._box_has_foreground(frame_boxes[i], fg)
+            ]
+            if not active_ids:
+                continue
+            seg_active = self._segment_with_sam2(
+                rgb_pils[t], [frame_boxes[i] for i in active_ids], fg
+            )
+            for idx_pos, i in enumerate(active_ids):
+                m = seg_active[idx_pos]
+                masks_per_frame[t][i] = m
                 mbox = _mask_to_box(m)
                 if mbox is not None:
-                    current_boxes[i] = _expand_box(mbox, width, height, ratio=0.06)
+                    prev_masks_boxes[i] = _expand_box(mbox, width, height, ratio=0.06)
         return masks_per_frame
 
     def _compute_motion_stats(

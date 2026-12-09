@@ -24,7 +24,9 @@ from real2sim_layered.eval import (
     CaseArtifactPaths,
     CaseStageArtifacts,
     DualTrackRunMeta,
+    ExtraMediaInputs,
     assemble_dual_track_report,
+    estimate_clean_static_background,
     evaluate_prefix_tail_forecast,
     export_case_artifacts,
     format_dual_track_markdown,
@@ -76,6 +78,7 @@ class ReconstructionOptions:
 
     num_steps: int = 60
     max_frames: int = 12
+    render_frames: int | None = None
     device: str | None = None
     vlm_url: str | None = None
     vlm_model: str | None = None
@@ -433,22 +436,37 @@ def _render_execution(
     indices: list[int],
     *,
     no_render: bool,
-) -> tuple[dict[str, list[np.ndarray]], str | None]:
+    include_debug: bool = False,
+) -> tuple[
+    dict[str, list[np.ndarray]],
+    str | None,
+    dict[str, list[np.ndarray]] | None,
+    list[dict[str, float | int]] | None,
+]:
     backend = MuJoCoBackend()
     render_ir = _committed_render_ir(result)
     if render_ir is None or any(backend.capability.missing_for(render_ir)):
-        return {}, None
+        return {}, None, None, None
     session = backend.compile(render_ir)
-    views = (
-        {}
-        if no_render
-        else session.render_views(
-            _canonical_cameras(case, stages),
+    if no_render:
+        return {}, session.mjcf_xml, None, None
+    cameras = _canonical_cameras(case, stages)
+    handovers = _scheduled_handovers(result)
+    views = session.render_views(cameras, indices, scheduled_handovers=handovers)
+    debug_passes: dict[str, list[np.ndarray]] | None = None
+    debug_telemetry: list[dict[str, float | int]] | None = None
+    if include_debug and cameras:
+        base_cam = cameras[0]
+        tile_w = min(480, base_cam.width)
+        tile_h = max(32, round(base_cam.height * (tile_w / max(1, base_cam.width))))
+        debug_cam = base_cam.model_copy(update={"width": tile_w, "height": tile_h})
+        debug_passes, debug_telemetry = session.render_debug_orthogonal_views(
+            debug_cam,
             indices,
-            scheduled_handovers=_scheduled_handovers(result),
+            committed_modes=result.committed_modes,
+            scheduled_handovers=handovers,
         )
-    )
-    return views, session.mjcf_xml
+    return views, session.mjcf_xml, debug_passes, debug_telemetry
 
 
 def _load_gt(
@@ -485,7 +503,7 @@ def reconstruct_prefix_forecast(
     prefix, cutoff = truncate_case_prefix(case, 0.8)
     stages, result = _execute_stages(prefix, profile, options, out_dir)
     tail = _tail_indices(case.num_frames, cutoff, options.max_frames)
-    views, _ = _render_execution(prefix, stages, result, tail, no_render=options.no_render)
+    views, _, _, _ = _render_execution(prefix, stages, result, tail, no_render=options.no_render)
     return stages, views
 
 
@@ -543,11 +561,26 @@ def reconstruct_case_pipeline(
     started = time.perf_counter()
     visible = truncate_case_prefix(case, 0.8)[0] if options.prefix_only else case
     stages, result = _execute_stages(visible, profile, options, out_dir)
-    indices = sample_frame_indices(visible.num_frames, max_frames=options.max_frames)
-    predicted, xml = _render_execution(
-        visible, stages, result, indices, no_render=options.no_render
+    render_cap = (
+        min(visible.num_frames, 90)
+        if options.render_frames == 0
+        else (options.render_frames if options.render_frames is not None else options.max_frames)
+    )
+    indices = sample_frame_indices(visible.num_frames, max_frames=max(1, render_cap))
+    predicted, xml, debug_passes, debug_telemetry = _render_execution(
+        visible,
+        stages,
+        result,
+        indices,
+        no_render=options.no_render,
+        include_debug=not options.no_render,
     )
     gt = _load_gt(visible, indices, include_input=True) if predicted else {}
+    static_bg = (
+        estimate_clean_static_background(visible.input_frames, _render_dimensions(visible))
+        if predicted
+        else None
+    )
     eval_gt = {name: frames for name, frames in gt.items() if name != "input"}
     forecast = (
         None
@@ -590,6 +623,11 @@ def reconstruct_case_pipeline(
         pred_views=predicted,
         mjcf_xml=xml,
         fps=fps,
+        extra_media=ExtraMediaInputs(
+            debug_passes=debug_passes,
+            debug_telemetry=debug_telemetry,
+            static_bg_rgb=static_bg,
+        ),
     )
     return ReconstructionRun(report=report, artifacts=paths, stages=stages)
 
@@ -626,6 +664,7 @@ def _cmd_reconstruct(args: argparse.Namespace, profile: PipelineProfile) -> None
     options = ReconstructionOptions(
         num_steps=args.num_steps,
         max_frames=args.max_frames,
+        render_frames=args.render_frames,
         device=args.device,
         vlm_url=args.vlm_url,
         vlm_model=args.vlm_model,
@@ -656,6 +695,12 @@ def _add_execution_arguments(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--out-dir", type=Path)
     parser.add_argument("--num-steps", type=int, default=60)
     parser.add_argument("--max-frames", type=int, default=12)
+    parser.add_argument(
+        "--render-frames",
+        type=int,
+        default=None,
+        help="Optional frame count for smooth video rendering (0 = all frames up to 90).",
+    )
     parser.add_argument("--device")
     parser.add_argument("--vlm-url")
     parser.add_argument("--vlm-model")

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import math
+from dataclasses import dataclass
 from pathlib import Path
 
 import cv2
@@ -49,6 +50,9 @@ class CaseArtifactPaths(BaseModel):
     contact_sheet_png: Path | None = None
     view_videos: dict[str, Path] = Field(default_factory=dict)
     comparison_video_mp4: Path | None = None
+    input_comparison_video_mp4: Path | None = None
+    debug_orthogonal_video_mp4: Path | None = None
+    real_bg_composite_video_mp4: Path | None = None
 
 
 class CaseStageArtifacts(BaseModel):
@@ -162,6 +166,184 @@ def export_comparison_video_mp4(
     frames = [
         _comparison_frame(gt, pred, title) for gt, pred in _matched_frames(gt_frames, pred_frames)
     ]
+    return _write_video(frames, out_path, fps)
+
+
+def estimate_clean_static_background(
+    raw_rgba_paths: list[Path], target_size: tuple[int, int]
+) -> np.ndarray | None:
+    """Extract a static tabletop plate via temporal median over alpha==0 pixels when real RGB exists."""
+    if not raw_rgba_paths:
+        return None
+    sample_idx = np.linspace(0, len(raw_rgba_paths) - 1, min(12, len(raw_rgba_paths)), dtype=int)
+    picked = [raw_rgba_paths[int(i)] for i in sorted(set(sample_idx.tolist()))]
+    rgbs: list[np.ndarray] = []
+    bg_masks: list[np.ndarray] = []
+    has_real_bg = False
+    for path in picked:
+        with Image.open(path) as img:
+            rgba = img.convert("RGBA")
+            if rgba.size != target_size:
+                rgba = rgba.resize(target_size, Image.Resampling.BILINEAR)
+            arr = np.asarray(rgba, dtype=np.uint8)
+        bg_mask = arr[..., 3] < 16
+        if int(bg_mask.sum()) >= 64 and float(arr[bg_mask, :3].std()) > 5.0:
+            has_real_bg = True
+        rgbs.append(arr[..., :3].astype(np.float32))
+        bg_masks.append(bg_mask)
+    if not has_real_bg:
+        return None
+    rgb_stack = np.stack(rgbs, axis=0)  # (N, H, W, 3)
+    mask_stack = np.stack(bg_masks, axis=0)  # (N, H, W)
+    masked = np.where(mask_stack[..., None], rgb_stack, np.nan)
+    bg_med = np.nanmedian(masked, axis=0)
+    fallback = np.median(rgb_stack, axis=0)
+    clean = np.where(np.isfinite(bg_med), bg_med, fallback)
+    return np.clip(np.rint(clean), 0, 255).astype(np.uint8)
+
+
+def export_real_bg_composite_video_mp4(
+    pred_frames: list[np.ndarray],
+    static_bg_rgb: np.ndarray,
+    out_path: Path,
+    *,
+    fps: float = 10.0,
+) -> Path:
+    """Composite reconstructed foreground RGBA frames over a static photographed tabletop plate."""
+    if not pred_frames:
+        raise ValueError("Video requires nonempty frames")
+    bg_f = static_bg_rgb.astype(np.float32) / 255.0
+    out_frames: list[np.ndarray] = []
+    for pred in pred_frames:
+        rgba = _rgba(pred)
+        height, width = rgba.shape[:2]
+        bg = (
+            cv2.resize(bg_f, (width, height), interpolation=cv2.INTER_LINEAR)
+            if bg_f.shape[:2] != (height, width)
+            else bg_f
+        )
+        canvas = np.zeros((height + height % 2, width + width % 2, 3), dtype=np.uint8)
+        canvas[:height, :width] = np.clip(np.rint(bg * 255.0), 0, 255).astype(np.uint8)
+        comp = rgba[..., :3] * rgba[..., 3:4] + bg * (1.0 - rgba[..., 3:4])
+        canvas[:height, :width] = np.clip(np.rint(comp * 255.0), 0, 255).astype(np.uint8)
+        if height % 2:
+            canvas[-1, :width] = canvas[-2, :width]
+        if width % 2:
+            canvas[:, -1] = canvas[:, -2]
+        out_frames.append(canvas)
+    return _write_video(out_frames, out_path, fps)
+
+
+_DEBUG_PANEL_META: tuple[tuple[str, str, tuple[tuple[str, str], ...]], ...] = (
+    ("textured", "1. Textured Recon (Studio Tabletop)", ()),
+    (
+        "activation",
+        "2. Derived Activation Mode",
+        (
+            ("L3 Auto", "#009E73"),
+            ("L2 Bridge", "#56B4E9"),
+            ("L1 Driven", "#E69F00"),
+            ("L0 Abstain", "#D55E00"),
+        ),
+    ),
+    (
+        "constitutive",
+        "3. Plane I: Constitutive Mechanics",
+        (
+            ("Rigid", "#0072B2"),
+            ("Elastic", "#CC79A7"),
+            ("Flex 1D/2D", "#F0E442"),
+            ("Plastic", "#D55E00"),
+            ("Fluid", "#737373"),
+        ),
+    ),
+    (
+        "interface_contacts",
+        "4. Plane I/II: Interface + Obs + Contacts",
+        (
+            ("Hollow", "#00B8D9"),
+            ("Convex", "#2EA694"),
+            ("Occluded", "#EB80B8"),
+            ("Enclosed", "#DB339E"),
+        ),
+    ),
+)
+
+
+def _decorate_debug_tile(
+    tile_rgb: np.ndarray, header_title: str, legend: tuple[tuple[str, str], ...]
+) -> np.ndarray:
+    tile_h, tile_w = tile_rgb.shape[:2]
+    top_h = 24
+    bot_h = 22
+    panel = Image.new("RGB", (tile_w, tile_h + top_h + bot_h), "#161F2E")
+    panel.paste(Image.fromarray(tile_rgb, mode="RGB"), (0, top_h))
+    draw = ImageDraw.Draw(panel)
+    draw.text((8, 5), header_title, fill="#F3F6FA")
+    cursor_x = 8
+    y_box = tile_h + top_h + 5
+    for label, color_hex in legend:
+        draw.rectangle([cursor_x, y_box, cursor_x + 11, y_box + 11], fill=color_hex)
+        draw.text((cursor_x + 15, y_box - 1), label, fill="#DCE3EE")
+        cursor_x += 22 + len(label) * 7
+        if cursor_x > tile_w - 60:
+            break
+    return np.asarray(panel, dtype=np.uint8)
+
+
+def export_orthogonal_debug_video_mp4(
+    debug_passes: dict[str, list[np.ndarray]],
+    telemetry: list[dict[str, float | int]],
+    out_path: Path,
+    *,
+    fps: float = 10.0,
+    title: str = "",
+    committed_modes: dict[str, ActivationMode] | None = None,
+) -> Path:
+    """Encode a 2x2 orthogonal factorized debug split-screen MP4 with live physics HUD."""
+    keys = [key for key, _, _ in _DEBUG_PANEL_META]
+    if any(key not in debug_passes or not debug_passes[key] for key in keys):
+        raise ValueError("Debug orthogonal video requires all four nonempty pass sequences")
+    n_frames = len(debug_passes[keys[0]])
+    if any(len(debug_passes[key]) != n_frames for key in keys):
+        raise ValueError("All debug pass sequences must have identical frame counts")
+
+    modes = committed_modes or {}
+    l3_cnt = sum(1 for m in modes.values() if m == ActivationMode.L3_AUTONOMOUS)
+    l1_cnt = sum(1 for m in modes.values() if m == ActivationMode.L1_DRIVEN)
+    l0_cnt = sum(
+        1
+        for m in modes.values()
+        if m in {ActivationMode.L0_OOD, ActivationMode.L0_LOW_GAIN, ActivationMode.L0_INFEASIBLE}
+    )
+
+    frames: list[np.ndarray] = []
+    for t in range(n_frames):
+        tiles = [
+            _decorate_debug_tile(debug_passes[key][t], label, legend)
+            for key, label, legend in _DEBUG_PANEL_META
+        ]
+        top_row = np.concatenate((tiles[0], tiles[1]), axis=1)
+        bot_row = np.concatenate((tiles[2], tiles[3]), axis=1)
+        grid = np.concatenate((top_row, bot_row), axis=0)
+        banner_h = 30
+        out_h = grid.shape[0] + banner_h
+        out_w = grid.shape[1]
+        out_h += out_h % 2
+        out_w += out_w % 2
+        canvas = Image.new("RGB", (out_w, out_h), "#0E1420")
+        canvas.paste(Image.fromarray(grid, mode="RGB"), (0, banner_h))
+        draw = ImageDraw.Draw(canvas)
+        info = (
+            telemetry[t] if t < len(telemetry) else {"frame_idx": t, "ncon": 0, "max_pen_mm": 0.0}
+        )
+        hud = (
+            f"{title}  |  frame={info.get('frame_idx', t)}  |  "
+            f"ncon={info.get('ncon', 0)}  |  max_pen={float(info.get('max_pen_mm', 0.0)):.2f}mm  |  "
+            f"L3:{l3_cnt} L1:{l1_cnt} L0:{l0_cnt}"
+        )
+        draw.text((10, 8), hud, fill="#FFFFFF")
+        frames.append(np.asarray(canvas, dtype=np.uint8))
     return _write_video(frames, out_path, fps)
 
 
@@ -283,6 +465,15 @@ def _case_paths(root: Path) -> CaseArtifactPaths:
     )
 
 
+@dataclass(frozen=True)
+class ExtraMediaInputs:
+    """Optional visual diagnostic media inputs kept strictly outside quantitative scoring."""
+
+    debug_passes: dict[str, list[np.ndarray]] | None = None
+    debug_telemetry: list[dict[str, float | int]] | None = None
+    static_bg_rgb: np.ndarray | None = None
+
+
 def export_case_artifacts(
     out_dir: Path,
     *,
@@ -292,6 +483,7 @@ def export_case_artifacts(
     pred_views: dict[str, list[np.ndarray]],
     mjcf_xml: str | None = None,
     fps: float = 10.0,
+    extra_media: ExtraMediaInputs | None = None,
 ) -> CaseArtifactPaths:
     """Persist all five stages and available media without hiding encoding failures."""
     import json
@@ -332,7 +524,32 @@ def export_case_artifacts(
             pred_views[primary],
             paths.media_dir / "comparison_gt_vs_recon.mp4",
             fps=fps,
-            title=f"{report.case_id} · {primary}",
+            title=f"{report.case_id} | {primary}",
+        )
+        if "input" in shared and primary != "input":
+            paths.input_comparison_video_mp4 = export_comparison_video_mp4(
+                gt_views["input"],
+                pred_views["input"],
+                paths.media_dir / "comparison_input_gt_vs_recon.mp4",
+                fps=fps,
+                title=f"{report.case_id} | input (calibrated)",
+            )
+    extra = extra_media or ExtraMediaInputs()
+    if extra.debug_passes:
+        paths.debug_orthogonal_video_mp4 = export_orthogonal_debug_video_mp4(
+            extra.debug_passes,
+            extra.debug_telemetry or [],
+            paths.media_dir / "debug_orthogonal_axes.mp4",
+            fps=fps,
+            title=report.case_id,
+            committed_modes=report.committed_modes,
+        )
+    if extra.static_bg_rgb is not None and "input" in pred_views and pred_views["input"]:
+        paths.real_bg_composite_video_mp4 = export_real_bg_composite_video_mp4(
+            pred_views["input"],
+            extra.static_bg_rgb,
+            paths.media_dir / "input_on_real_bg.mp4",
+            fps=fps,
         )
     if pred_views:
         paths.contact_sheet_png = export_diagnostic_contact_sheet(

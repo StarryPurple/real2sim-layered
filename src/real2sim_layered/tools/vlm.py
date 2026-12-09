@@ -87,15 +87,28 @@ def _default_hollow_shell(
     )
 
 
-def _default_continuum(part: PartSpec) -> ContinuumPartSpec:
+def _scaled_continuum(part: PartSpec, existing: ContinuumPartSpec | None) -> ContinuumPartSpec:
     dim = 3 if part.constitutive == ConstitutiveKind.ELASTIC_SOLID else 2
-    counts = (3, 3, 3) if dim == 3 else (4, 4, 1)
-    spacing = (
-        max(0.012, min(0.06, float(part.size_m[0]) / max(counts[0] - 1, 1))),
-        max(0.012, min(0.06, float(part.size_m[1]) / max(counts[1] - 1, 1))),
-        max(0.012, min(0.06, float(part.size_m[2]) / max(counts[2] - 1, 1))),
+    default_counts = (3, 3, 3) if dim == 3 else (4, 4, 1)
+    counts = (
+        existing.grid_counts if (existing is not None and existing.dim == dim) else default_counts
     )
-    return ContinuumPartSpec(dim=dim, grid_counts=counts, spacing_m=spacing)
+    counts = (
+        max(2, counts[0]),
+        max(2, counts[1]) if dim >= 2 else 1,
+        max(2, counts[2]) if dim == 3 else 1,
+    )
+    spacing = (
+        max(0.008, float(part.size_m[0]) / max(counts[0] - 1, 1)),
+        max(0.008, float(part.size_m[1]) / max(counts[1] - 1, 1)),
+        max(0.008, float(part.size_m[2]) / max(counts[2] - 1, 1)),
+    )
+    radius = max(0.004, min(0.02, min(spacing[:dim]) * 0.35))
+    if existing is not None and existing.dim == dim:
+        return existing.model_copy(
+            update={"grid_counts": counts, "spacing_m": spacing, "radius_m": radius}
+        )
+    return ContinuumPartSpec(dim=dim, grid_counts=counts, spacing_m=spacing, radius_m=radius)
 
 
 def _normalize_part_spec(part: PartSpec, entity_id: str, all_entity_ids: list[str]) -> PartSpec:
@@ -109,11 +122,8 @@ def _normalize_part_spec(part: PartSpec, entity_id: str, all_entity_ids: list[st
             updates["hollow_shell"] = part.hollow_shell.model_copy(
                 update={"container_part_id": part.part_id}
             )
-    elif (
-        part.constitutive in {ConstitutiveKind.ELASTIC_SOLID, ConstitutiveKind.FLEXIBLE_1D_2D}
-        and part.continuum is None
-    ):
-        updates["continuum"] = _default_continuum(part)
+    elif part.constitutive in {ConstitutiveKind.ELASTIC_SOLID, ConstitutiveKind.FLEXIBLE_1D_2D}:
+        updates["continuum"] = _scaled_continuum(part, part.continuum)
     return part.model_copy(update=updates) if updates else part
 
 
@@ -408,13 +418,14 @@ Required JSON schema (output ONLY valid JSON, no markdown, no explanation):
   "notes": []
 }
 Rules:
+- Bright regions are the segmented target entities; dimmed regions show real contextual tabletop and human hands/arms. Use the dimmed hands to determine which entity is actively held/driven (`forcing="agent_grasp"`, `is_kinematic_carrier=true`) vs. which entity responds physically under gravity/contact (`forcing="autonomous"`, `is_kinematic_carrier=false`).
 - Keep JSON compact: emit at most 4 keyframes per entity (if positions_3d_by_instance is provided in Perception, mirror those metric coordinates directly).
-- Distinguish active kinematic tools / hand-held drivers (e.g. knife, pressing rod, lifted cup) with is_kinematic_carrier=true and forcing="agent_grasp" or "tool_mediated", vs physical targets (e.g. falling block, squished ball, uncovered ball, cut apple) with is_kinematic_carrier=false and forcing="autonomous".
+- Distinguish active kinematic tools / hand-held drivers (e.g. knife, pressing rod, lifted cup, clip) with is_kinematic_carrier=true and forcing="agent_grasp" or "tool_mediated", vs physical targets (e.g. falling block, squished ball, uncovered ball, cut apple) with is_kinematic_carrier=false and forcing="autonomous".
 - For gravity/free-fall/dropping/toppling/bouncing/compression targets, set forcing="autonomous" and is_kinematic_carrier=false so L3 physics activates.
-- For fluid/combustion/syringe/pouring scenes outside solid mechanics, set part constitutive="fluid_or_multiphysics" so the engine routes to L0_OOD.
+- CRITICAL OOD RULE: If the scene involves ANY syringe, dropper, liquid puddle, pouring, drawing/ejecting fluid (cola/water), splashing, smoke, or combustion/flame, set part constitutive="fluid_or_multiphysics" so the engine routes to L0_OOD.
 - For hollow container containment (cups/lids covering objects), set constitutive="rigid", interface="hollow_cavity", and include hollow_shell={"container_part_id": "...", "occupant_entity_id": "...", "open_face": "-z"}.
-- For cutting/splitting into 2 halves, emit 2 entities with topology="fission_split", split_parent_id="parent", and a cohesive_interface constraint with release_frame.
-- For elastic squeezing/compression, set constitutive="elastic_solid", stiffness_tier="soft", and continuum={"dim": 3, "grid_counts": [3, 3, 3], "spacing_m": [0.025, 0.025, 0.025]}.
+- For cutting/splitting into 2 halves, emit 2 entities with topology="fission_split", split_parent_id="parent", and a cohesive_interface constraint with release_frame (keep rigid parts so cohesive_interface compiles cleanly).
+- For elastic squeezing/compression (soft sponge/wire ball), set constitutive="elastic_solid", stiffness_tier="soft" (continuum grid spacing is scaled automatically from part size_m).
 """
 
 
@@ -424,15 +435,27 @@ def _encode_image_data_url(
     max_side: int = 384,
     crop_box: tuple[int, int, int, int] | None = None,
 ) -> str:
+    import numpy as np
+
     with Image.open(path) as img:
         rgba = img.convert("RGBA")
         if crop_box is not None:
             rgba = rgba.crop(crop_box)
-        bg = Image.new("RGB", rgba.size, (255, 255, 255))
-        bg.paste(rgba, mask=rgba.getchannel("A"))
-        bg.thumbnail((max_side, max_side), Image.Resampling.BILINEAR)
+        arr = np.asarray(rgba)
+        bg_px = arr[arr[..., 3] < 16, :3]
+        alpha = arr[..., 3:4].astype(np.float32) / 255.0
+        rgb = arr[..., :3].astype(np.float32)
+        if bg_px.size >= 64 and float(bg_px.std()) > 5.0:
+            # Show bright foreground objects over 45%-dimmed real tabletop/hand context.
+            comp = np.clip(rgb * alpha + (rgb * 0.45 + 15.0) * (1.0 - alpha), 0, 255).astype(
+                np.uint8
+            )
+        else:
+            comp = np.clip(rgb * alpha + 255.0 * (1.0 - alpha), 0, 255).astype(np.uint8)
+        pil_img = Image.fromarray(comp, mode="RGB")
+        pil_img.thumbnail((max_side, max_side), Image.Resampling.BILINEAR)
         buf = io.BytesIO()
-        bg.save(buf, format="PNG")
+        pil_img.save(buf, format="PNG")
     b64 = base64.b64encode(buf.getvalue()).decode("ascii")
     return f"data:image/png;base64,{b64}"
 
@@ -492,7 +515,7 @@ class OpenAICompatVlmClient:
         visible_frames = case.input_frames[:visible_count]
         indices = sample_frame_indices(len(visible_frames), max_frames=min(max_frames, 6))
         sampled_paths = [visible_frames[idx] for idx in indices]
-        crop_box = compute_union_alpha_bbox(sampled_paths)
+        crop_box = compute_union_alpha_bbox(sampled_paths, pad_ratio=0.35)
         case_token = anonymize_case_token(case.case_id)
 
         content: list[dict[str, Any]] = [

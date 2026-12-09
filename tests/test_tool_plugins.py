@@ -130,3 +130,52 @@ def test_vlm_factorized_reasoner_parses_structured_ir_and_anonymizes(tmp_path: P
     assert ir.case_token.startswith("clip_")
     assert ir.reasoner_tokens_used == 128
     assert ir.entities[0].entity_id == "obj_left"
+
+
+def test_normalize_part_scales_continuum_spacing_and_depth_ray_snap() -> None:
+    import numpy as np
+
+    from real2sim_layered.schemas import ConstitutiveKind, ContinuumPartSpec, PartSpec
+    from real2sim_layered.tools.depth_moge import (
+        _camera_to_world_points,
+        _estimate_table_pitch_rad,
+        _ray_slide_to_y,
+    )
+    from real2sim_layered.tools.vlm import _normalize_part_spec
+
+    part = PartSpec(
+        part_id="apple",
+        label="apple",
+        constitutive=ConstitutiveKind.ELASTIC_SOLID,
+        size_m=(0.20, 0.20, 0.20),
+        continuum=ContinuumPartSpec(dim=3, grid_counts=(3, 3, 3), spacing_m=(0.025, 0.025, 0.025)),
+    )
+    normalized = _normalize_part_spec(part, "entity_0", ["entity_0"])
+    assert normalized.continuum is not None
+    assert normalized.continuum.spacing_m == (0.1, 0.1, 0.1)
+
+    # Verify pinhole ray sliding preserves exact ray direction from camera origin.
+    cam = (0.0, -1.0, 0.4)
+    pt = (0.2, 0.4, 0.2)
+    slid, lam = _ray_slide_to_y(pt, cam, 0.0)
+    assert abs(slid[1] - 0.0) < 1e-6
+    v_old = np.asarray(pt) - np.asarray(cam)
+    v_new = np.asarray(slid) - np.asarray(cam)
+    np.testing.assert_allclose(v_new, v_old * lam, atol=1e-6)
+
+    # Verify pitched camera-to-world preserves z_world=0 on a tilted synthetic tabletop plane.
+    pitch = float(np.deg2rad(20.0))
+    yy, xx = np.mgrid[0:48, 0:64]
+    pts = np.zeros((48, 64, 3), dtype=np.float32)
+    z_c = 1.0 + (48 - yy) * 0.02
+    # Plane: y_c * cos(pitch) + z_c * sin(pitch) = 0.5  -> horizontal tabletop in world coords!
+    y_c = (0.5 - z_c * np.sin(pitch)) / np.cos(pitch)
+    pts[..., 0] = (xx - 32) * 0.01
+    pts[..., 1] = y_c
+    pts[..., 2] = z_c
+    fg = np.zeros((48, 64), dtype=bool)
+    fg[12:24, 24:40] = True
+    est_pitch = _estimate_table_pitch_rad(pts, np.ones((48, 64), dtype=bool), fg, True)
+    assert abs(np.rad2deg(est_pitch) - 20.0) < 1.5
+    world = _camera_to_world_points(pts, z_ref=1.0, z_floor=-0.5, pitch_rad=est_pitch)
+    assert float(world[~fg, 2].std()) < 0.015

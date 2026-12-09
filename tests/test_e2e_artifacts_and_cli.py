@@ -174,6 +174,10 @@ def test_reconstruct_case_exports_real_stages_and_media(dataset: Path, tmp_path:
         _assert_video(video, 3)
     assert paths.comparison_video_mp4 is not None
     _assert_video(paths.comparison_video_mp4, 3)
+    assert paths.input_comparison_video_mp4 is not None
+    _assert_video(paths.input_comparison_video_mp4, 3)
+    assert paths.debug_orthogonal_video_mp4 is not None
+    _assert_video(paths.debug_orthogonal_video_mp4, 3)
     prefix_stages = json.loads((root / "prefix_forecast" / "stages.json").read_text())
     assert prefix_stages["tracks"]["cutoff_frame"] == 8
     assert prefix_stages["ir_initial"]["num_frames"] == 8
@@ -330,3 +334,30 @@ def test_media_export_rejects_empty_and_misaligned_sequences(tmp_path: Path) -> 
     with pytest.raises(ValueError, match="positive"):
         export_rgba_video_mp4([frame], tmp_path / "bad_fps.mp4", fps=0)
     assert not list(tmp_path.glob("*.mp4"))
+
+
+def test_temporal_median_static_background_and_real_bg_composite(tmp_path: Path) -> None:
+    from real2sim_layered.eval import (
+        estimate_clean_static_background,
+        export_real_bg_composite_video_mp4,
+    )
+
+    rng = np.random.default_rng(7)
+    static_table = rng.integers(40, 210, size=(32, 48, 3), dtype=np.uint8)
+    paths: list[Path] = []
+    for t in range(4):
+        arr = np.zeros((32, 48, 4), dtype=np.uint8)
+        arr[..., :3] = static_table
+        # Moving foreground blob at different X positions.
+        arr[8:20, 4 + t * 8 : 14 + t * 8] = (230, 30, 30, 255)
+        p = tmp_path / f"{t:04d}.png"
+        Image.fromarray(arr, mode="RGBA").save(p)
+        paths.append(p)
+    recovered = estimate_clean_static_background(paths, (48, 32))
+    assert recovered is not None
+    assert recovered.shape == (32, 48, 3)
+    assert float(np.abs(recovered.astype(float) - static_table.astype(float)).mean()) < 1.0
+    pred = np.zeros((32, 48, 4), dtype=np.float32)
+    pred[10:22, 16:28] = (0.1, 0.8, 0.2, 1.0)
+    video = export_real_bg_composite_video_mp4([pred, pred], recovered, tmp_path / "real_bg.mp4")
+    _assert_video(video, 2)

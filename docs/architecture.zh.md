@@ -9,17 +9,17 @@
 | 模块 | 职责 | 包内依赖 |
 | :--- | :--- | :--- |
 | `schemas/` | `models.py` 定义数据集、相机、感知轨迹与视觉指标契约；`ir.py` 定义双平面正交 `FactorizedSceneIR` 与引擎无关力学原语；`pipeline.py` 定义能力声明、`ArtifactManifest`、`PipelineProfile` 与插件协议；`config.py` 解析 `.config/devcraft.toml [env]` 与 `.devcraft/profiles/` 本地绑定。 | 无 |
-| `tools/` | `mvoik4d.py` 加载 MVOIK-4D 样本、匿名化案例标识并执行严格因果前缀截断；`trackers.py` 提取 RGBA 实例轨迹与目标裁剪图（`alpha_cc`、`sam2_bidir`、`sam3`）；`geometry.py` 估计相机与地面（`canonical_floor`、`moge_metric`）、重建带纹理 3D 网格与 CoACD 碰撞体（`procedural_proxy`、`hunyuan3d_2`、`sam3d_objects`）并构建多粒度部件图（`passthrough`、`partfield`）；`vlm.py` 与 `reasoners.py` 执行启发式或 OpenAI 兼容 VLM 推理与诊断修订。 | `schemas` |
-| `sim/` | `registry.py` 强制零默认后端显式注册与能力核验；`backends/mujoco.py` 将 `FactorizedSceneIR` 原语降阶编译为 MJCF（纹理视觉网格 + CoACD 碰撞凸包、`<flexcomp>` 柔性体与边界固结锚点、空腔壳体、运行时约束开关、状态回写与基于分割掩码的真实 RGBA EGL 渲染）；`cavity.py`、`decompose.py`、`_mujoco.py` 与 `diagnostics.py` 提供空腔构建、网格剖分/凸分解、状态快照与物理诊断。 | `schemas` |
+| `tools/` | `mvoik4d.py` 加载 MVOIK-4D 样本、匿名化案例标识并执行严格因果前缀截断；`trackers.py` 与 `sam2_tracker.py` 提取 RGBA 实例轨迹与目标裁剪图（`alpha_cc`、`grounded_sam2`）；`depth_moge.py` 与 `geometry.py` 估计度量深度与相机俯仰（`canonical_floor`、`moge2_metric`）、重建带纹理 3D 网格与 CoACD 碰撞体（`procedural_proxy`、`hunyuan3d_2`、`hunyuan3d_2_full`、`sam3d_objects`）并构建部件图（`passthrough`、`partfield`）；`vlm.py` 与 `reasoners.py` 执行启发式或 OpenAI 兼容 VLM 推理与诊断修订。 | `schemas` |
+| `sim/` | `registry.py` 强制零默认后端显式注册与能力核验；`backends/mujoco.py` 将 `FactorizedSceneIR` 原语降阶编译为 MJCF（纹理视觉网格 + CoACD 碰撞凸包、`<flexcomp>` 柔性体与边界固结锚点、空腔壳体、PCHIP 平滑运动学轨迹、运行时约束开关、状态回写、分割掩码 RGBA EGL 渲染与四通道正交调试渲染）；`cavity.py`、`decompose.py`、`_mujoco.py` 与 `diagnostics.py` 提供空腔构建、网格剖分/凸分解、状态快照与物理诊断。 | `schemas` |
 | `agent/` | `preflight.py` 加载 YAML 配置并执行三态（`PASS`/`WARN_SHIFT`/`BLOCK`）接线与 `artifact_manifest.json` 门禁；`worthiness.py` 执行 `N1–N3` 资格与 `Delta_phys` 裁决；`handover.py` 执行可观测度加权 `Phi_bridge`、`omega x r` 去尖峰与事务式净空注入；`refiner.py` 执行有界 `K` 轮诊断修订；`orchestrator.py` 编排 Stage 1–5 闭环。 | `schemas`、`sim` |
-| `eval/` | `metrics.py` 评估多视角 RGBA 轮廓与外观指标；`dual_track.py` 计算 Track A（`100%` 重建）与 Track B（`80%` 前缀续演及尾帧破坏不变性校验）；`artifacts.py` 导出全链路分阶段资产（`01_perception` 至 `05_renders_and_videos`）、H.264 MP4 视频、GT 与重建并排对比视频及诊断联系表。 | `schemas` |
+| `eval/` | `metrics.py` 评估多视角 RGBA 轮廓与外观指标；`dual_track.py` 计算 Track A（`100%` 重建）与 Track B（`80%` 前缀续演及尾帧破坏不变性校验）；`artifacts.py` 导出全链路分阶段资产（`01_perception` 至 `05_renders_and_videos`）、H.264 MP4 视频、`eval_0` 与标定 `input` 并排对比视频、2x2 正交分解调试分屏视频、时序中值实拍背景合成视频及诊断联系表。 | `schemas` |
 | `cli.py` | 配置驱动入口：`probe-inspect`、`validate-profile`、`reconstruct-case`、`eval-dual-track`。 | `schemas`、`tools`、`sim`、`eval`、`agent` |
 
 ## 管线配置与零默认启动门禁
 
 - 每次运行显式指定 `configs/profiles/` 下的 YAML 配置（`smoke_cpu_mujoco.yaml`、`hunyuan3d_qwen27b_mujoco.yaml`、`hunyuan3d_moge_partfield_mujoco.yaml`、`sam3d_partfield_mujoco.yaml`），必须显式声明各工具槽位与非空 `physics_backend`。
 - 当 `physics_backend` 未注册、`asset_lifter.provides_scene_pose=False` 却缺少 `depth_camera`，或检查点 `artifact_manifest.json` 与 `IR_SCHEMA_VERSION`、`axes_taxonomy_digest()`、Prompt 摘要或 `hard_requires` 冲突时，`run_preflight_checks` 阻断启动（`BLOCK`）；仅当 `allow_plugin_shift=true` 时跨插件漂移降级为 `WARN_SHIFT`。
-- `reconstruct-case` 将全链路中间与结果资产写入 `<out-dir>/<case_id>/`：`01_perception/`、`02_assets_3d/`、`03_factorized_ir/`、`04_simulation/`（含编译后的 `scene.xml`）与 `05_renders_and_videos/`（各视角 `.mp4`、并排对比 `.mp4`、诊断联系表 `.png`、`report.json` 与 `report.md`）。
+- `reconstruct-case` 将全链路中间与结果资产写入 `<out-dir>/<case_id>/`：`01_perception/`、`02_assets_3d/`、`03_factorized_ir/`、`04_simulation/`（含编译后的 `scene.xml`）与 `05_renders_and_videos/`（各视角 `.mp4`、`comparison_gt_vs_recon.mp4`、`comparison_input_gt_vs_recon.mp4`、`debug_orthogonal_axes.mp4`、可选 `input_on_real_bg.mp4`、`contact_sheet.png`、`report.json` 与 `report.md`）。
 
 ## 运行时不变式
 
