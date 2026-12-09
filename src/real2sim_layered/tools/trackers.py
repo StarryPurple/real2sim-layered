@@ -8,26 +8,80 @@ from pathlib import Path
 import cv2
 import numpy as np
 from PIL import Image
+from scipy.ndimage import distance_transform_edt
 from scipy.optimize import linear_sum_assignment
 
 from real2sim_layered.schemas import InstanceTrackBundle, MvoikCase, SlotCapabilitySpec
 from real2sim_layered.tools.mvoik4d import load_rgba_frame, sample_frame_indices
 
 
-def _connected_components(alpha: np.ndarray) -> list[tuple[float, float, int]]:
+def _connected_components(alpha: np.ndarray) -> list[tuple[float, float, int, np.ndarray]]:
     binary = (alpha >= 0.5).astype(np.uint8)
-    num_labels, _, stats, centroids = cv2.connectedComponentsWithStats(binary, connectivity=8)
+    num_labels, labels, stats, centroids = cv2.connectedComponentsWithStats(binary, connectivity=8)
     min_area = max(8, int(0.002 * binary.size))
-    comps: list[tuple[float, float, int]] = []
+    comps: list[tuple[float, float, int, np.ndarray]] = []
     for lbl in range(1, num_labels):
         area = int(stats[lbl, cv2.CC_STAT_AREA])
         if area >= min_area:
-            comps.append((float(centroids[lbl][0]), float(centroids[lbl][1]), area))
+            comps.append((float(centroids[lbl][0]), float(centroids[lbl][1]), area, labels == lbl))
     comps.sort(key=lambda item: item[2], reverse=True)
     return comps
 
 
-def _min_distance(comps: list[tuple[float, float, int]], diag_px: float) -> float:
+def _is_separated_two_cc(
+    comps: list[tuple[float, float, int, np.ndarray]], ref_area: float, equiv_d: float
+) -> bool:
+    if len(comps) < 2:
+        return False
+    if comps[0][2] < 0.18 * ref_area or comps[1][2] < 0.18 * ref_area:
+        return False
+    centroid_gap = float(np.hypot(comps[0][0] - comps[1][0], comps[0][1] - comps[1][1]))
+    if centroid_gap < 0.35 * equiv_d:
+        return False
+    dist_map = np.asarray(distance_transform_edt(~comps[0][3]), dtype=np.float64)
+    boundary_gap = float(dist_map[comps[1][3]].min())
+    return boundary_gap >= max(4.0, 0.12 * equiv_d)
+
+
+def _detect_alpha_split_frame(
+    comps_by_t: list[list[tuple[float, float, int, np.ndarray]]], indices: list[int]
+) -> int | None:
+    """Detect a sustained 1-CC -> 2-CC split without re-merging."""
+    n_frames = len(comps_by_t)
+    if n_frames < 3:
+        return None
+    single_areas: list[int] = []
+    started_multi = False
+    for t, comps in enumerate(comps_by_t):
+        is_single = len(comps) == 1 or (len(comps) >= 2 and comps[1][2] < 0.10 * comps[0][2])
+        if is_single:
+            single_areas.append(comps[0][2])
+            continue
+        if len(comps) < 2:
+            continue
+        if not single_areas or started_multi:
+            started_multi = True
+            continue
+        ref_area = float(np.median(single_areas))
+        equiv_d = 2.0 * float(np.sqrt(ref_area / np.pi))
+        if not _is_separated_two_cc(comps, ref_area, equiv_d):
+            continue
+        sustained = 0
+        for k in range(t, n_frames):
+            if _is_separated_two_cc(comps_by_t[k], ref_area, equiv_d):
+                sustained += 1
+            else:
+                break
+        remerged = any(
+            len(comps_by_t[k]) == 1 and comps_by_t[k][0][2] >= 0.70 * ref_area
+            for k in range(t + 1, n_frames)
+        )
+        if sustained >= 2 and not remerged:
+            return indices[t]
+    return None
+
+
+def _min_distance(comps: list[tuple[float, float, int, np.ndarray]], diag_px: float) -> float:
     if len(comps) < 2:
         return diag_px
     return min(
@@ -78,36 +132,21 @@ def _component_crop(rgba: np.ndarray, label: int) -> np.ndarray:
     return np.pad(crop, ((padding, padding), (padding, padding), (0, 0)))
 
 
-def _save_crops(rgba: np.ndarray, ids: list[int], directory: Path) -> dict[str, Path]:
-    directory.mkdir(parents=True, exist_ok=True)
-    paths: dict[str, Path] = {}
-    for index, label in enumerate(ids):
-        crop = _component_crop(rgba, label)
-        path = directory / f"entity_{index}_crop.png"
-        if path.exists():
-            with Image.open(path) as image:
-                if not np.array_equal(np.array(image.convert("RGBA")), crop):
-                    raise ValueError("crop_out_dir must be unique per input: existing crop differs")
-        else:
-            with path.open("xb") as stream:
-                Image.fromarray(crop).save(stream, format="PNG")
-        paths[f"entity_{index}"] = path
-    return paths
-
-
 def _match_regions(
     rgba: np.ndarray, previous: np.ndarray, aggregate: bool
-) -> tuple[np.ndarray, np.ndarray]:
+) -> tuple[np.ndarray, np.ndarray, list[int | None]]:
     _, ids, stats, centers = _regions(rgba)
     positions = previous.copy()
     areas = np.zeros(len(previous))
+    matched_labels: list[int | None] = [None] * len(previous)
     if not ids:
-        return positions, areas
+        return positions, areas, matched_labels
     if len(previous) == 1 and aggregate:
         weights = stats[ids, cv2.CC_STAT_AREA]
         positions[0] = np.average(centers[ids], axis=0, weights=weights)
         areas[0] = weights.sum()
-        return positions, areas
+        matched_labels[0] = ids[0]
+        return positions, areas, matched_labels
     distances = np.linalg.norm(previous[:, None] - centers[ids][None, :], axis=-1)
     rows, columns = linear_sum_assignment(distances)
     for row, column in zip(rows, columns, strict=True):
@@ -115,28 +154,80 @@ def _match_regions(
             continue
         positions[row] = centers[ids[column]]
         areas[row] = stats[ids[column], cv2.CC_STAT_AREA]
-    return positions, areas
+        matched_labels[row] = ids[column]
+    return positions, areas, matched_labels
+
+
+def _find_seed_frame(
+    paths: list[Path], indices: list[int]
+) -> tuple[int, np.ndarray, list[int], np.ndarray]:
+    with Image.open(paths[indices[0]]) as image:
+        initial = np.array(image.convert("RGBA"))
+    _, ids, _, centers = _regions(initial)
+    if ids:
+        return indices[0], initial, ids, centers
+    for frame in indices[1:]:
+        with Image.open(paths[frame]) as image:
+            candidate = np.array(image.convert("RGBA"))
+        _, cand_ids, _, cand_centers = _regions(candidate)
+        if cand_ids:
+            return frame, candidate, cand_ids, cand_centers
+    return indices[0], initial, ids, centers
+
+
+def _save_crop_array(crop: np.ndarray, path: Path) -> Path:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    if path.exists():
+        with Image.open(path) as image:
+            if not np.array_equal(np.array(image.convert("RGBA")), crop):
+                raise ValueError("crop_out_dir must be unique per input: existing crop differs")
+    else:
+        with path.open("xb") as stream:
+            Image.fromarray(crop).save(stream, format="PNG")
+    return path
 
 
 def _track_instances(
     paths: list[Path], indices: list[int], max_instances: int, crop_out_dir: Path | None
 ) -> dict[str, object]:
-    with Image.open(paths[0]) as image:
-        initial = np.array(image.convert("RGBA"))
-    _, ids, _, centers = _regions(initial)
+    seed_frame, seed_rgba, ids, centers = _find_seed_frame(paths, indices)
     aggregate = len(ids) <= 1
     ids = ids[:max_instances]
     names = [f"entity_{index}" for index in range(max(1, len(ids)))]
-    previous = centers[ids] if ids else np.array([[initial.shape[1] / 2, initial.shape[0] / 2]])
+    previous = centers[ids] if ids else np.array([[seed_rgba.shape[1] / 2, seed_rgba.shape[0] / 2]])
     centroids: dict[str, list[tuple[float, float]]] = {name: [] for name in names}
     areas: dict[str, list[float]] = {name: [] for name in names}
+    first_visible: dict[str, int] = {}
+    best_area: dict[str, float] = dict.fromkeys(names, -1.0)
+    best_frame: dict[str, int] = dict.fromkeys(names, seed_frame)
+    best_crop_source: dict[str, tuple[np.ndarray, int]] = {
+        f"entity_{index}": (seed_rgba, label) for index, label in enumerate(ids)
+    }
     for frame in indices:
         with Image.open(paths[frame]) as image:
             rgba = np.array(image.convert("RGBA"))
-        previous, frame_areas = _match_regions(rgba, previous, aggregate)
+        previous, frame_areas, matched_labels = _match_regions(rgba, previous, aggregate)
         for index, name in enumerate(names):
+            area = float(frame_areas[index])
             centroids[name].append((float(previous[index, 0]), float(previous[index, 1])))
-            areas[name].append(float(frame_areas[index]))
+            areas[name].append(area)
+            if area > 0.0 and name not in first_visible:
+                first_visible[name] = frame
+            matched_label = matched_labels[index]
+            if area > best_area[name] and matched_label is not None:
+                best_area[name] = area
+                best_frame[name] = frame
+                best_crop_source[name] = (rgba, matched_label)
+    for name in names:
+        if name not in first_visible:
+            first_visible[name] = indices[0]
+    cropped: dict[str, Path] = {}
+    if crop_out_dir is not None:
+        for name in names:
+            if name in best_crop_source:
+                src_rgba, src_label = best_crop_source[name]
+                crop = _component_crop(src_rgba, src_label)
+                cropped[name] = _save_crop_array(crop, crop_out_dir / f"{name}_crop.png")
     return {
         "instance_ids": names,
         "centroids_px_by_instance": centroids,
@@ -147,7 +238,11 @@ def _track_instances(
             name: [area / max(1.0, max(values)) for area in values]
             for name, values in areas.items()
         },
-        "cropped_rgba_paths": _save_crops(initial, ids, crop_out_dir) if crop_out_dir else {},
+        "cropped_rgba_paths": cropped,
+        "best_frame_by_instance": best_frame,
+        "first_visible_frame_by_instance": first_visible,
+        "crop_occlusion_ratio_by_instance": dict.fromkeys(names, 0.0),
+        "multi_crop_paths_by_instance": {name: [path] for name, path in cropped.items()},
     }
 
 
@@ -185,7 +280,7 @@ class AlphaConnectedComponentTracker:
 
         mean_flow: list[float] = []
         proximities: list[float] = []
-        comp_counts: list[int] = []
+        comps_by_t: list[list[tuple[float, float, int, np.ndarray]]] = []
         areas: list[float] = []
         prev_rgb: np.ndarray | None = None
         for idx in indices:
@@ -193,19 +288,12 @@ class AlphaConnectedComponentTracker:
             rgb, alpha = rgba[..., :3], rgba[..., 3]
             areas.append(float(np.sum(alpha >= 0.5)))
             comps = _connected_components(alpha)
-            comp_counts.append(len(comps))
+            comps_by_t.append(comps)
             proximities.append(_min_distance(comps, diag_px))
             mean_flow.append(0.0 if prev_rgb is None else _flow_magnitude(prev_rgb, rgb))
             prev_rgb = rgb
 
-        split_frame = next(
-            (
-                indices[k]
-                for k in range(1, len(comp_counts))
-                if comp_counts[k] > max(comp_counts[:k]) and comp_counts[k] >= 2
-            ),
-            None,
-        )
+        split_frame = _detect_alpha_split_frame(comps_by_t, indices)
         comp_peak: int | None = None
         if areas and max(areas) > 0.0:
             min_idx = int(np.argmin(areas))

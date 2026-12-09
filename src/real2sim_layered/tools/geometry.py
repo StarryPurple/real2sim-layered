@@ -6,6 +6,7 @@ import hashlib
 import importlib
 import importlib.util
 import json
+import math
 import re
 import sys
 import warnings
@@ -16,6 +17,7 @@ from pathlib import Path
 from types import ModuleType
 from typing import Any, cast
 
+import cv2
 import numpy as np
 import trimesh
 from PIL import Image
@@ -49,8 +51,15 @@ def _vertex_colors(mesh: trimesh.Trimesh) -> np.ndarray:
     return np.asarray(visual.vertex_colors)
 
 
+_ASSET_CACHE_VERSION = "canonical_zup_v2_lab_despill"
+_CANONICAL_AXES_TAG = "z_up_canonical"
+_LAB_RAYLEIGH_MEDIAN = 1.1774100225154747  # sqrt(2 * ln(2))
+_DESPILL_CHROMA_FLOOR = 18.0
+_DESPILL_SIGMA_MULT = 3.0
+
+
 def _asset_digest(mesh: trimesh.Trimesh, crop: np.ndarray | None, options: tuple) -> str:
-    digest = hashlib.sha256(repr(options).encode())
+    digest = hashlib.sha256(repr((_ASSET_CACHE_VERSION, options)).encode())
     for array in (mesh.vertices, mesh.faces, _vertex_colors(mesh), crop):
         if array is not None:
             digest.update(str((array.shape, array.dtype)).encode())
@@ -69,21 +78,129 @@ def _cached_asset(path: Path, fingerprint: str) -> LiftedAssetRecord | None:
     return record if all(path is not None and path.is_file() for path in paths) else None
 
 
+def _repair_mesh_watertightness(mesh: trimesh.Trimesh) -> tuple[trimesh.Trimesh, bool]:
+    """Attempt lightweight manifold/hole repair when a mesh is not watertight."""
+    if mesh.is_watertight:
+        return mesh, True
+    repaired = mesh.copy()
+    try:
+        repaired.merge_vertices()
+        nondegenerate = repaired.nondegenerate_faces()
+        if np.any(nondegenerate):
+            repaired.update_faces(nondegenerate)
+        trimesh.repair.fill_holes(repaired)
+        trimesh.repair.fix_normals(repaired)
+    except Exception:
+        return mesh, bool(mesh.is_watertight)
+    if repaired.is_empty or not np.isfinite(repaired.vertices).all():
+        return mesh, bool(mesh.is_watertight)
+    if repaired.is_watertight and repaired.volume < 0:
+        repaired.invert()
+    return repaired, bool(repaired.is_watertight)
+
+
+def _isotropic_mesh_scale(extents: np.ndarray, target_size: Vec3) -> float:
+    """Compute isotropic scale preserving true 3D aspect ratio without thin-Y collapse."""
+    sx, sy, sz = (float(target_size[0]), float(target_size[1]), float(target_size[2]))
+    ex, ey, ez = (float(extents[0]), float(extents[1]), float(extents[2]))
+    if sy < min(sx, sz):
+        # Monocular front-surface depth underestimates Y thickness; scale from image-plane (X, Z).
+        scale_xz_area = math.sqrt((sx * sz) / (ex * ez))
+        max_diag_scale = math.hypot(sx, sz) / max(ex, ez)
+        return min(scale_xz_area, max_diag_scale)
+    return min(sx / ex, sy / ey, sz / ez)
+
+
+def _front_surface_offset_m(mesh: trimesh.Trimesh) -> float:
+    """Geometric distance from canonical origin (0, 0, 0) to front-most surface along -Y."""
+    if mesh.is_empty or len(mesh.vertices) == 0:
+        return 0.0
+    front_y = float(np.asarray(mesh.bounds, dtype=np.float64)[0, 1])
+    return max(0.0, -front_y)
+
+
 def _normalized_mesh(mesh: trimesh.Trimesh, size: Vec3, align: bool) -> trimesh.Trimesh:
     result = mesh.copy()
     if result.is_empty or not np.isfinite(result.vertices).all():
         raise ValueError("Mesh must contain finite vertices and faces")
     if align:
         result.vertices = np.asarray(result.vertices)[:, [0, 2, 1]] * [1, -1, 1]
+    result, _ = _repair_mesh_watertightness(result)
     result.fix_normals(multibody=True)
     if result.volume < 0:
         result.invert()
-    extents = np.asarray(result.extents)
+    extents = np.asarray(result.extents, dtype=np.float64)
     if np.any(extents <= 0) or not np.isfinite(size).all() or min(size) <= 0:
         raise ValueError("Mesh extents and target size must be positive and finite")
-    result.apply_translation(-np.asarray(result.bounds).mean(axis=0))
-    result.apply_scale(float(np.min(np.asarray(size) / extents)))
+    result.apply_translation(-np.asarray(result.bounds, dtype=np.float64).mean(axis=0))
+    result.apply_scale(_isotropic_mesh_scale(extents, size))
     return result
+
+
+def _interior_core_mask(fg: np.ndarray) -> np.ndarray:
+    """Compute an eroded interior foreground core with safe fallback on thin structures."""
+    h, w = fg.shape
+    radius = max(2, round(min(h, w) * 0.06))
+    interior = np.asarray(binary_erosion(fg, iterations=radius), dtype=bool)
+    if int(interior.sum()) >= 16:
+        return interior
+    eroded_once = np.asarray(binary_erosion(fg, iterations=1), dtype=bool)
+    if int(eroded_once.sum()) >= 8:
+        return eroded_once
+    distances = np.asarray(distance_transform_edt(fg), dtype=np.float64)
+    max_dist = float(distances.max())
+    if max_dist <= 0.0:
+        return np.zeros_like(fg, dtype=bool)
+    return fg & (distances >= max(1.0, max_dist * 0.5))
+
+
+def _despill_crop_border(crop_rgba: np.ndarray) -> np.ndarray:
+    """Remove outer-ring background chroma spill in CIE Lab while preserving interior colors."""
+    arr = np.asarray(crop_rgba)
+    if arr.ndim != 3 or arr.shape[2] != 4:
+        raise ValueError("Chroma despill requires an RGBA crop")
+    if np.issubdtype(arr.dtype, np.floating):
+        rgba = np.clip(arr * 255.0, 0, 255).astype(np.uint8)
+    else:
+        rgba = arr.astype(np.uint8, copy=True)
+    fg = rgba[..., 3] >= 128
+    if not fg.any():
+        return rgba
+    interior = _interior_core_mask(fg)
+    ring = fg & ~interior
+    if not interior.any() or not ring.any():
+        return rgba
+
+    rgb_f32 = rgba[..., :3].astype(np.float32) / 255.0
+    lab = cv2.cvtColor(rgb_f32, cv2.COLOR_RGB2LAB)
+    ab = lab[..., 1:3].astype(np.float64)
+
+    int_ab = ab[interior]
+    med_ab = np.median(int_ab, axis=0)
+    d_int = np.linalg.norm(int_ab - med_ab, axis=1)
+    robust_sigma = float(np.median(d_int)) / _LAB_RAYLEIGH_MEDIAN
+    threshold = max(_DESPILL_CHROMA_FLOOR, _DESPILL_SIGMA_MULT * robust_sigma)
+
+    ring_rows, ring_cols = np.where(ring)
+    ring_ab = ab[ring_rows, ring_cols]
+    d_ring = np.linalg.norm(ring_ab - med_ab, axis=1)
+    outlier_idx = np.flatnonzero(d_ring > threshold)
+    if outlier_idx.size == 0:
+        return rgba
+
+    step = max(1, len(int_ab) // 2048)
+    nearest_int_dist, _ = KDTree(int_ab[::step]).query(ring_ab[outlier_idx])
+    confirmed = outlier_idx[np.asarray(nearest_int_dist) >= _DESPILL_CHROMA_FLOOR]
+    if confirmed.size == 0:
+        return rgba
+
+    spilled = np.zeros_like(fg)
+    spilled[ring_rows[confirmed], ring_cols[confirmed]] = True
+    nearest = np.asarray(
+        distance_transform_edt(~interior, return_distances=False, return_indices=True), dtype=int
+    )
+    rgba[spilled, :3] = rgba[nearest[0][spilled], nearest[1][spilled], :3]
+    return rgba
 
 
 def _photo_texture(mesh: trimesh.Trimesh, crop: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
@@ -95,6 +212,7 @@ def _photo_texture(mesh: trimesh.Trimesh, crop: np.ndarray) -> tuple[np.ndarray,
     mask = rgba[..., 3] >= 128
     if not mask.any():
         raise ValueError("Photo texture requires visible foreground")
+    rgba = _despill_crop_border(rgba)
     eroded = np.asarray(
         binary_erosion(mask, iterations=max(2, round(min(mask.shape) * 0.02))), dtype=bool
     )
@@ -139,16 +257,36 @@ def _write_visual(mesh: trimesh.Trimesh, uv: np.ndarray, path: Path) -> None:
 
 
 def _collision_hulls(mesh: trimesh.Trimesh, threshold: float, limit: int) -> list[trimesh.Trimesh]:
+    if not mesh.is_watertight:
+        warnings.warn(
+            "Non-watertight mesh: using a single convex hull for collision",
+            RuntimeWarning,
+            stacklevel=2,
+        )
+        return [mesh.convex_hull]
     try:
         import coacd
     except ImportError:
         warnings.warn("CoACD unavailable: using a single convex hull", RuntimeWarning, stacklevel=2)
         return [mesh.convex_hull]
-    decomposed = coacd.run_coacd(
-        coacd.Mesh(mesh.vertices, mesh.faces), threshold=threshold, max_convex_hull=limit
-    )
+    try:
+        decomposed = coacd.run_coacd(
+            coacd.Mesh(mesh.vertices, mesh.faces), threshold=threshold, max_convex_hull=limit
+        )
+    except Exception as exc:
+        warnings.warn(
+            f"CoACD failed ({exc}); using a single convex hull",
+            RuntimeWarning,
+            stacklevel=2,
+        )
+        return [mesh.convex_hull]
     if not decomposed:
-        raise RuntimeError("CoACD returned no collision hulls")
+        warnings.warn(
+            "CoACD returned no collision hulls; using a single convex hull",
+            RuntimeWarning,
+            stacklevel=2,
+        )
+        return [mesh.convex_hull]
     return [
         trimesh.Trimesh(vertices=vertices, faces=faces).convex_hull
         for vertices, faces in decomposed
@@ -283,6 +421,9 @@ def decompose_and_export_mesh(
         texture_path=texture_path,
         collision_mesh_paths=hull_paths,
         size_m=cast(Vec3, tuple(map(float, mesh.extents))),
+        front_surface_offset_m=_front_surface_offset_m(mesh),
+        mesh_is_watertight=bool(mesh.is_watertight),
+        canonical_axes_tag=_CANONICAL_AXES_TAG,
         mean_rgba=(float(color[0]), float(color[1]), float(color[2]), 1.0),
     )
     meta_path.write_text(
@@ -376,7 +517,11 @@ class ProceduralProxyLifter:
                 entity_id=entity_id,
                 primitive_fallback="box",
                 size_m=(0.05, 0.05, 0.05),
+                front_surface_offset_m=0.025,
+                mesh_is_watertight=True,
+                canonical_axes_tag=_CANONICAL_AXES_TAG,
                 scene_position=(x_off, 0.0, floor_z + 0.06),
+                scene_quat_wxyz=(1.0, 0.0, 0.0, 0.0),
             )
         return LiftedAssetBundle(
             lifter_id=self.capability.plugin_id,
@@ -639,22 +784,21 @@ class Hunyuan3DLifter:
         target_size_m: Vec3 = (0.12, 0.12, 0.12),
         obs_points_world: np.ndarray | None = None,
     ) -> LiftedAssetRecord:
-        obs_sig = (
-            hashlib.sha256(np.ascontiguousarray(obs_points_world).tobytes()).hexdigest()[:16]
-            if obs_points_world is not None and len(obs_points_world) > 0
-            else None
-        )
+        # Canonical asset geometry never bakes observation-frame rotations; world 6-DoF pose
+        # is owned exclusively by PoseTrack / Stage 2.5.
+        _ = obs_points_world
+        clean_crop = _despill_crop_border(crop)
         signature = hashlib.sha256(
-            crop.tobytes()
+            clean_crop.tobytes()
             + repr(
                 (
-                    crop.shape,
+                    _ASSET_CACHE_VERSION,
+                    clean_crop.shape,
                     self.model_variant,
                     self.enable_paint,
                     self.octree_resolution,
                     self.num_inference_steps,
                     target_size_m,
-                    obs_sig,
                 )
             ).encode()
         ).hexdigest()
@@ -668,12 +812,12 @@ class Hunyuan3DLifter:
         pipeline = self._load_pipeline()
         meshes: list[Any] = []
         last_error: RuntimeError | None = None
-        used_pil = _prepare_rgba_square_pil(crop, foreground_ratio=0.85)
+        used_pil = _prepare_rgba_square_pil(clean_crop, foreground_ratio=0.85)
         for ratio, octree_res in (
             (0.85, self.octree_resolution),
             (0.70, min(128, self.octree_resolution)),
         ):
-            used_pil = _prepare_rgba_square_pil(crop, foreground_ratio=ratio)
+            used_pil = _prepare_rgba_square_pil(clean_crop, foreground_ratio=ratio)
             try:
                 meshes = pipeline(
                     image=used_pil,
@@ -698,18 +842,13 @@ class Hunyuan3DLifter:
                 except Exception as exc:
                     warnings.warn(f"Mesh decimation skipped ({exc})", RuntimeWarning, stacklevel=2)
             raw_mesh = self._try_paint_mesh(raw_mesh, used_pil)
-        align_y2z = True
-        if obs_points_world is not None and len(obs_points_world) >= 16:
-            raw_mesh = _normalized_mesh(raw_mesh, target_size_m, True)
-            raw_mesh = align_mesh_orientation_to_pointcloud(raw_mesh, obs_points_world)
-            align_y2z = False
         asset = decompose_and_export_mesh(
             raw_mesh,
             target_size_m,
             directory,
             entity_id,
-            align_yup_to_zup=align_y2z,
-            source_rgba_crop=crop,
+            align_yup_to_zup=True,
+            source_rgba_crop=clean_crop,
         )
         payload = json.loads(meta_path.read_text())
         payload["lifting_fingerprint"] = signature
@@ -748,14 +887,11 @@ class Hunyuan3DLifter:
         for entity_id in tracks.instance_ids or ["entity_0"]:
             crop = _entity_crop(case, tracks, entity_id)
             target_size = depth.sizes_3d_by_instance.get(entity_id, (0.12, 0.12, 0.12))
-            pc_path = depth.pointcloud_paths_by_instance.get(entity_id)
-            obs_pts = np.load(pc_path) if pc_path is not None and pc_path.is_file() else None
             asset = self._lift_crop(
                 crop,
                 directory,
                 entity_id,
                 target_size_m=target_size,
-                obs_points_world=obs_pts,
             )
             traj = depth.positions_3d_by_instance.get(entity_id)
             scene_pos = (

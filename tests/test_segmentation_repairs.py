@@ -1,0 +1,562 @@
+"""Unit tests for Track S segmentation, identity, crop cleanliness, and topology repairs."""
+
+from __future__ import annotations
+
+from pathlib import Path
+from types import SimpleNamespace
+from typing import Any
+
+import numpy as np
+import pytest
+import torch
+from PIL import Image
+
+from real2sim_layered.schemas import MvoikCase, PhysicalRegime
+from real2sim_layered.tools.sam2_tracker import (
+    GroundedSam2Tracker,
+    _resolve_exclusive_masks,
+    _save_isolated_crop,
+    compute_crop_occlusion_ratio,
+    deduplicate_ghost_tracks,
+    detect_topological_split_for_instance,
+    detect_topological_splits,
+    discover_residual_foreground,
+    raw_prob_iou,
+    select_best_crop_frame,
+    trim_shared_border,
+)
+from real2sim_layered.tools.trackers import AlphaConnectedComponentTracker
+
+
+def _write_rgba(path: Path, rgba: np.ndarray) -> Path:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    Image.fromarray(rgba, mode="RGBA").save(path)
+    return path
+
+
+def _make_case(tmp_path: Path, frames: list[np.ndarray], case_id: str = "0000_test") -> MvoikCase:
+    paths = [_write_rgba(tmp_path / "in" / f"{i:04d}.png", arr) for i, arr in enumerate(frames)]
+    h, w = frames[0].shape[:2]
+    return MvoikCase(
+        case_id=case_id,
+        regime=PhysicalRegime.RIGID,
+        input_dir=tmp_path / "in",
+        eval_gt_dir=tmp_path / "gt",
+        input_frames=paths,
+        eval_views={},
+        num_frames=len(paths),
+        width=w,
+        height=h,
+    )
+
+
+def _rect_mask(h: int, w: int, y0: int, y1: int, x0: int, x1: int) -> np.ndarray:
+    m = np.zeros((h, w), dtype=bool)
+    m[y0:y1, x0:x1] = True
+    return m
+
+
+def _rect_score(h: int, w: int, y0: int, y1: int, x0: int, x1: int, val: float = 0.9) -> np.ndarray:
+    s = np.zeros((h, w), dtype=np.float32)
+    s[y0:y1, x0:x1] = val
+    return s
+
+
+def test_pre_exclusive_ghost_deduplication_merges_overlapping_cup_tracks(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    h, w = 80, 120
+    # Two real cups: left cup [20:60, 10:45], right cup [20:60, 70:105].
+    cup_a = _rect_score(h, w, 20, 60, 10, 45, 0.92)
+    # Ghost duplicate shifted by 2 px on the SAME left cup (high IoU > 0.80).
+    cup_a_ghost = _rect_score(h, w, 22, 58, 12, 43, 0.85)
+    cup_b = _rect_score(h, w, 20, 60, 70, 105, 0.90)
+
+    iou, cont = raw_prob_iou(cup_a, cup_a_ghost)
+    assert iou >= 0.55
+    assert cont >= 0.80
+
+    seeds = [
+        {
+            "label": "white cup",
+            "sampled_pos": 0,
+            "box_px": (10.0, 20.0, 45.0, 60.0),
+            "confidence": 0.8,
+        },
+        {
+            "label": "object",
+            "sampled_pos": 0,
+            "box_px": (12.0, 22.0, 43.0, 58.0),
+            "confidence": 0.4,
+        },
+        {
+            "label": "orange cup",
+            "sampled_pos": 0,
+            "box_px": (70.0, 20.0, 105.0, 60.0),
+            "confidence": 0.75,
+        },
+    ]
+    raw_scores = [[cup_a, cup_a_ghost, cup_b] for _ in range(4)]
+    dedup_seeds, dedup_scores = deduplicate_ghost_tracks(seeds, raw_scores)
+    assert len(dedup_seeds) == 2
+    assert [s["label"] for s in dedup_seeds] == ["white cup", "orange cup"]
+
+    # After exclusive assignment, left cup stays intact (not carved into two halves).
+    fg = (cup_a > 0) | (cup_b > 0)
+    excl = _resolve_exclusive_masks(dedup_scores[0], fg)
+    assert len(excl) == 2
+    assert int(excl[0].sum()) == int((cup_a > 0).sum())
+    assert int(excl[1].sum()) == int((cup_b > 0).sum())
+
+    # Transient 1-of-6-frame overlap between distinct moving objects MUST NOT merge.
+    transient_scores = []
+    for t in range(6):
+        if t == 3:
+            transient_scores.append([cup_a, _rect_score(h, w, 22, 58, 12, 43, 0.85)])
+        else:
+            transient_scores.append([cup_a, cup_b])
+    kept_distinct, _ = deduplicate_ghost_tracks(seeds[:2], transient_scores)
+    assert len(kept_distinct) == 2
+
+    # Verify full tracker pipeline collapses ghost cup before exclusive assignment.
+    frames = []
+    for _ in range(4):
+        rgba = np.zeros((h, w, 4), dtype=np.uint8)
+        rgba[20:60, 10:45] = (230, 230, 230, 255)
+        rgba[20:60, 70:105] = (230, 120, 30, 255)
+        frames.append(rgba)
+    case = _make_case(tmp_path, frames, case_id="0031_cups_change_position")
+    tracker = GroundedSam2Tracker(device="cpu", mask_out_dir=tmp_path / "masks")
+    monkeypatch.setattr(tracker, "_discover_objects_vlm", lambda *_a, **_k: list(seeds))
+    monkeypatch.setattr(tracker, "_refine_seeds", lambda s, *_a, **_k: s)
+    monkeypatch.setattr(tracker, "_propagate_scores_video", lambda *_a, **_k: raw_scores)
+    bundle = tracker.track(case)
+    assert bundle.instance_ids == ["entity_0", "entity_1"]
+    assert bundle.labels_by_instance == {"entity_0": "white cup", "entity_1": "orange cup"}
+
+
+def test_select_best_crop_frame_and_shared_border_trim_preserve_tracking_mask(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    h, w = 80, 120
+    # Frame 0: entity_0 [20:50, 20:50] directly touches entity_1 [20:50, 50:80] (glued border).
+    # Frame 1: entity_0 [20:49, 18:47] (slightly smaller, 93% area) cleanly separated from entity_1 [20:50, 65:95].
+    # Frame 2: entity_0 [0:30, 0:30] touches top-left image border.
+    m0_frames = [
+        _rect_mask(h, w, 20, 50, 20, 50),
+        _rect_mask(h, w, 20, 49, 18, 47),
+        _rect_mask(h, w, 0, 30, 0, 30),
+    ]
+    m1_frames = [
+        _rect_mask(h, w, 20, 50, 50, 80),
+        _rect_mask(h, w, 20, 50, 65, 95),
+        _rect_mask(h, w, 20, 50, 65, 95),
+    ]
+    occ_touching = compute_crop_occlusion_ratio(m0_frames[0], m1_frames[0])
+    occ_clean = compute_crop_occlusion_ratio(m0_frames[1], m1_frames[1])
+    assert occ_touching > 0.20
+    assert occ_clean == 0.0
+
+    best_t, best_occ, top_pos = select_best_crop_frame(m0_frames, m1_frames, top_k=3)
+    assert best_t == 1
+    assert best_occ == 0.0
+    assert top_pos[0] == 1
+    assert len(top_pos) == 3
+
+    # Shared-border trim removes ONLY columns 48..49 adjacent to m1_frames[0], leaving outer edges intact.
+    trimmed = trim_shared_border(m0_frames[0], m1_frames[0], trim_px=2)
+    assert not trimmed[:, 48:50].any()  # Shared right edge trimmed by 2 px
+    assert trimmed[20, 20]  # Free top-left corner untouched
+    assert trimmed[49, 20]  # Free bottom-left corner untouched
+    assert trimmed[20, 47]  # Interior adjacent to trim untouched
+    # Original tracking mask is untouched.
+    assert m0_frames[0][20:50, 48:50].all()
+
+    # End-to-end check: touching on ALL frames -> tracking mask un-eroded, crop removes neighbor edge.
+    frames = []
+    for _ in range(3):
+        rgba = np.zeros((h, w, 4), dtype=np.uint8)
+        rgba[20:50, 20:50] = (200, 40, 40, 255)  # red object
+        rgba[20:50, 50:80] = (30, 190, 60, 255)  # green neighbor touching at x=50
+        # Paint distinctive bleed marker right on the touching edge (x=48..49)
+        rgba[20:50, 48:50] = (250, 250, 0, 255)
+        frames.append(rgba)
+    case = _make_case(tmp_path, frames, case_id="0019_flip_lid")
+    tracker = GroundedSam2Tracker(
+        device="cpu", mask_out_dir=tmp_path / "masks", crop_out_dir=tmp_path / "crops"
+    )
+    raw_scores = [
+        [
+            _rect_score(h, w, 20, 50, 20, 50, 0.9),
+            _rect_score(h, w, 20, 50, 50, 80, 0.9),
+        ]
+        for _ in range(3)
+    ]
+    seeds = [
+        {"label": "lid", "sampled_pos": 0, "box_px": (20.0, 20.0, 50.0, 50.0), "confidence": 0.9},
+        {
+            "label": "gripper",
+            "sampled_pos": 0,
+            "box_px": (50.0, 20.0, 80.0, 50.0),
+            "confidence": 0.9,
+        },
+    ]
+    monkeypatch.setattr(tracker, "_discover_objects_vlm", lambda *_a, **_k: list(seeds))
+    monkeypatch.setattr(tracker, "_refine_seeds", lambda s, *_a, **_k: s)
+    monkeypatch.setattr(tracker, "_propagate_scores_video", lambda *_a, **_k: raw_scores)
+
+    bundle = tracker.track(case)
+    assert bundle.crop_occlusion_ratio_by_instance["entity_0"] == pytest.approx(occ_touching)
+    assert len(bundle.multi_crop_paths_by_instance["entity_0"]) == 3
+    assert (
+        bundle.multi_crop_paths_by_instance["entity_0"][0] == bundle.cropped_rgba_paths["entity_0"]
+    )
+
+    # Saved tracking mask is UN-ERODED (full 30x30 = 900 px).
+    with Image.open(bundle.mask_paths_by_instance["entity_0"][0]) as img:
+        saved_track_mask = np.asarray(img) > 127
+    assert int(saved_track_mask.sum()) == 900
+    assert saved_track_mask[20:50, 48:50].all()
+
+    # Saved crop has the 2px touching-border bleed marker removed while keeping red object pixels.
+    with Image.open(bundle.cropped_rgba_paths["entity_0"]) as img:
+        crop_rgba = np.asarray(img.convert("RGBA"))
+    fg_rgb = crop_rgba[crop_rgba[..., 3] > 0, :3]
+    assert fg_rgb.size > 0
+    assert not np.any((fg_rgb[:, 0] == 250) & (fg_rgb[:, 1] == 250) & (fg_rgb[:, 2] == 0))
+    assert np.all((fg_rgb[:, 0] == 200) & (fg_rgb[:, 1] == 40) & (fg_rgb[:, 2] == 40))
+
+
+def test_residual_foreground_discovery_promotes_revealed_ball_at_frame_5(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    h, w = 80, 120
+    frames = []
+    cup_scores = []
+    for t in range(8):
+        rgba = np.zeros((h, w, 4), dtype=np.uint8)
+        # Cup stays at [15:45, 15:45] (lifted slightly at t>=5).
+        rgba[15:45, 15:45] = (220, 220, 220, 255)
+        # 1-px thin sliver outside cup mask (must NOT trigger false residual object).
+        rgba[15:45, 45:46] = (220, 220, 220, 255)
+        # Hidden green ball revealed starting at frame 5 at [50:66, 70:86] (256 px).
+        if t >= 5:
+            rgba[50:66, 70:86] = (40, 200, 70, 255)
+        frames.append(rgba)
+        cup_scores.append([_rect_score(h, w, 15, 45, 15, 45, 0.92)])
+
+    # Direct helper check.
+    fg_alphas = [f[..., 3] >= 100 for f in frames]
+    tracked = [[_rect_mask(h, w, 15, 45, 15, 45)] for _ in range(8)]
+    discovered = discover_residual_foreground(fg_alphas, tracked)
+    assert len(discovered) == 1
+    assert all(not discovered[0][t].any() for t in range(5))
+    assert all(int(discovered[0][t].sum()) == 256 for t in range(5, 8))
+
+    # Full pipeline check.
+    case = _make_case(tmp_path, frames, case_id="0033_uncovered_ball")
+    tracker = GroundedSam2Tracker(device="cpu", mask_out_dir=tmp_path / "masks")
+    seeds = [
+        {
+            "label": "white cup",
+            "sampled_pos": 0,
+            "box_px": (15.0, 15.0, 45.0, 45.0),
+            "confidence": 0.9,
+        }
+    ]
+    monkeypatch.setattr(tracker, "_discover_objects_vlm", lambda *_a, **_k: list(seeds))
+    monkeypatch.setattr(tracker, "_refine_seeds", lambda s, *_a, **_k: s)
+    monkeypatch.setattr(tracker, "_propagate_scores_video", lambda *_a, **_k: cup_scores)
+
+    bundle = tracker.track(case)
+    assert bundle.instance_ids == ["entity_0", "entity_1"]
+    assert bundle.first_visible_frame_by_instance["entity_0"] == 0
+    assert bundle.first_visible_frame_by_instance["entity_1"] == 5
+    assert bundle.visibility_by_instance["entity_1"] == [0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0]
+
+
+def test_strict_two_cc_split_detection_vs_transient_gap(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    h, w = 80, 120
+    # True sustained split: 1 CC on frames 0..2, 2 well-separated CCs on frames 3..5.
+    split_frames = []
+    split_scores = []
+    for t in range(6):
+        rgba = np.zeros((h, w, 4), dtype=np.uint8)
+        score = np.zeros((h, w), dtype=np.float32)
+        if t < 3:
+            rgba[25:55, 45:75] = (210, 60, 60, 255)
+            score[25:55, 45:75] = 0.9
+        else:
+            shift = (t - 2) * 4
+            rgba[25:55, 30 - shift : 46 - shift] = (210, 60, 60, 255)
+            rgba[25:55, 74 + shift : 90 + shift] = (210, 60, 60, 255)
+            score[25:55, 30 - shift : 46 - shift] = 0.9
+            score[25:55, 74 + shift : 90 + shift] = 0.9
+        split_frames.append(rgba)
+        split_scores.append([score])
+
+    case = _make_case(tmp_path / "split", split_frames, case_id="0023_card_deck")
+    tracker = GroundedSam2Tracker(device="cpu")
+    seeds = [
+        {
+            "label": "card deck",
+            "sampled_pos": 0,
+            "box_px": (45.0, 25.0, 75.0, 55.0),
+            "confidence": 0.9,
+        }
+    ]
+    monkeypatch.setattr(tracker, "_discover_objects_vlm", lambda *_a, **_k: list(seeds))
+    monkeypatch.setattr(tracker, "_refine_seeds", lambda s, *_a, **_k: s)
+    monkeypatch.setattr(tracker, "_propagate_scores_video", lambda *_a, **_k: split_scores)
+
+    bundle = tracker.track(case)
+    assert bundle.detected_split_frame == 3
+    assert "entity_0_split_1" in bundle.instance_ids
+    assert bundle.split_parent_by_instance == {"entity_0_split_1": "entity_0"}
+    assert bundle.first_visible_frame_by_instance["entity_0_split_1"] == 3
+    assert bundle.visibility_by_instance["entity_0_split_1"] == [0.0, 0.0, 0.0, 1.0, 1.0, 1.0]
+
+    # Transient 1-frame gap (frame 2 only, then re-merged on frames 3..4) -> NO false split!
+    transient_masks = [
+        [_rect_mask(h, w, 25, 55, 45, 75)],
+        [_rect_mask(h, w, 25, 55, 45, 75)],
+        [_rect_mask(h, w, 25, 55, 25, 41) | _rect_mask(h, w, 25, 55, 79, 95)],
+        [_rect_mask(h, w, 25, 55, 45, 75)],
+        [_rect_mask(h, w, 25, 55, 45, 75)],
+    ]
+    out_ids, _, _, split_parent, split_frame = detect_topological_splits(
+        ["entity_0"], {"entity_0": "card deck"}, transient_masks, [0, 1, 2, 3, 4]
+    )
+    assert split_frame is None
+    assert split_parent == {}
+    assert out_ids == ["entity_0"]
+
+    # AlphaConnectedComponentTracker also rejects transient 1-frame gaps.
+    transient_rgba = []
+    for m_list in transient_masks:
+        arr = np.zeros((h, w, 4), dtype=np.uint8)
+        arr[m_list[0]] = (180, 90, 40, 255)
+        transient_rgba.append(arr)
+    transient_case = _make_case(tmp_path / "transient", transient_rgba)
+    alpha_tracks = AlphaConnectedComponentTracker(target_size=(120, 80)).track(transient_case)
+    assert alpha_tracks.detected_split_frame is None
+    assert alpha_tracks.first_visible_frame_by_instance == {"entity_0": 0}
+
+
+def test_empty_occluded_mask_does_not_fallback_to_union_foreground(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    h, w = 80, 100
+    frames = []
+    raw_scores = []
+    for t in range(4):
+        rgba = np.zeros((h, w, 4), dtype=np.uint8)
+        rgba[15:45, 15:45] = (200, 60, 60, 255)  # entity_0 always visible
+        if t != 2:
+            rgba[45:65, 65:85] = (40, 180, 90, 255)  # entity_1 occluded on frame 2
+        frames.append(rgba)
+        s0 = _rect_score(h, w, 15, 45, 15, 45, 0.92)
+        if t == 2:
+            # Tiny 9-px noisy sliver (< 16 px threshold) while occluded.
+            s1 = _rect_score(h, w, 50, 53, 70, 73, 0.6)
+        else:
+            s1 = _rect_score(h, w, 45, 65, 65, 85, 0.90)
+        raw_scores.append([s0, s1])
+
+    case = _make_case(tmp_path, frames, case_id="0029_occluded")
+    tracker = GroundedSam2Tracker(
+        device="cpu", mask_out_dir=tmp_path / "masks", crop_out_dir=tmp_path / "crops"
+    )
+    seeds = [
+        {"label": "cup", "sampled_pos": 0, "box_px": (15.0, 15.0, 45.0, 45.0), "confidence": 0.9},
+        {"label": "ball", "sampled_pos": 0, "box_px": (65.0, 45.0, 85.0, 65.0), "confidence": 0.9},
+    ]
+    monkeypatch.setattr(tracker, "_discover_objects_vlm", lambda *_a, **_k: list(seeds))
+    monkeypatch.setattr(tracker, "_refine_seeds", lambda s, *_a, **_k: s)
+    monkeypatch.setattr(tracker, "_propagate_scores_video", lambda *_a, **_k: raw_scores)
+
+    bundle = tracker.track(case)
+    assert bundle.visibility_by_instance["entity_1"] == [1.0, 1.0, 0.0, 1.0]
+    # Saved mask on frame 2 is explicit all-zero (NEVER union foreground).
+    with Image.open(bundle.mask_paths_by_instance["entity_1"][2]) as img:
+        occluded_mask = np.asarray(img)
+    assert int(occluded_mask.sum()) == 0
+
+    # _save_isolated_crop on empty mask must stay transparent, never leaking union foreground.
+    empty_crop_path = _save_isolated_crop(
+        frames[0], np.zeros((h, w), dtype=bool), tmp_path / "empty_crop.png"
+    )
+    with Image.open(empty_crop_path) as img:
+        empty_rgba = np.asarray(img.convert("RGBA"))
+    assert int(empty_rgba[..., 3].sum()) == 0
+
+
+def test_strict_cutoff_frame_isolation(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    h, w = 80, 100
+    frames = []
+    for t in range(8):
+        rgba = np.zeros((h, w, 4), dtype=np.uint8)
+        if t < 4:
+            rgba[20:50, 35:65] = (200, 80, 50, 255)
+        else:
+            # Split + new residual ball ONLY after cutoff_frame=4.
+            rgba[20:50, 10:28] = (200, 80, 50, 255)
+            rgba[20:50, 72:90] = (200, 80, 50, 255)
+            rgba[55:72, 42:58] = (40, 200, 80, 255)
+        frames.append(rgba)
+
+    case = _make_case(tmp_path, frames, case_id="0099_prefix_leak_guard")
+    # Replace post-cutoff files with unreadable sentinel paths to prove they are NEVER touched.
+    forbidden = [tmp_path / "in" / f"forbidden_{t}.png" for t in range(4, 8)]
+    case = case.model_copy(update={"input_frames": case.input_frames[:4] + forbidden})
+
+    tracker = GroundedSam2Tracker(device="cpu")
+    seeds = [
+        {"label": "block", "sampled_pos": 0, "box_px": (35.0, 20.0, 65.0, 50.0), "confidence": 0.9}
+    ]
+    seen_frame_counts: list[int] = []
+
+    def fake_video_prop(
+        _s: list[dict[str, Any]],
+        rgb_pils: list[Image.Image],
+        _fg: list[np.ndarray],
+        width: int,
+        height: int,
+    ) -> list[list[np.ndarray]]:
+        seen_frame_counts.append(len(rgb_pils))
+        return [[_rect_score(height, width, 20, 50, 35, 65, 0.9)] for _ in rgb_pils]
+
+    monkeypatch.setattr(tracker, "_discover_objects_vlm", lambda *_a, **_k: list(seeds))
+    monkeypatch.setattr(tracker, "_refine_seeds", lambda s, *_a, **_k: s)
+    monkeypatch.setattr(tracker, "_propagate_scores_video", fake_video_prop)
+
+    bundle = tracker.track(case, cutoff_frame=4)
+    assert bundle.cutoff_frame == 4
+    assert bundle.frame_indices == [0, 1, 2, 3]
+    assert seen_frame_counts == [4]
+    assert bundle.instance_ids == ["entity_0"]
+    assert bundle.detected_split_frame is None
+
+
+def test_sam2_video_bidirectional_propagation_and_framewise_fallback(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    h, w = 40, 60
+    n_frames = 5
+    rgb_pils = [Image.new("RGB", (w, h), (255, 255, 255)) for _ in range(n_frames)]
+    fg_alphas = [_rect_mask(h, w, 10, 30, 15, 45) for _ in range(n_frames)]
+    seeds = [
+        {"label": "cup", "sampled_pos": 2, "box_px": (15.0, 10.0, 45.0, 30.0), "confidence": 0.9}
+    ]
+
+    visited_calls: list[tuple[int, bool | None]] = []
+
+    class _FakeSession:
+        def __init__(self) -> None:
+            self.resets = 0
+
+        def reset_tracking_data(self) -> None:
+            self.resets += 1
+
+    class _FakeVideoProc:
+        def init_video_session(self, **_kwargs: Any) -> _FakeSession:
+            return _FakeSession()
+
+        def add_inputs_to_inference_session(self, **_kwargs: Any) -> None:
+            return None
+
+        def post_process_masks(
+            self, masks: list[torch.Tensor], original_sizes: list[tuple[int, int]], **_kwargs: Any
+        ) -> list[torch.Tensor]:
+            oh, ow = original_sizes[0]
+            return [torch.nn.functional.interpolate(masks[0], size=(oh, ow), mode="bilinear")]
+
+    class _FakeVideoModel:
+        def __call__(self, *, inference_session: Any, frame_idx: int) -> Any:
+            _ = inference_session
+            visited_calls.append((frame_idx, None))
+            logits = torch.full((1, 1, h, w), -5.0)
+            logits[:, :, 10:30, 15:45] = 4.0
+            return SimpleNamespace(
+                frame_idx=frame_idx, pred_masks=logits, object_score_logits=torch.tensor([3.0])
+            )
+
+        def propagate_in_video_iterator(
+            self,
+            inference_session: Any,
+            *,
+            start_frame_idx: int,
+            reverse: bool = False,
+        ) -> Any:
+            _ = inference_session
+            seq = range(start_frame_idx, -1, -1) if reverse else range(start_frame_idx, n_frames)
+            for f_idx in seq:
+                visited_calls.append((f_idx, reverse))
+                # Mark frame 4 occluded via negative object_score_logits.
+                obj_score = torch.tensor([-4.0] if f_idx == 4 else [3.0])
+                logits = torch.full((1, 1, h, w), -5.0)
+                logits[:, :, 10:30, 15:45] = 4.0
+                yield SimpleNamespace(
+                    frame_idx=f_idx, pred_masks=logits, object_score_logits=obj_score
+                )
+
+    tracker = GroundedSam2Tracker(device="cpu")
+    monkeypatch.setattr(tracker, "_load_sam2_video", lambda: (_FakeVideoModel(), _FakeVideoProc()))
+    scores = tracker._propagate_scores_video(seeds, rgb_pils, fg_alphas, w, h)
+    assert scores is not None
+    # Conditioned at frame 2, propagated forward to 3,4 and backward to 1,0.
+    assert (2, None) in visited_calls
+    assert (3, False) in visited_calls
+    assert (1, True) in visited_calls
+    assert (0, True) in visited_calls
+    for t in (0, 1, 2, 3):
+        assert int((scores[t][0] > 0.0).sum()) == 20 * 30
+    # Frame 4 gated out by object_score_logits < -2.0.
+    assert int((scores[4][0] > 0.0).sum()) == 0
+
+    # Graceful fallback to framewise propagation when video model is unavailable.
+    fallback_called = False
+
+    def fake_framewise(*_a: Any, **_k: Any) -> list[list[np.ndarray]]:
+        nonlocal fallback_called
+        fallback_called = True
+        return [[_rect_score(h, w, 10, 30, 15, 45, 0.9)] for _ in range(n_frames)]
+
+    monkeypatch.setattr(tracker, "_load_sam2_video", lambda: None)
+    monkeypatch.setattr(tracker, "_propagate_scores_framewise", fake_framewise)
+    _, masks = tracker._propagate_masks(seeds, rgb_pils, fg_alphas, w, h)
+    assert fallback_called
+    assert len(masks) == n_frames
+    assert int(masks[0][0].sum()) == 20 * 30
+
+
+def test_narrow_occluding_strip_does_not_trigger_false_split_and_transient_glitch_does_not_poison(
+    tmp_path: Path,
+) -> None:
+    """A 2-px occluding strip must not trigger a split, and a transient 2-CC glitch must not hide a later real split."""
+    h, w = 80, 120
+    # 1. Sustained 2-px narrow occluding strip across a 60x40 rectangle -> NOT a split.
+    strip_masks = []
+    for t in range(5):
+        m = np.zeros((h, w), dtype=bool)
+        m[20:60, 30:90] = True
+        if t >= 1:
+            m[20:60, 59:61] = False  # 2-px narrow vertical occluder strip
+        strip_masks.append(m)
+    assert detect_topological_split_for_instance(strip_masks, list(range(5))) is None
+
+    # 2. Sequence 1 -> 2 (transient 1-frame) -> 1 -> 2 (sustained) -> 2 (sustained) in Alpha tracker.
+    frames = []
+    for t in range(5):
+        rgba = np.zeros((h, w, 4), dtype=np.uint8)
+        if t in (0, 2):
+            rgba[25:55, 45:75] = (200, 70, 70, 255)
+        else:
+            rgba[25:55, 22:42] = (200, 70, 70, 255)
+            rgba[25:55, 78:98] = (200, 70, 70, 255)
+        frames.append(rgba)
+    case = _make_case(tmp_path / "late_split", frames, case_id="late_split")
+    alpha_bundle = AlphaConnectedComponentTracker(crop_out_dir=tmp_path / "late_crops").track(case)
+    assert alpha_bundle.detected_split_frame == 3

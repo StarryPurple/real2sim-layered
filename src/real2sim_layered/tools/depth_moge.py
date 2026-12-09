@@ -11,7 +11,7 @@ from typing import Any, cast
 import cv2
 import numpy as np
 from PIL import Image
-from scipy.ndimage import binary_erosion
+from scipy.ndimage import binary_dilation, binary_erosion
 
 from real2sim_layered.schemas import (
     CameraDepthBundle,
@@ -23,6 +23,48 @@ from real2sim_layered.schemas import (
 from real2sim_layered.schemas.models import Vec3
 from real2sim_layered.tools.mvoik4d import sample_frame_indices
 
+_TABLE_INLIER_THRESH_M = 0.015
+_MIN_TABLE_INLIERS = 40
+_MIN_TABLE_INLIER_RATIO = 0.25
+_MIN_VERIFIED_FLOOR_CONF = 0.25
+_MIN_BEST_FRAME_POINTS = 16
+
+
+@dataclass(frozen=True)
+class _TabletopPlane:
+    pitch_rad: float
+    z_floor: float | None
+    confidence: float
+    inlier_count: int
+    inlier_ratio: float
+    median_residual_m: float
+
+
+@dataclass(frozen=True)
+class _WorldCalibration:
+    z_ref: float
+    z_floor: float
+    depth_lo: float
+    depth_hi: float
+    pitch_rad: float
+    cam_pos: Vec3
+    fov_y_deg: float
+    floor_confidence: float = 0.0
+    floor_verified: bool = False
+    floor_inlier_count: int = 0
+    floor_inlier_ratio: float = 0.0
+    floor_residual_m: float = 0.0
+
+
+@dataclass
+class _FrameData:
+    points_cam: np.ndarray
+    valid: np.ndarray
+    fg: np.ndarray
+    normals_cam: np.ndarray
+    fov_y_deg: float
+    has_real_bg: bool
+
 
 def _has_real_background(rgba: np.ndarray) -> bool:
     """Detect whether alpha==0 pixels preserve real photographed room/table RGB."""
@@ -30,42 +72,196 @@ def _has_real_background(rgba: np.ndarray) -> bool:
     return bg.size >= 64 and float(bg.std()) > 5.0
 
 
+def _estimate_normals_from_points(points_cam: np.ndarray) -> np.ndarray:
+    """Estimate finite-difference unit surface normals in camera coords (+X right, +Y down, +Z fwd)."""
+    height, width = points_cam.shape[:2]
+    default = np.array([0.0, 0.0, -1.0], dtype=np.float32)
+    if height < 2 or width < 2:
+        return np.broadcast_to(default, (height, width, 3)).copy()
+    finite = np.asarray(np.isfinite(points_cam).all(axis=-1), dtype=bool)
+    safe_pts = np.where(finite[..., None], points_cam.astype(np.float32, copy=False), 0.0)
+    dp_dy = np.gradient(safe_pts, axis=0)
+    dp_dx = np.gradient(safe_pts, axis=1)
+    normals = np.cross(dp_dy, dp_dx)
+    norms = np.linalg.norm(normals, axis=-1, keepdims=True)
+    good = np.asarray(
+        finite & np.isfinite(normals).all(axis=-1) & (norms[..., 0] > 1e-8), dtype=bool
+    )
+    safe_norms = np.where(good[..., None], norms, 1.0)
+    unit = np.where(good[..., None], normals / safe_norms, default)
+    return unit.astype(np.float32)
+
+
+def _sanitize_unit_normals(normals: np.ndarray, points_cam: np.ndarray) -> np.ndarray:
+    """Normalize model-predicted surface normals to finite (H, W, 3) float32 unit vectors."""
+    arr = np.asarray(normals, dtype=np.float32)
+    if arr.ndim == 3 and arr.shape[0] == 3 and arr.shape[1:] == points_cam.shape[:2]:
+        arr = np.transpose(arr, (1, 2, 0))
+    if arr.shape != points_cam.shape:
+        return _estimate_normals_from_points(points_cam)
+    norms = np.linalg.norm(arr, axis=-1, keepdims=True)
+    good = np.isfinite(arr).all(axis=-1) & (norms[..., 0] > 1e-8)
+    if not good.any():
+        return _estimate_normals_from_points(points_cam)
+    default = np.array([0.0, 0.0, -1.0], dtype=np.float32)
+    safe_norms = np.where(good[..., None], norms, 1.0)
+    return np.where(good[..., None], arr / safe_norms, default).astype(np.float32)
+
+
+def _camera_to_world_normals(normals_cam: np.ndarray, pitch_rad: float) -> np.ndarray:
+    """Rotate camera-frame unit normals into MuJoCo z-up world coordinates."""
+    cos_p = math.cos(pitch_rad)
+    sin_p = math.sin(pitch_rad)
+    world = np.empty_like(normals_cam, dtype=np.float32)
+    world[..., 0] = normals_cam[..., 0]
+    world[..., 1] = -normals_cam[..., 1] * sin_p + normals_cam[..., 2] * cos_p
+    world[..., 2] = -normals_cam[..., 1] * cos_p - normals_cam[..., 2] * sin_p
+    norms = np.linalg.norm(world, axis=-1, keepdims=True)
+    good = np.isfinite(world).all(axis=-1) & (norms[..., 0] > 1e-8)
+    default = np.array([0.0, 0.0, 1.0], dtype=np.float32)
+    safe_norms = np.where(good[..., None], norms, 1.0)
+    return np.where(good[..., None], world / safe_norms, default).astype(np.float32)
+
+
+def _tabletop_candidate_points(
+    points_cam: np.ndarray, valid: np.ndarray, fg: np.ndarray
+) -> np.ndarray:
+    """Collect verified non-foreground background points around/below the object footprint."""
+    height, width = fg.shape
+    finite = valid & np.isfinite(points_cam).all(axis=-1) & (points_cam[..., 2] > 1e-3)
+    dilated_fg = np.asarray(binary_dilation(fg, iterations=2), dtype=bool)
+    bg_strict = (~dilated_fg) & finite
+    bg_raw = (~fg) & finite
+    bg_mask = bg_strict if int(bg_strict.sum()) >= 60 else bg_raw
+
+    if fg.any():
+        ys, xs = np.nonzero(fg)
+        y_min, y_max = int(ys.min()), int(ys.max())
+        x_min, x_max = int(xs.min()), int(xs.max())
+        band = np.zeros_like(fg, dtype=bool)
+        by0 = max(0, int(0.45 * y_min + 0.55 * y_max))
+        by1 = min(height, y_max + max(16, int(0.32 * height)))
+        bx0 = max(0, x_min - int(0.25 * width))
+        bx1 = min(width, x_max + int(0.25 * width))
+        band[by0:by1, bx0:bx1] = True
+        mask = band & bg_mask
+        if int(mask.sum()) < 60:
+            mask = bg_mask
+    else:
+        mask = bg_mask
+
+    pts = points_cam[mask].astype(np.float64, copy=False)
+    if len(pts) > 4000:
+        pts = pts[:: max(1, len(pts) // 4000)]
+    return pts
+
+
+def _is_horizontal_table_normal(normal: np.ndarray) -> bool:
+    """Verify small roll, strong upward component (-Y_cam), and plausible downward camera pitch."""
+    if abs(float(normal[0])) > 0.35 or abs(float(normal[1])) < 0.55:
+        return False
+    pitch = math.atan2(-float(normal[2]), -float(normal[1]))
+    return -0.08 <= pitch <= math.radians(45.0)
+
+
+def _refine_plane_svd(
+    pts: np.ndarray, inliers: np.ndarray, inlier_thresh_m: float
+) -> tuple[np.ndarray, np.ndarray] | None:
+    """Iteratively refine a horizontal plane hypothesis on its inlier subset via SVD."""
+    normal = np.array([0.0, -1.0, 0.0], dtype=np.float64)
+    for _ in range(2):
+        inlier_pts = pts[inliers]
+        if len(inlier_pts) < _MIN_TABLE_INLIERS:
+            return None
+        centroid = np.mean(inlier_pts, axis=0)
+        _, _, vh = np.linalg.svd(inlier_pts - centroid, full_matrices=False)
+        normal = vh[-1]
+        if normal[1] > 0.0:
+            normal = -normal
+        dists = np.abs((pts - centroid) @ normal)
+        inliers = dists <= inlier_thresh_m
+    if int(inliers.sum()) < _MIN_TABLE_INLIERS or not _is_horizontal_table_normal(normal):
+        return None
+    return normal, inliers
+
+
+def _ransac_horizontal_plane(
+    pts: np.ndarray, inlier_thresh_m: float = _TABLE_INLIER_THRESH_M
+) -> tuple[np.ndarray, np.ndarray] | None:
+    """Run deterministic RANSAC + iterative SVD plane fit restricted to near-horizontal planes."""
+    if len(pts) < 60:
+        return None
+    rng = np.random.default_rng(0)
+    triplets = rng.integers(0, len(pts), size=(180, 3))
+    p0 = pts[triplets[:, 0]]
+    normals = np.cross(pts[triplets[:, 1]] - p0, pts[triplets[:, 2]] - p0)
+    norms = np.linalg.norm(normals, axis=1)
+
+    best_inliers: np.ndarray | None = None
+    best_count = 0
+    best_med_res = float("inf")
+    for k in range(len(triplets)):
+        if norms[k] < 1e-7:
+            continue
+        n = normals[k] / norms[k]
+        if n[1] > 0.0:
+            n = -n
+        if not _is_horizontal_table_normal(n):
+            continue
+        dists = np.abs((pts - p0[k]) @ n)
+        inliers = dists <= inlier_thresh_m
+        count = int(inliers.sum())
+        if count < _MIN_TABLE_INLIERS:
+            continue
+        med_res = float(np.median(dists[inliers]))
+        if count > best_count or (count == best_count and med_res < best_med_res):
+            best_count = count
+            best_med_res = med_res
+            best_inliers = inliers
+
+    if best_inliers is None:
+        return None
+    return _refine_plane_svd(pts, best_inliers, inlier_thresh_m)
+
+
+def _estimate_tabletop_plane(
+    points_cam: np.ndarray, valid: np.ndarray, fg: np.ndarray, has_real_bg: bool
+) -> _TabletopPlane:
+    """Estimate verified background tabletop pitch, z_floor, and confidence strictly from ~fg."""
+    empty = _TabletopPlane(0.0, None, 0.0, 0, 0.0, float("inf"))
+    if not has_real_bg:
+        return empty
+    pts = _tabletop_candidate_points(points_cam, valid, fg)
+    fit = _ransac_horizontal_plane(pts, _TABLE_INLIER_THRESH_M)
+    if fit is None:
+        return empty
+    normal, inliers = fit
+    inlier_pts = pts[inliers]
+    inlier_count = len(inlier_pts)
+    inlier_ratio = float(inlier_count / max(1, len(pts)))
+    if inlier_ratio < _MIN_TABLE_INLIER_RATIO:
+        return _TabletopPlane(0.0, None, 0.0, inlier_count, inlier_ratio, float("inf"))
+
+    pitch = float(
+        np.clip(math.atan2(-float(normal[2]), -float(normal[1])), 0.0, math.radians(42.0))
+    )
+    cos_p, sin_p = math.cos(pitch), math.sin(pitch)
+    z_table_vals = -inlier_pts[:, 1] * cos_p - inlier_pts[:, 2] * sin_p
+    z_floor = float(np.median(z_table_vals))
+    med_resid = float(np.median(np.abs(z_table_vals - z_floor)))
+
+    count_score = min(1.0, inlier_count / 150.0)
+    frac_score = min(1.0, inlier_ratio / 0.60)
+    resid_score = float(np.clip(1.0 - (med_resid / _TABLE_INLIER_THRESH_M) * 0.5, 0.2, 1.0))
+    confidence = float(np.clip(count_score * frac_score * resid_score, 0.0, 1.0))
+    return _TabletopPlane(pitch, z_floor, confidence, inlier_count, inlier_ratio, med_resid)
+
+
 def _estimate_table_pitch_rad(
     points_cam: np.ndarray, valid: np.ndarray, fg: np.ndarray, has_real_bg: bool
 ) -> float:
-    """Estimate downward camera pitch angle (radians) from tabletop background points."""
-    if not has_real_bg or not fg.any():
-        return 0.0
-    height, width = fg.shape
-    ys, xs = np.nonzero(fg)
-    y_min, y_max = int(ys.min()), int(ys.max())
-    x_min, x_max = int(xs.min()), int(xs.max())
-    band = np.zeros_like(fg, dtype=bool)
-    by0 = max(0, int(0.45 * y_min + 0.55 * y_max))
-    by1 = min(height, y_max + max(16, int(0.32 * height)))
-    bx0 = max(0, x_min - int(0.25 * width))
-    bx1 = min(width, x_max + int(0.25 * width))
-    band[by0:by1, bx0:bx1] = True
-    mask = band & (~fg) & valid & np.isfinite(points_cam).all(axis=-1)
-    pts = points_cam[mask]
-    if len(pts) < 60:
-        return 0.0
-    if len(pts) > 4000:
-        pts = pts[:: max(1, len(pts) // 4000)]
-    center = np.median(pts, axis=0)
-    dists = np.linalg.norm(pts - center, axis=1)
-    inliers = pts[dists <= np.percentile(dists, 75.0)]
-    if len(inliers) < 40:
-        return 0.0
-    _, _, vh = np.linalg.svd(inliers - np.mean(inliers, axis=0), full_matrices=False)
-    normal = vh[-1]
-    if normal[1] > 0.0:
-        normal = -normal
-    # Require a mostly horizontal plane (small roll, strong vertical component).
-    if abs(float(normal[0])) > 0.35 or abs(float(normal[1])) < 0.55:
-        return 0.0
-    pitch = math.atan2(-float(normal[2]), -float(normal[1]))
-    return float(np.clip(pitch, 0.0, math.radians(38.0)))
+    """Estimate downward camera pitch angle (radians) from verified tabletop background points."""
+    return _estimate_tabletop_plane(points_cam, valid, fg, has_real_bg).pitch_rad
 
 
 def _camera_to_world_points(
@@ -95,39 +291,245 @@ def _ray_slide_to_y(point: Vec3, cam_pos: Vec3, target_y: float) -> tuple[Vec3, 
     return shifted, lam
 
 
-def _smooth_trajectory(entries: list[tuple[int, Vec3]]) -> list[tuple[int, Vec3]]:
+def _smooth_trajectory(
+    entries: list[tuple[int, Vec3]], cam_pos: Vec3 | None = None
+) -> list[tuple[int, Vec3]]:
+    """Smooth optical depth across frames while keeping every 3D center strictly on its camera ray."""
     if len(entries) < 3:
         return entries
     pts = np.asarray([p for _, p in entries], dtype=float)
-    smoothed = pts.copy()
+    if cam_pos is None:
+        smoothed = pts.copy()
+        for i in range(1, len(pts) - 1):
+            smoothed[i] = 0.25 * pts[i - 1] + 0.5 * pts[i] + 0.25 * pts[i + 1]
+        return [
+            (entries[i][0], (float(smoothed[i, 0]), float(smoothed[i, 1]), float(smoothed[i, 2])))
+            for i in range(len(entries))
+        ]
+    smoothed_y = pts[:, 1].copy()
     for i in range(1, len(pts) - 1):
-        smoothed[i] = 0.25 * pts[i - 1] + 0.5 * pts[i] + 0.25 * pts[i + 1]
-    return [
-        (entries[i][0], (float(smoothed[i, 0]), float(smoothed[i, 1]), float(smoothed[i, 2])))
-        for i in range(len(entries))
-    ]
+        smoothed_y[i] = 0.25 * pts[i - 1, 1] + 0.5 * pts[i, 1] + 0.25 * pts[i + 1, 1]
+    result: list[tuple[int, Vec3]] = [entries[0]]
+    for i in range(1, len(entries) - 1):
+        slid, _ = _ray_slide_to_y(entries[i][1], cam_pos, float(smoothed_y[i]))
+        result.append((entries[i][0], slid))
+    result.append(entries[-1])
+    return result
+
+
+def _adaptive_foreground_mask(inst_mask: np.ndarray) -> np.ndarray:
+    """Erode solid masks lightly to avoid mixed silhouette edges while preserving sparse wireframes."""
+    ys, xs = np.nonzero(inst_mask)
+    pixel_count = int(ys.size)
+    if pixel_count < 25:
+        return inst_mask
+    bbox_area = max(1, int(ys.max() - ys.min() + 1) * int(xs.max() - xs.min() + 1))
+    fill_ratio = pixel_count / bbox_area
+    if fill_ratio < 0.15:
+        return inst_mask
+    eroded2 = np.asarray(binary_erosion(inst_mask, iterations=2), dtype=bool)
+    if int(eroded2.sum()) >= max(25, int(0.35 * pixel_count)):
+        return eroded2
+    eroded1 = np.asarray(binary_erosion(inst_mask, iterations=1), dtype=bool)
+    if int(eroded1.sum()) >= max(25, int(0.45 * pixel_count)):
+        return eroded1
+    return inst_mask
+
+
+def _find_histogram_valley(z_vals: np.ndarray) -> tuple[float, float] | None:
+    """Detect a genuine interior histogram valley separating two modes by >= max(0.08, 0.12*med)."""
+    if z_vals.size < 16:
+        return None
+    median_depth = float(np.median(z_vals))
+    min_gap = max(0.08, 0.12 * median_depth)
+    z_lo, z_hi = np.percentile(z_vals, [0.5, 99.5])
+    if float(z_hi - z_lo) < min_gap:
+        return None
+    n_bins = int(np.clip(round(math.sqrt(float(z_vals.size))), 16, 48))
+    counts, edges = np.histogram(z_vals, bins=n_bins, range=(float(z_lo), float(z_hi)))
+    centers = 0.5 * (edges[:-1] + edges[1:])
+    padded = np.pad(counts.astype(np.float64), 1, mode="edge")
+    smooth = 0.2 * padded[:-2] + 0.6 * padded[1:-1] + 0.2 * padded[2:]
+
+    min_near = max(8, int(0.05 * z_vals.size))
+    min_far = max(5, int(0.04 * z_vals.size))
+    cum_counts = np.cumsum(counts)
+    total = int(cum_counts[-1])
+    candidates: list[tuple[float, float, float]] = []
+    for v in range(1, n_bins - 1):
+        i_left = int(np.argmax(smooth[:v]))
+        i_right = v + 1 + int(np.argmax(smooth[v + 1 :]))
+        p_left, p_right = float(smooth[i_left]), float(smooth[i_right])
+        min_peak = min(p_left, p_right)
+        if min_peak <= 0.0:
+            continue
+        gap = float(centers[i_right] - centers[i_left])
+        valley_ratio = float(smooth[v] / min_peak)
+        near_cnt = int(cum_counts[v])
+        far_cnt = total - near_cnt
+        if gap >= min_gap and valley_ratio < 0.35 and near_cnt >= min_near and far_cnt >= min_far:
+            midpoint = 0.5 * (float(centers[i_left]) + float(centers[i_right]))
+            candidates.append((valley_ratio, abs(float(centers[v]) - midpoint), float(centers[v])))
+    if not candidates:
+        return None
+    best_ratio = min(c[0] for c in candidates)
+    near_best = [c for c in candidates if c[0] <= best_ratio + 0.02]
+    chosen = min(near_best, key=lambda c: c[1])
+    return chosen[2], min_gap
+
+
+def _boundary_depth_and_normal_jumps(
+    z_map: np.ndarray,
+    near_mask: np.ndarray,
+    far_mask: np.ndarray,
+    normal_map: np.ndarray | None,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Compute depth and normal discontinuities across adjacent near/far mask boundaries."""
+    jumps: list[np.ndarray] = []
+    normal_diffs: list[np.ndarray] = []
+    for step in (1, 2):
+        if step >= z_map.shape[0] or step >= z_map.shape[1]:
+            continue
+        h_pair = (near_mask[:, :-step] & far_mask[:, step:]) | (
+            far_mask[:, :-step] & near_mask[:, step:]
+        )
+        v_pair = (near_mask[:-step, :] & far_mask[step:, :]) | (
+            far_mask[:-step, :] & near_mask[step:, :]
+        )
+        if h_pair.any():
+            jumps.append(np.abs(z_map[:, step:] - z_map[:, :-step])[h_pair])
+            if normal_map is not None:
+                cos_h = np.sum(normal_map[:, step:] * normal_map[:, :-step], axis=-1)[h_pair]
+                normal_diffs.append(1.0 - np.clip(cos_h, -1.0, 1.0))
+        if v_pair.any():
+            jumps.append(np.abs(z_map[step:, :] - z_map[:-step, :])[v_pair])
+            if normal_map is not None:
+                cos_v = np.sum(normal_map[step:, :] * normal_map[:-step, :], axis=-1)[v_pair]
+                normal_diffs.append(1.0 - np.clip(cos_v, -1.0, 1.0))
+        if jumps:
+            break
+    all_jumps = np.concatenate(jumps) if jumps else np.zeros((0,), dtype=np.float32)
+    all_ndiffs = np.concatenate(normal_diffs) if normal_diffs else np.zeros((0,), dtype=np.float32)
+    return all_jumps, all_ndiffs
+
+
+def _has_spatial_discontinuity(
+    points_cam: np.ndarray,
+    near_mask: np.ndarray,
+    far_mask: np.ndarray,
+    min_gap: float,
+    normal_map: np.ndarray | None = None,
+) -> bool:
+    """Confirm spatially coherent near cluster plus sharp depth/normal jump across mode boundary."""
+    if int(near_mask.sum()) < 8:
+        return False
+    kernel = np.array([[1, 1, 1], [1, 0, 1], [1, 1, 1]], dtype=np.uint8)
+    nbr_count = cv2.filter2D(near_mask.astype(np.uint8), cv2.CV_16S, kernel)
+    coherence = float((nbr_count[near_mask] >= 1).mean())
+    if coherence < 0.40:
+        return False
+
+    z_map = points_cam[..., 2]
+    jumps, normal_diffs = _boundary_depth_and_normal_jumps(z_map, near_mask, far_mask, normal_map)
+    if jumps.size == 0:
+        # No cross-cluster boundary samples (e.g. continuous slope split by an occluder):
+        # treat evidence as insufficient and retain both sides.
+        return False
+
+    int_h = near_mask[:, :-1] & near_mask[:, 1:]
+    int_v = near_mask[:-1, :] & near_mask[1:, :]
+    int_grads: list[np.ndarray] = []
+    if int_h.any():
+        int_grads.append(np.abs(z_map[:, 1:] - z_map[:, :-1])[int_h])
+    if int_v.any():
+        int_grads.append(np.abs(z_map[1:, :] - z_map[:-1, :])[int_v])
+    med_int_grad = float(np.median(np.concatenate(int_grads))) if int_grads else 0.0
+
+    med_jump = float(np.median(jumps))
+    p75_jump = float(np.percentile(jumps, 75.0))
+    depth_cliff = med_jump >= max(0.04, 0.40 * min_gap) and med_jump >= max(
+        0.04, 2.5 * med_int_grad
+    )
+    normal_cliff = (
+        normal_diffs.size > 0
+        and float(np.median(normal_diffs)) >= 0.25
+        and p75_jump >= max(0.03, 0.25 * min_gap)
+    )
+    return depth_cliff or normal_cliff
+
+
+def _find_bimodal_depth_threshold(
+    points_cam: np.ndarray,
+    base_mask: np.ndarray,
+    normal_map: np.ndarray | None = None,
+) -> float | None:
+    """Return foreground/background split depth only when valley AND spatial discontinuity hold."""
+    z_vals = points_cam[base_mask, 2]
+    valley = _find_histogram_valley(z_vals)
+    if valley is None:
+        return None
+    z_thresh, min_gap = valley
+    near_mask = base_mask & (points_cam[..., 2] <= z_thresh)
+    far_mask = base_mask & (points_cam[..., 2] > z_thresh)
+    if _has_spatial_discontinuity(points_cam, near_mask, far_mask, min_gap, normal_map):
+        return z_thresh
+    return None
+
+
+def _filter_foreground_depth(
+    points_cam: np.ndarray,
+    valid_mask: np.ndarray,
+    inst_mask: np.ndarray,
+    normal_map: np.ndarray | None = None,
+) -> np.ndarray:
+    """Filter background depth bleed via bimodal valley + discontinuity, then mild [p05, p95] trim."""
+    base_mask = (
+        inst_mask & valid_mask & np.isfinite(points_cam).all(axis=-1) & (points_cam[..., 2] > 1e-3)
+    )
+    if int(base_mask.sum()) < 12:
+        return base_mask
+    z_thresh = _find_bimodal_depth_threshold(points_cam, base_mask, normal_map)
+    mode_mask = (
+        (base_mask & (points_cam[..., 2] <= z_thresh)) if z_thresh is not None else base_mask
+    )
+    z_mode = points_cam[mode_mask, 2]
+    if z_mode.size < 12:
+        return mode_mask
+    lo, hi = np.percentile(z_mode, [5.0, 95.0])
+    trimmed = mode_mask & (points_cam[..., 2] >= lo) & (points_cam[..., 2] <= hi)
+    return trimmed if int(trimmed.sum()) >= 5 else mode_mask
 
 
 def _extract_masked_points(
-    points_world: np.ndarray, valid_mask: np.ndarray, inst_mask: np.ndarray
-) -> np.ndarray:
-    eroded = np.asarray(binary_erosion(inst_mask, iterations=2), dtype=bool)
-    mask = (eroded if eroded.sum() >= 25 else inst_mask) & valid_mask
-    pts = points_world[mask]
+    points_world: np.ndarray,
+    points_cam: np.ndarray,
+    valid_mask: np.ndarray,
+    inst_mask: np.ndarray,
+    normal_map: np.ndarray | None = None,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Extract filtered foreground world points, foreground depth-inlier mask, and bbox mask."""
+    base_mask = (
+        inst_mask & valid_mask & np.isfinite(points_cam).all(axis=-1) & (points_cam[..., 2] > 1e-3)
+    )
+    if not base_mask.any():
+        return np.zeros((0, 3), dtype=np.float32), base_mask, inst_mask
+    z_thresh = _find_bimodal_depth_threshold(points_cam, base_mask, normal_map)
+    mode_mask = (
+        (base_mask & (points_cam[..., 2] <= z_thresh)) if z_thresh is not None else base_mask
+    )
+    bbox_mask = mode_mask if z_thresh is not None else inst_mask
+
+    core_mask = _adaptive_foreground_mask(mode_mask) & mode_mask
+    inlier_mask = _filter_foreground_depth(points_cam, valid_mask, core_mask, normal_map)
+    pts = points_world[inlier_mask]
     if pts.size == 0:
-        return np.zeros((0, 3), dtype=np.float32)
+        return np.zeros((0, 3), dtype=np.float32), inlier_mask, bbox_mask
     finite = np.isfinite(pts).all(axis=1)
-    pts = pts[finite]
-    if len(pts) < 10:
-        return pts
-    # Trim depth outliers outside [10th, 90th] percentile along optical axis (Y_w).
-    lo, hi = np.percentile(pts[:, 1], [10.0, 90.0])
-    inliers = (pts[:, 1] >= lo) & (pts[:, 1] <= hi)
-    return pts[inliers] if inliers.sum() >= 5 else pts
+    return pts[finite].astype(np.float32, copy=False), inlier_mask, bbox_mask
 
 
 def _robust_extents(pts: np.ndarray) -> Vec3:
-    if len(pts) < 8:
+    if len(pts) < 5:
         return (0.08, 0.08, 0.08)
     lo = np.percentile(pts, 4.0, axis=0)
     hi = np.percentile(pts, 96.0, axis=0)
@@ -138,17 +540,6 @@ def _robust_extents(pts: np.ndarray) -> Vec3:
     return (float(span[0]), float(span[1]), float(span[2]))
 
 
-@dataclass(frozen=True)
-class _WorldCalibration:
-    z_ref: float
-    z_floor: float
-    depth_lo: float
-    depth_hi: float
-    pitch_rad: float
-    cam_pos: Vec3
-    fov_y_deg: float
-
-
 def _mask_bbox_3d(
     mask: np.ndarray,
     z_cam: float,
@@ -156,9 +547,9 @@ def _mask_bbox_3d(
     calib: _WorldCalibration,
     pc_y_span: float,
 ) -> tuple[Vec3, Vec3] | None:
-    """Back-project un-eroded 2D mask bbox to exact 3D center and full-depth metric extents."""
+    """Back-project 2D mask bbox strictly onto the calibrated pinhole camera ray."""
     ys, xs = np.nonzero(mask)
-    if ys.size < 10 or not math.isfinite(z_cam) or z_cam <= 1e-3:
+    if ys.size < 5 or not math.isfinite(z_cam) or z_cam <= 1e-3:
         return None
     height, width = mask.shape
     fy_px = height / max(1e-6, 2.0 * math.tan(math.radians(fov_y_deg) * 0.5))
@@ -172,7 +563,7 @@ def _mask_bbox_3d(
     d_m = float(np.clip(max(pc_y_span * 1.8, max(w_m, h_m)), 0.025, 0.55))
     pt_cam = np.array([[[cx_cam, cy_cam, z_cam]]], dtype=np.float32)
     pt_w = _camera_to_world_points(pt_cam, calib.z_ref, calib.z_floor, calib.pitch_rad)[0, 0]
-    center: Vec3 = (float(pt_w[0]), float(pt_w[1]), max(0.012, float(pt_w[2])))
+    center: Vec3 = (float(pt_w[0]), float(pt_w[1]), float(pt_w[2]))
     return center, (w_m, d_m, h_m)
 
 
@@ -183,6 +574,7 @@ class MoGe2DepthEstimator:
     model_id: str = "Ruicheng/moge-2-vitl-normal"
     device: str = "cuda:0"
     pointcloud_out_dir: Path | None = None
+    maps_out_dir: Path | None = None
     _model: Any = field(default=None, init=False, repr=False)
 
     @property
@@ -193,6 +585,13 @@ class MoGe2DepthEstimator:
             metric_scale=True,
         )
 
+    def _resolve_maps_out_dir(self) -> Path | None:
+        if self.maps_out_dir is not None:
+            return self.maps_out_dir
+        if self.pointcloud_out_dir is not None:
+            return self.pointcloud_out_dir.parent / "depth_maps"
+        return None
+
     def _load_model(self) -> Any:
         if self._model is None:
             moge_cls = importlib.import_module("moge.model.v2").MoGeModel
@@ -200,9 +599,7 @@ class MoGe2DepthEstimator:
             self._model.eval()
         return self._model
 
-    def _infer_frame(
-        self, rgba_path: Path
-    ) -> tuple[np.ndarray, np.ndarray, float, np.ndarray, bool]:
+    def _infer_frame(self, rgba_path: Path) -> _FrameData:
         import torch
 
         with Image.open(rgba_path) as img:
@@ -229,31 +626,44 @@ class MoGe2DepthEstimator:
             else 1.09
         )
         fov_y_deg = float(np.clip(2.0 * math.degrees(math.atan(0.5 / fy)), 20.0, 95.0))
-        return points, valid, fov_y_deg, fg, has_real_bg
+        normal_raw = output.get("normal") if isinstance(output, dict) else None
+        normals_cam = (
+            _sanitize_unit_normals(normal_raw.detach().cpu().float().numpy(), points)
+            if normal_raw is not None
+            else _estimate_normals_from_points(points)
+        )
+        return _FrameData(
+            points_cam=points,
+            valid=valid,
+            fg=fg,
+            normals_cam=normals_cam,
+            fov_y_deg=fov_y_deg,
+            has_real_bg=has_real_bg,
+        )
 
     @staticmethod
     def _anchor_and_scale_points(
         indices: list[int],
         idx0: int,
         m0: np.ndarray,
-        raw_points: dict[int, np.ndarray],
-        raw_valids: dict[int, np.ndarray],
-        raw_fgs: dict[int, np.ndarray],
+        frames: dict[int, _FrameData],
     ) -> float:
-        z_ref_0 = float(np.median(raw_points[idx0][m0, 2]))
+        fr0 = frames[idx0]
+        clean_m0 = _filter_foreground_depth(fr0.points_cam, fr0.valid, fr0.fg, fr0.normals_cam)
+        scale_mask = clean_m0 if int(clean_m0.sum()) >= 12 else m0
+        z_ref_0 = float(np.median(fr0.points_cam[scale_mask, 2]))
         if not math.isfinite(z_ref_0) or z_ref_0 <= 1e-3:
             z_ref_0 = 0.85
         for idx in indices:
             if idx == idx0:
                 continue
-            mi = raw_fgs[idx] & raw_valids[idx] & np.isfinite(raw_points[idx]).all(axis=-1)
+            fr = frames[idx]
+            mi = fr.fg & fr.valid & np.isfinite(fr.points_cam).all(axis=-1)
             if mi.any():
-                z_med_i = float(np.median(raw_points[idx][mi, 2]))
+                z_med_i = float(np.median(fr.points_cam[mi, 2]))
                 if math.isfinite(z_med_i) and z_med_i > 1e-3:
-                    raw_points[idx] = raw_points[idx] * float(
-                        np.clip(z_ref_0 / z_med_i, 0.72, 1.40)
-                    )
-        fg0_pts = raw_points[idx0][m0]
+                    fr.points_cam = fr.points_cam * float(np.clip(z_ref_0 / z_med_i, 0.72, 1.40))
+        fg0_pts = fr0.points_cam[scale_mask]
         span_0 = float(
             np.max(np.percentile(fg0_pts, 96.0, axis=0) - np.percentile(fg0_pts, 4.0, axis=0))
         )
@@ -264,26 +674,43 @@ class MoGe2DepthEstimator:
             scene_scale = 1.6 / z_ref_0
         if abs(scene_scale - 1.0) > 1e-4:
             for idx in indices:
-                raw_points[idx] = raw_points[idx] * scene_scale
+                frames[idx].points_cam = frames[idx].points_cam * scene_scale
             z_ref_0 *= scene_scale
         return z_ref_0
+
+    def _select_tabletop_plane(
+        self, indices: list[int], idx0: int, frames: dict[int, _FrameData], has_real_bg: bool
+    ) -> _TabletopPlane:
+        """Fit tabletop plane on anchor frame first, probing other frames if anchor lacks inliers."""
+        if not has_real_bg:
+            return _TabletopPlane(0.0, None, 0.0, 0, 0.0, float("inf"))
+        order = [idx0, *(idx for idx in indices if idx != idx0)]
+        best = _TabletopPlane(0.0, None, 0.0, 0, 0.0, float("inf"))
+        for idx in order:
+            fr = frames[idx]
+            plane = _estimate_tabletop_plane(fr.points_cam, fr.valid, fr.fg, fr.has_real_bg)
+            if plane.confidence > best.confidence:
+                best = plane
+            if plane.z_floor is not None and plane.confidence >= 0.50:
+                return plane
+        return best
 
     def _calibrate_world_frame(
         self,
         indices: list[int],
-        raw_points: dict[int, np.ndarray],
-        raw_valids: dict[int, np.ndarray],
-        raw_fgs: dict[int, np.ndarray],
+        frames: dict[int, _FrameData],
         has_real_bg: bool,
         fov_y_deg: float,
     ) -> _WorldCalibration:
-        """Anchor cross-frame depth, normalize tabletop scale uniformly, and estimate pitch."""
+        """Anchor cross-frame depth, normalize tabletop scale, and fit verified tabletop plane."""
         anchor = next(
             (
                 (idx, m)
                 for idx in indices
                 if (
-                    m := raw_fgs[idx] & raw_valids[idx] & np.isfinite(raw_points[idx]).all(axis=-1)
+                    m := frames[idx].fg
+                    & frames[idx].valid
+                    & np.isfinite(frames[idx].points_cam).all(axis=-1)
                 ).any()
             ),
             None,
@@ -291,23 +718,38 @@ class MoGe2DepthEstimator:
         if anchor is None:
             return _WorldCalibration(0.85, -0.10, 0.5, 1.2, 0.0, (0.0, -0.85, 0.10), fov_y_deg)
         idx0, m0 = anchor
-        z_ref_0 = self._anchor_and_scale_points(indices, idx0, m0, raw_points, raw_valids, raw_fgs)
-        pitch_rad = _estimate_table_pitch_rad(
-            raw_points[idx0], raw_valids[idx0], raw_fgs[idx0], has_real_bg
-        )
-        cos_p, sin_p = math.cos(pitch_rad), math.sin(pitch_rad)
+        z_ref_0 = self._anchor_and_scale_points(indices, idx0, m0, frames)
+        plane = self._select_tabletop_plane(indices, idx0, frames, has_real_bg)
+
         all_z_cam = [
-            raw_points[idx][m, 2]
+            frames[idx].points_cam[m, 2]
             for idx in indices
             if (
-                m := raw_fgs[idx] & raw_valids[idx] & np.isfinite(raw_points[idx]).all(axis=-1)
+                m := frames[idx].fg
+                & frames[idx].valid
+                & np.isfinite(frames[idx].points_cam).all(axis=-1)
             ).any()
         ]
         z_cat = np.concatenate(all_z_cam)
-        # Anchor floor strictly to frame-0 foreground bottom so resting objects never start mid-air.
-        pts0 = raw_points[idx0][m0]
-        wz0 = -pts0[:, 1] * cos_p - pts0[:, 2] * sin_p
-        z_floor = float(np.percentile(wz0, 1.5))
+
+        if plane.z_floor is not None and plane.confidence >= _MIN_VERIFIED_FLOOR_CONF:
+            pitch_rad = plane.pitch_rad
+            z_floor = plane.z_floor
+            floor_confidence = plane.confidence
+            floor_verified = True
+            floor_residual = plane.median_residual_m
+        else:
+            # No verified tabletop plane: fall back to filtered foreground base with low confidence.
+            pitch_rad = 0.0
+            fr0 = frames[idx0]
+            fg_clean = _filter_foreground_depth(fr0.points_cam, fr0.valid, fr0.fg, fr0.normals_cam)
+            pts0 = fr0.points_cam[fg_clean if fg_clean.any() else m0]
+            z_floor = float(np.percentile(-pts0[:, 1], 5.0))
+            floor_confidence = min(0.15, plane.confidence) if has_real_bg else 0.0
+            floor_verified = False
+            floor_residual = 0.0
+
+        cos_p = math.cos(pitch_rad)
         return _WorldCalibration(
             z_ref=z_ref_0,
             z_floor=z_floor,
@@ -316,37 +758,84 @@ class MoGe2DepthEstimator:
             pitch_rad=pitch_rad,
             cam_pos=(0.0, -z_ref_0 * cos_p, float(-z_floor)),
             fov_y_deg=fov_y_deg,
+            floor_confidence=floor_confidence,
+            floor_verified=floor_verified,
+            floor_inlier_count=plane.inlier_count,
+            floor_inlier_ratio=plane.inlier_ratio,
+            floor_residual_m=floor_residual,
         )
 
+    def _save_frame_maps(
+        self,
+        indices: list[int],
+        frames: dict[int, _FrameData],
+        calib: _WorldCalibration,
+    ) -> tuple[dict[int, Path], dict[int, Path]]:
+        """Persist calibrated per-frame float32 depth maps and world-frame unit normal maps."""
+        out_dir = self._resolve_maps_out_dir()
+        if out_dir is None:
+            return {}, {}
+        out_dir.mkdir(parents=True, exist_ok=True)
+        depth_paths: dict[int, Path] = {}
+        normal_paths: dict[int, Path] = {}
+        for idx in indices:
+            fr = frames[idx]
+            z_raw = fr.points_cam[..., 2]
+            depth_finite = np.where(
+                fr.valid & np.isfinite(z_raw) & (z_raw > 0.0), z_raw, 0.0
+            ).astype(np.float32)
+            normals_world = _camera_to_world_normals(fr.normals_cam, calib.pitch_rad)
+            depth_path = out_dir / f"depth_{idx:05d}.npy"
+            normal_path = out_dir / f"normal_{idx:05d}.npy"
+            np.save(depth_path, depth_finite)
+            np.save(normal_path, normals_world)
+            depth_paths[idx] = depth_path
+            normal_paths[idx] = normal_path
+        return depth_paths, normal_paths
+
     def _load_instance_mask(
-        self, mpath: Path | None, shape: tuple[int, int], fallback: np.ndarray
+        self,
+        mpath: Path | None,
+        shape: tuple[int, int],
+        fallback: np.ndarray,
+        *,
+        visible: float = 1.0,
+        allow_fallback: bool = True,
     ) -> np.ndarray:
-        if mpath is None or not mpath.is_file():
-            return fallback
-        with Image.open(mpath) as mimg:
-            m_arr = np.asarray(mimg.convert("L")) >= 128
-        if m_arr.shape != shape:
-            m_arr = (
-                cv2.resize(
-                    m_arr.astype(np.uint8), (shape[1], shape[0]), interpolation=cv2.INTER_NEAREST
+        """Load per-instance mask, returning an empty mask (never union fg) on occluded frames."""
+        if visible <= 0.0:
+            return np.zeros(shape, dtype=bool)
+        if mpath is not None and mpath.is_file():
+            with Image.open(mpath) as mimg:
+                m_arr = np.asarray(mimg.convert("L")) >= 128
+            if m_arr.shape != shape:
+                m_arr = (
+                    cv2.resize(
+                        m_arr.astype(np.uint8),
+                        (shape[1], shape[0]),
+                        interpolation=cv2.INTER_NEAREST,
+                    )
+                    > 0
                 )
-                > 0
-            )
-        return m_arr
+            return m_arr
+        if not allow_fallback:
+            return np.zeros(shape, dtype=bool)
+        return fallback
 
     @staticmethod
     def _stabilize_optical_depth(
         pos: Vec3, last_good_y: float | None, ratio: float, cam_pos: Vec3
     ) -> tuple[Vec3, float]:
+        """Stabilize frame-to-frame optical depth strictly along the calibrated pinhole camera ray."""
         if last_good_y is None:
             return pos, pos[1]
         if ratio < 0.45:
             slid, _ = _ray_slide_to_y(pos, cam_pos, last_good_y)
-            return (slid[0], slid[1], max(0.012, slid[2])), last_good_y
+            return slid, last_good_y
         if abs(pos[1] - last_good_y) > 0.055:
             clamped_y = last_good_y + float(np.clip(pos[1] - last_good_y, -0.055, 0.055))
             slid, _ = _ray_slide_to_y(pos, cam_pos, clamped_y)
-            return (slid[0], slid[1], max(0.012, slid[2])), slid[1]
+            return slid, slid[1]
         return pos, pos[1]
 
     def _extract_instance_3d(
@@ -354,12 +843,11 @@ class MoGe2DepthEstimator:
         eid: str,
         indices: list[int],
         tracks: InstanceTrackBundle,
-        raw_points: dict[int, np.ndarray],
-        raw_valids: dict[int, np.ndarray],
-        raw_fgs: dict[int, np.ndarray],
+        frames: dict[int, _FrameData],
         calib: _WorldCalibration,
     ) -> tuple[list[tuple[int, Vec3]], Vec3, Path | None]:
         mask_map = tracks.mask_paths_by_instance.get(eid, {})
+        has_explicit_masks = bool(mask_map)
         best_frame = tracks.best_frame_by_instance.get(eid, indices[0])
         area_ratios = tracks.area_ratio_by_instance.get(eid, [])
         ratio_by_frame = {
@@ -367,49 +855,81 @@ class MoGe2DepthEstimator:
             for k, fidx in enumerate(tracks.frame_indices)
             if k < len(area_ratios)
         }
+        vis_list = tracks.visibility_by_instance.get(eid, [])
+        vis_by_frame = {
+            fidx: vis_list[k] for k, fidx in enumerate(tracks.frame_indices) if k < len(vis_list)
+        }
+
         traj: list[tuple[int, Vec3]] = []
-        best_pts = np.zeros((0, 3), dtype=np.float32)
-        best_extents: Vec3 | None = None
+        designated_best_pts: np.ndarray | None = None
+        designated_best_extents: Vec3 | None = None
+        fallback_best_pts = np.zeros((0, 3), dtype=np.float32)
+        fallback_best_extents: Vec3 | None = None
         last_good_y: float | None = None
+
         for idx in indices:
-            pts_cam = raw_points[idx]
+            fr = frames[idx]
             pts_world = _camera_to_world_points(
-                pts_cam, calib.z_ref, calib.z_floor, calib.pitch_rad
+                fr.points_cam, calib.z_ref, calib.z_floor, calib.pitch_rad
             )
             m_arr = self._load_instance_mask(
-                mask_map.get(idx), (pts_world.shape[0], pts_world.shape[1]), raw_fgs[idx]
+                mask_map.get(idx),
+                (pts_world.shape[0], pts_world.shape[1]),
+                fr.fg,
+                visible=vis_by_frame.get(idx, 1.0),
+                allow_fallback=not has_explicit_masks,
             )
-            inst_pts = _extract_masked_points(pts_world, raw_valids[idx], m_arr)
+            if not m_arr.any():
+                continue
+            inst_pts, inlier_mask, bbox_mask = _extract_masked_points(
+                pts_world, fr.points_cam, fr.valid, m_arr, fr.normals_cam
+            )
             if len(inst_pts) < 5:
                 continue
-            z_cam_pts = pts_cam[m_arr & raw_valids[idx] & np.isfinite(pts_cam).all(axis=-1), 2]
+            z_cam_pts = fr.points_cam[inlier_mask, 2]
             z_cam_med = float(np.median(z_cam_pts)) if z_cam_pts.size >= 5 else calib.z_ref
             pc_y_span = float(
                 np.percentile(inst_pts[:, 1], 95.0) - np.percentile(inst_pts[:, 1], 5.0)
             )
-            bbox_3d = _mask_bbox_3d(m_arr, z_cam_med, calib.fov_y_deg, calib, pc_y_span)
+            bbox_3d = _mask_bbox_3d(bbox_mask, z_cam_med, calib.fov_y_deg, calib, pc_y_span)
             if bbox_3d is not None:
                 pos, extents = bbox_3d
             else:
                 med = np.median(inst_pts, axis=0)
-                pos = (float(med[0]), float(med[1]), max(0.015, float(med[2])))
+                pos = (float(med[0]), float(med[1]), float(med[2]))
                 extents = _robust_extents(inst_pts)
             pos, last_good_y = self._stabilize_optical_depth(
                 pos, last_good_y, ratio_by_frame.get(idx, 1.0), calib.cam_pos
             )
             traj.append((idx, pos))
-            if idx == best_frame or len(inst_pts) > len(best_pts):
-                best_pts = inst_pts
-                best_extents = extents
-        pc_path: Path | None = None
-        if self.pointcloud_out_dir is not None and len(best_pts) >= 16:
-            self.pointcloud_out_dir.mkdir(parents=True, exist_ok=True)
-            centered = best_pts - np.median(best_pts, axis=0, keepdims=True)
-            if len(centered) > 2048:
-                centered = centered[:: max(1, len(centered) // 2048)][:2048]
-            pc_path = self.pointcloud_out_dir / f"{eid}_pc.npy"
-            np.save(pc_path, centered.astype(np.float32))
-        return _smooth_trajectory(traj), best_extents or _robust_extents(best_pts), pc_path
+            if idx == best_frame:
+                designated_best_pts = inst_pts
+                designated_best_extents = extents
+            if len(inst_pts) > len(fallback_best_pts):
+                fallback_best_pts = inst_pts
+                fallback_best_extents = extents
+
+        if designated_best_pts is not None and len(designated_best_pts) >= _MIN_BEST_FRAME_POINTS:
+            best_pts = designated_best_pts
+            best_extents = designated_best_extents
+        else:
+            best_pts = fallback_best_pts
+            best_extents = fallback_best_extents
+
+        pc_path = self._save_instance_pointcloud(eid, best_pts)
+        smoothed = _smooth_trajectory(traj, cam_pos=calib.cam_pos)
+        return smoothed, best_extents or _robust_extents(best_pts), pc_path
+
+    def _save_instance_pointcloud(self, eid: str, best_pts: np.ndarray) -> Path | None:
+        if self.pointcloud_out_dir is None or len(best_pts) < _MIN_BEST_FRAME_POINTS:
+            return None
+        self.pointcloud_out_dir.mkdir(parents=True, exist_ok=True)
+        centered = best_pts - np.median(best_pts, axis=0, keepdims=True)
+        if len(centered) > 2048:
+            centered = centered[:: max(1, len(centered) // 2048)][:2048]
+        pc_path = self.pointcloud_out_dir / f"{eid}_pc.npy"
+        np.save(pc_path, centered.astype(np.float32))
+        return pc_path
 
     def estimate(
         self,
@@ -431,21 +951,19 @@ class MoGe2DepthEstimator:
         )
         indices = [idx for idx in indices if 0 <= idx < len(visible)] or [0]
 
-        raw_points: dict[int, np.ndarray] = {}
-        raw_valids: dict[int, np.ndarray] = {}
-        raw_fgs: dict[int, np.ndarray] = {}
+        frames: dict[int, _FrameData] = {}
         fovs: list[float] = []
         has_real_bg = False
         for idx in indices:
-            pts, valid, fov_y, fg, frame_real_bg = self._infer_frame(visible[idx])
-            raw_points[idx], raw_valids[idx], raw_fgs[idx] = pts, valid, fg
-            fovs.append(fov_y)
-            has_real_bg = has_real_bg or frame_real_bg
+            fr = self._infer_frame(visible[idx])
+            frames[idx] = fr
+            fovs.append(fr.fov_y_deg)
+            has_real_bg = has_real_bg or fr.has_real_bg
 
         fov_med = float(np.median(fovs))
-        calib = self._calibrate_world_frame(
-            indices, raw_points, raw_valids, raw_fgs, has_real_bg, fov_med
-        )
+        calib = self._calibrate_world_frame(indices, frames, has_real_bg, fov_med)
+        depth_map_paths, normal_map_paths = self._save_frame_maps(indices, frames, calib)
+
         cam_target = (0.0, 0.0, calib.cam_pos[2] - calib.z_ref * math.sin(calib.pitch_rad))
         width = min(640, case.width)
         height = max(32, round(case.height * (width / max(1, case.width))))
@@ -465,7 +983,7 @@ class MoGe2DepthEstimator:
         if tracks is not None and tracks.instance_ids:
             for eid in tracks.instance_ids:
                 traj, extents, pc_path = self._extract_instance_3d(
-                    eid, indices, tracks, raw_points, raw_valids, raw_fgs, calib
+                    eid, indices, tracks, frames, calib
                 )
                 if traj:
                     positions_by_inst[eid] = traj
@@ -478,6 +996,7 @@ class MoGe2DepthEstimator:
             metric_scale=True,
             floor_z_m=0.0,
             floor_normal=(0.0, 0.0, 1.0),
+            floor_confidence=calib.floor_confidence,
             camera=camera,
             depth_stats_m={
                 "foreground_z_cam_p05_p95": (calib.depth_lo, calib.depth_hi),
@@ -485,8 +1004,19 @@ class MoGe2DepthEstimator:
                     math.degrees(calib.pitch_rad),
                     math.degrees(calib.pitch_rad),
                 ),
+                "tabletop_verified_and_confidence": (
+                    1.0 if calib.floor_verified else 0.0,
+                    calib.floor_confidence,
+                ),
+                "tabletop_inlier_count_and_ratio": (
+                    float(calib.floor_inlier_count),
+                    calib.floor_inlier_ratio,
+                ),
+                "tabletop_z_floor_and_residual_m": (calib.z_floor, calib.floor_residual_m),
             },
             positions_3d_by_instance=positions_by_inst,
             sizes_3d_by_instance=cast(dict[str, Vec3], sizes_by_inst),
             pointcloud_paths_by_instance=pc_paths_by_inst,
+            depth_map_paths_by_frame=depth_map_paths,
+            normal_map_paths_by_frame=normal_map_paths,
         )

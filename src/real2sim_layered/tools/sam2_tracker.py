@@ -14,6 +14,7 @@ import cv2
 import numpy as np
 from openai import OpenAI
 from PIL import Image
+from scipy.ndimage import distance_transform_edt
 from scipy.optimize import linear_sum_assignment
 
 from real2sim_layered.schemas import InstanceTrackBundle, MvoikCase, SlotCapabilitySpec, VlmConfig
@@ -21,6 +22,9 @@ from real2sim_layered.tools.mvoik4d import load_rgba_frame, sample_frame_indices
 
 _THINK_RE = re.compile(r"<think\b[^>]*>.*?</think\s*>", re.DOTALL | re.IGNORECASE)
 _JSON_FENCE_RE = re.compile(r"```(?:json)?\s*(.*?)```", re.DOTALL | re.IGNORECASE)
+_MIN_VISIBLE_AREA_PX = 16
+_GENERIC_LABELS = frozenset({"", "object", "unknown", "item", "thing", "discovered_object"})
+_KERNEL_3X3 = np.ones((3, 3), dtype=np.uint8)
 
 _DISCOVERY_PROMPT = """\
 You are a precise object detector for 4D physical interaction scenes.
@@ -65,7 +69,6 @@ def _encode_rgb_on_white(rgba_path: Path, max_side: int = 512) -> str:
     alpha = rgba[..., 3:4].astype(np.float32) / 255.0
     rgb = rgba[..., :3].astype(np.float32)
     if _has_real_background(rgba):
-        # Keep real tabletop/hand context dimmed at 42% and outline the bright target foreground.
         comp = rgb * alpha + (rgb * 0.42 + 18.0) * (1.0 - alpha)
         fg_u8 = (rgba[..., 3] >= 128).astype(np.uint8) * 255
         contours, _ = cv2.findContours(fg_u8, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
@@ -108,6 +111,20 @@ def _box_iou(a: tuple[float, float, float, float], b: tuple[float, float, float,
     return inter / denom if denom > 1e-6 else 0.0
 
 
+def _box_containment(
+    a: tuple[float, float, float, float], b: tuple[float, float, float, float]
+) -> float:
+    x0 = max(a[0], b[0])
+    y0 = max(a[1], b[1])
+    x1 = min(a[2], b[2])
+    y1 = min(a[3], b[3])
+    inter = max(0.0, x1 - x0) * max(0.0, y1 - y0)
+    area_a = max(0.0, a[2] - a[0]) * max(0.0, a[3] - a[1])
+    area_b = max(0.0, b[2] - b[0]) * max(0.0, b[3] - b[1])
+    denom = min(area_a, area_b)
+    return inter / denom if denom > 1e-6 else 0.0
+
+
 def _mask_to_box(mask: np.ndarray) -> tuple[float, float, float, float] | None:
     ys, xs = np.nonzero(mask)
     if ys.size == 0:
@@ -137,19 +154,178 @@ def _expand_box(
     )
 
 
+def raw_prob_iou(score_a: np.ndarray, score_b: np.ndarray) -> tuple[float, float]:
+    """Compute (raw_prob_iou, containment) for two per-frame probability or binary masks."""
+    sa = np.asarray(score_a, dtype=np.float32)
+    sb = np.asarray(score_b, dtype=np.float32)
+    ma = sa > 0.0
+    mb = sb > 0.0
+    area_a = int(ma.sum())
+    area_b = int(mb.sum())
+    if area_a == 0 or area_b == 0:
+        return 0.0, 0.0
+    inter = int((ma & mb).sum())
+    union = int((ma | mb).sum())
+    bin_iou = inter / union if union > 0 else 0.0
+    soft_union = float(np.maximum(sa, sb).sum())
+    soft_iou = float(np.minimum(sa, sb).sum()) / soft_union if soft_union > 1e-6 else 0.0
+    containment = inter / min(area_a, area_b)
+    return max(bin_iou, soft_iou), containment
+
+
+def _track_rank_key(
+    seed: dict[str, Any], scores: list[np.ndarray]
+) -> tuple[float, int, float, int]:
+    conf = float(seed.get("confidence", 0.5))
+    label = str(seed.get("label", "")).strip().lower()
+    specific = int(label not in _GENERIC_LABELS)
+    active = sum(1 for s in scores if bool((s > 0.0).any()))
+    prob_mass = float(sum(float(s.sum()) for s in scores))
+    return (conf, specific, prob_mass, active)
+
+
+def _pairwise_track_overlap(
+    scores_a: list[np.ndarray], scores_b: list[np.ndarray]
+) -> tuple[float, float, int]:
+    ious: list[float] = []
+    containments: list[float] = []
+    for sa, sb in zip(scores_a, scores_b, strict=True):
+        if bool((sa > 0.0).any()) and bool((sb > 0.0).any()):
+            iou, cont = raw_prob_iou(sa, sb)
+            ious.append(iou)
+            containments.append(cont)
+    if not ious:
+        return 0.0, 0.0, 0
+    return float(np.mean(ious)), float(np.mean(containments)), len(ious)
+
+
+def deduplicate_ghost_tracks(
+    seeds: list[dict[str, Any]],
+    raw_scores_per_frame: list[list[np.ndarray]],
+    *,
+    iou_threshold: float = 0.55,
+    containment_threshold: float = 0.80,
+) -> tuple[list[dict[str, Any]], list[list[np.ndarray]]]:
+    """Suppress duplicate overlapping ghost tracks before exclusive argmax assignment."""
+    n_inst = len(seeds)
+    n_frames = len(raw_scores_per_frame)
+    if n_inst <= 1 or n_frames == 0:
+        return list(seeds), [list(frame_scores) for frame_scores in raw_scores_per_frame]
+
+    per_inst = [[raw_scores_per_frame[t][i] for t in range(n_frames)] for i in range(n_inst)]
+    ranked = sorted(
+        range(n_inst), key=lambda i: _track_rank_key(seeds[i], per_inst[i]), reverse=True
+    )
+
+    kept_indices: list[int] = []
+    merged_per_inst: list[list[np.ndarray]] = []
+    for idx in ranked:
+        cand_scores = per_inst[idx]
+        merged_into: int | None = None
+        for kept_pos, existing_scores in enumerate(merged_per_inst):
+            mean_iou, mean_cont, co_active = _pairwise_track_overlap(existing_scores, cand_scores)
+            if co_active > 0 and (mean_iou >= iou_threshold or mean_cont >= containment_threshold):
+                merged_into = kept_pos
+                break
+        if merged_into is not None:
+            for t in range(n_frames):
+                merged_per_inst[merged_into][t] = np.maximum(
+                    merged_per_inst[merged_into][t], cand_scores[t]
+                )
+        else:
+            kept_indices.append(idx)
+            merged_per_inst.append([s.copy() for s in cand_scores])
+
+    order = sorted(range(len(kept_indices)), key=lambda pos: kept_indices[pos])
+    kept_seeds = [seeds[kept_indices[pos]] for pos in order]
+    dedup_per_frame = [[merged_per_inst[pos][t] for pos in order] for t in range(n_frames)]
+    return kept_seeds, dedup_per_frame
+
+
+def compute_crop_occlusion_ratio(mask: np.ndarray, other_mask: np.ndarray) -> float:
+    """Fraction of mask's 1px boundary pixels touching any other instance's mask."""
+    m = np.asarray(mask, dtype=bool)
+    if not m.any():
+        return 0.0
+    other = np.asarray(other_mask, dtype=bool)
+    eroded = cv2.erode(m.astype(np.uint8), _KERNEL_3X3, iterations=1) > 0
+    boundary = m & ~eroded
+    boundary_px = int(boundary.sum())
+    if boundary_px == 0 or not other.any():
+        return 0.0
+    dilated_other = cv2.dilate(other.astype(np.uint8), _KERNEL_3X3, iterations=1) > 0
+    return float(int((boundary & dilated_other).sum()) / boundary_px)
+
+
+def trim_shared_border(mask: np.ndarray, other_mask: np.ndarray, *, trim_px: int = 2) -> np.ndarray:
+    """Trim 1-2 px strictly along pixels adjacent to other instances (never outer free edges)."""
+    m = np.asarray(mask, dtype=bool)
+    other = np.asarray(other_mask, dtype=bool)
+    if not m.any() or not other.any() or trim_px <= 0:
+        return m.copy()
+    orig_area = int(m.sum())
+    min_keep = max(_MIN_VISIBLE_AREA_PX, int(0.25 * orig_area))
+    for radius in range(trim_px, 0, -1):
+        near_other = cv2.dilate(other.astype(np.uint8), _KERNEL_3X3, iterations=radius) > 0
+        trimmed = m & ~near_other
+        if int(trimmed.sum()) >= min_keep:
+            return trimmed
+    return m.copy()
+
+
+def select_best_crop_frame(
+    instance_masks: list[np.ndarray],
+    other_masks_per_frame: list[np.ndarray],
+    *,
+    top_k: int = 3,
+    min_area_px: int = _MIN_VISIBLE_AREA_PX,
+) -> tuple[int, float, list[int]]:
+    """Score frames by area, minimal shared-border occlusion, and image-border margin."""
+    areas = [int(np.asarray(m, dtype=bool).sum()) for m in instance_masks]
+    max_area = max(areas, default=0)
+    if max_area < min_area_px:
+        return 0, 0.0, []
+
+    scored: list[tuple[float, float, float, int, int, float]] = []
+    for t, (mask, other) in enumerate(zip(instance_masks, other_masks_per_frame, strict=True)):
+        area = areas[t]
+        if area < min_area_px:
+            continue
+        m_bool = np.asarray(mask, dtype=bool)
+        area_rel = area / max_area
+        occ_ratio = compute_crop_occlusion_ratio(m_bool, other)
+        box = _mask_to_box(m_bool)
+        height, width = m_bool.shape[:2]
+        if box is None:
+            border_score = 0.0
+        else:
+            margin = min(box[0], box[1], float(width) - box[2], float(height) - box[3])
+            border_ref = max(4.0, 0.05 * float(min(width, height)))
+            border_score = min(1.0, max(0.0, margin / border_ref))
+        clean_score = 0.45 * area_rel + 0.45 * (1.0 - occ_ratio) + 0.10 * border_score
+        scored.append((clean_score, -occ_ratio, area_rel, -t, t, occ_ratio))
+
+    if not scored:
+        return 0, 0.0, []
+    scored.sort(reverse=True)
+    best_t = scored[0][4]
+    best_occ = scored[0][5]
+    top_positions = [entry[4] for entry in scored[: max(1, top_k)]]
+    return best_t, best_occ, top_positions
+
+
 def _save_isolated_crop(rgba_u8: np.ndarray, mask: np.ndarray, out_path: Path) -> Path:
-    ys, xs = np.nonzero(mask)
+    m_bool = np.asarray(mask, dtype=bool)
+    ys, xs = np.nonzero(m_bool)
     if ys.size == 0:
-        ys, xs = np.nonzero(rgba_u8[..., 3] >= 128)
-    if ys.size == 0:
-        crop = rgba_u8.copy()
+        # Never leak union foreground when an instance mask is empty.
+        crop = np.zeros((8, 8, 4), dtype=np.uint8)
     else:
         y0, y1 = int(ys.min()), int(ys.max()) + 1
         x0, x1 = int(xs.min()), int(xs.max()) + 1
         crop = rgba_u8[y0:y1, x0:x1].copy()
-        local_mask = mask[y0:y1, x0:x1]
-        if local_mask.any():
-            crop[~local_mask] = 0
+        local_mask = m_bool[y0:y1, x0:x1]
+        crop[~local_mask] = 0
         pad = max(4, round(max(x1 - x0, y1 - y0) * 0.1))
         crop = np.pad(crop, ((pad, pad), (pad, pad), (0, 0)))
     out_path.parent.mkdir(parents=True, exist_ok=True)
@@ -168,7 +344,300 @@ def _resolve_exclusive_masks(
     best_idx = np.argmax(stacked, axis=0)
     best_val = np.max(stacked, axis=0)
     valid = fg_alpha & (best_val > 0.0)
-    return [(best_idx == idx) & valid for idx in range(n_inst)]
+    masks: list[np.ndarray] = []
+    for idx in range(n_inst):
+        mask = (best_idx == idx) & valid
+        if int(mask.sum()) < _MIN_VISIBLE_AREA_PX:
+            mask = np.zeros_like(fg_alpha, dtype=bool)
+        masks.append(mask)
+    return masks
+
+
+def _extract_residual_components(
+    fg: np.ndarray, tracked_masks: list[np.ndarray], min_area_px: int, min_fg_fraction: float
+) -> list[tuple[np.ndarray, int, tuple[float, float]]]:
+    fg_bool = np.asarray(fg, dtype=bool)
+    fg_total = max(1, int(fg_bool.sum()))
+    tracked_union = (
+        np.logical_or.reduce(tracked_masks) if tracked_masks else np.zeros_like(fg_bool, dtype=bool)
+    )
+    residual = fg_bool & ~tracked_union
+    if int(residual.sum()) < 36:
+        return []
+    num_labels, labels, stats, centroids = cv2.connectedComponentsWithStats(
+        residual.astype(np.uint8), connectivity=8
+    )
+    out: list[tuple[np.ndarray, int, tuple[float, float]]] = []
+    for lbl in range(1, num_labels):
+        area = int(stats[lbl, cv2.CC_STAT_AREA])
+        is_large = area >= min_area_px or (area >= 36 and area >= min_fg_fraction * fg_total)
+        if not is_large:
+            continue
+        comp_mask = labels == lbl
+        # Filter 1-2 px border slivers around already-tracked objects.
+        if int(cv2.erode(comp_mask.astype(np.uint8), _KERNEL_3X3, iterations=1).sum()) < 16:
+            continue
+        out.append((comp_mask, area, (float(centroids[lbl][0]), float(centroids[lbl][1]))))
+    out.sort(key=lambda item: item[1], reverse=True)
+    return out
+
+
+def discover_residual_foreground(
+    fg_alphas: list[np.ndarray],
+    masks_per_frame: list[list[np.ndarray]],
+    *,
+    min_area_px: int = 120,
+    min_fg_fraction: float = 0.015,
+    max_new_instances: int = 3,
+) -> list[list[np.ndarray]]:
+    """Promote persistent unexplained foreground components into new instance tracks."""
+    n_frames = len(fg_alphas)
+    if n_frames == 0 or max_new_instances <= 0:
+        return []
+    height, width = fg_alphas[0].shape[:2]
+    max_link_dist = 0.25 * float(np.hypot(width, height))
+    tracks: list[dict[str, Any]] = []
+
+    for t in range(n_frames):
+        comps = _extract_residual_components(
+            fg_alphas[t], masks_per_frame[t], min_area_px, min_fg_fraction
+        )
+        if not comps:
+            continue
+        assigned: set[int] = set()
+        if tracks:
+            cost = np.zeros((len(tracks), len(comps)), dtype=float)
+            for ti, trk in enumerate(tracks):
+                tx, ty = trk["center"]
+                for ci, (_, _, (cx, cy)) in enumerate(comps):
+                    cost[ti, ci] = float(np.hypot(tx - cx, ty - cy))
+            rows, cols = linear_sum_assignment(cost)
+            for r, c in zip(rows, cols, strict=True):
+                if cost[r, c] <= max_link_dist:
+                    tracks[r]["frames"][t] = comps[c][0]
+                    tracks[r]["area_sum"] += comps[c][1]
+                    tracks[r]["center"] = comps[c][2]
+                    assigned.add(c)
+        for ci, (comp_mask, area, center) in enumerate(comps):
+            if ci not in assigned:
+                tracks.append({"frames": {t: comp_mask}, "area_sum": area, "center": center})
+
+    persistent = [
+        trk for trk in tracks if len(trk["frames"]) >= 2 or (n_frames - 1) in trk["frames"]
+    ]
+    persistent.sort(key=lambda trk: (len(trk["frames"]), trk["area_sum"]), reverse=True)
+
+    discovered: list[list[np.ndarray]] = []
+    for trk in persistent[:max_new_instances]:
+        per_frame = [
+            trk["frames"].get(t, np.zeros((height, width), dtype=bool)) for t in range(n_frames)
+        ]
+        discovered.append(per_frame)
+    return discovered
+
+
+def _mask_components(
+    mask: np.ndarray, min_px: int = _MIN_VISIBLE_AREA_PX
+) -> list[tuple[np.ndarray, int, tuple[float, float]]]:
+    m_bool = np.asarray(mask, dtype=bool)
+    if int(m_bool.sum()) < min_px:
+        return []
+    num_labels, labels, stats, centroids = cv2.connectedComponentsWithStats(
+        m_bool.astype(np.uint8), connectivity=8
+    )
+    comps: list[tuple[np.ndarray, int, tuple[float, float]]] = []
+    for lbl in range(1, num_labels):
+        area = int(stats[lbl, cv2.CC_STAT_AREA])
+        if area >= min_px:
+            comps.append(
+                (labels == lbl, area, (float(centroids[lbl][0]), float(centroids[lbl][1])))
+            )
+    comps.sort(key=lambda item: item[1], reverse=True)
+    return comps
+
+
+def _component_boundary_gap(mask_a: np.ndarray, mask_b: np.ndarray) -> float:
+    """Minimum Euclidean pixel distance between two disjoint binary masks."""
+    if not mask_a.any() or not mask_b.any():
+        return 0.0
+    dist_map = np.asarray(distance_transform_edt(~mask_a), dtype=np.float64)
+    return float(dist_map[mask_b].min())
+
+
+def _is_well_separated_two_cc(
+    comps: list[tuple[np.ndarray, int, tuple[float, float]]],
+    ref_area: float,
+    equiv_d: float,
+    min_area_ratio: float,
+    min_gap_ratio: float,
+) -> bool:
+    if len(comps) < 2:
+        return False
+    a0, a1 = comps[0][1], comps[1][1]
+    if a0 < min_area_ratio * ref_area or a1 < min_area_ratio * ref_area:
+        return False
+    (x0, y0), (x1, y1) = comps[0][2], comps[1][2]
+    centroid_gap = float(np.hypot(x0 - x1, y0 - y1))
+    if centroid_gap < min_gap_ratio * equiv_d:
+        return False
+    boundary_gap = _component_boundary_gap(comps[0][0], comps[1][0])
+    return boundary_gap >= max(4.0, 0.12 * equiv_d)
+
+
+def _assign_split_children(
+    instance_masks: list[np.ndarray],
+    comps_by_t: list[list[tuple[np.ndarray, int, tuple[float, float]]]],
+    split_pos: int,
+) -> tuple[list[np.ndarray], list[np.ndarray]]:
+    height, width = instance_masks[0].shape[:2]
+    primary: list[np.ndarray] = [
+        instance_masks[t].copy() if t < split_pos else np.zeros((height, width), dtype=bool)
+        for t in range(len(instance_masks))
+    ]
+    child: list[np.ndarray] = [
+        np.zeros((height, width), dtype=bool) for _ in range(len(instance_masks))
+    ]
+    prev_centers = [comps_by_t[split_pos][0][2], comps_by_t[split_pos][1][2]]
+    primary[split_pos] = comps_by_t[split_pos][0][0]
+    child[split_pos] = comps_by_t[split_pos][1][0]
+
+    for t in range(split_pos + 1, len(instance_masks)):
+        cands = comps_by_t[t][:2]
+        if not cands:
+            continue
+        cost = np.zeros((2, len(cands)), dtype=float)
+        for ri, (px, py) in enumerate(prev_centers):
+            for ci, (_, _, (cx, cy)) in enumerate(cands):
+                cost[ri, ci] = float(np.hypot(px - cx, py - cy))
+        rows, cols = linear_sum_assignment(cost)
+        for r, c in zip(rows, cols, strict=True):
+            if r == 0:
+                primary[t] = cands[c][0]
+            else:
+                child[t] = cands[c][0]
+            prev_centers[r] = cands[c][2]
+    return primary, child
+
+
+def detect_topological_split_for_instance(
+    instance_masks: list[np.ndarray],
+    frame_indices: list[int],
+    *,
+    min_area_ratio: float = 0.18,
+    min_gap_ratio: float = 0.35,
+    min_sustained_frames: int = 2,
+) -> tuple[int, list[np.ndarray], list[np.ndarray]] | None:
+    """Detect a sustained 1-CC -> 2-CC split without re-merging and split into parent/child."""
+    n_frames = len(instance_masks)
+    if n_frames < min_sustained_frames + 1:
+        return None
+    comps_by_t = [_mask_components(m) for m in instance_masks]
+    single_areas: list[int] = []
+    saw_prior_multi = False
+
+    for t in range(n_frames):
+        comps = comps_by_t[t]
+        if len(comps) == 1 or (len(comps) >= 2 and comps[1][1] < 0.10 * comps[0][1]):
+            single_areas.append(comps[0][1])
+            continue
+        if len(comps) < 2:
+            continue
+        if not single_areas or saw_prior_multi:
+            saw_prior_multi = True
+            continue
+        ref_area = float(np.median(single_areas))
+        equiv_d = 2.0 * float(np.sqrt(ref_area / np.pi))
+        if not _is_well_separated_two_cc(comps, ref_area, equiv_d, min_area_ratio, min_gap_ratio):
+            continue
+        sustained = 0
+        for k in range(t, n_frames):
+            if _is_well_separated_two_cc(
+                comps_by_t[k], ref_area, equiv_d, min_area_ratio, min_gap_ratio
+            ):
+                sustained += 1
+            else:
+                break
+        remerged = any(
+            len(comps_by_t[k]) == 1 and comps_by_t[k][0][1] >= 0.70 * ref_area
+            for k in range(t + 1, n_frames)
+        )
+        if sustained >= min_sustained_frames and not remerged:
+            primary, child = _assign_split_children(instance_masks, comps_by_t, t)
+            return frame_indices[t], primary, child
+    return None
+
+
+def detect_topological_splits(
+    instance_ids: list[str],
+    labels_by_instance: dict[str, str],
+    masks_per_frame: list[list[np.ndarray]],
+    frame_indices: list[int],
+) -> tuple[list[str], dict[str, str], list[list[np.ndarray]], dict[str, str], int | None]:
+    """Run strict 2-CC split detection across all instances and emit child split tracks."""
+    n_frames = len(masks_per_frame)
+    out_ids = list(instance_ids)
+    out_labels = dict(labels_by_instance)
+    out_masks = [list(frame_masks) for frame_masks in masks_per_frame]
+    split_parent: dict[str, str] = {}
+    earliest_split: int | None = None
+
+    for idx, parent_id in enumerate(list(instance_ids)):
+        inst_seq = [out_masks[t][idx] for t in range(n_frames)]
+        res = detect_topological_split_for_instance(inst_seq, frame_indices)
+        if res is None:
+            continue
+        split_frame, primary_masks, child_masks = res
+        for t in range(n_frames):
+            out_masks[t][idx] = primary_masks[t]
+            out_masks[t].append(child_masks[t])
+        child_id = f"{parent_id}_split_1"
+        out_ids.append(child_id)
+        out_labels[child_id] = f"{out_labels.get(parent_id, 'object')} part"
+        split_parent[child_id] = parent_id
+        earliest_split = split_frame if earliest_split is None else min(earliest_split, split_frame)
+
+    return out_ids, out_labels, out_masks, split_parent, earliest_split
+
+
+def _build_prompt_points(
+    idx: int,
+    boxes_px: list[tuple[float, float, float, float]],
+    fg_alpha: np.ndarray,
+) -> tuple[list[list[float]], list[int]]:
+    box = boxes_px[idx]
+    centers = [((b[0] + b[2]) * 0.5, (b[1] + b[3]) * 0.5) for b in boxes_px]
+    pos_pt = [centers[idx][0], centers[idx][1]]
+    xi0, yi0, xi1, yi1 = int(box[0]), int(box[1]), int(box[2]), int(box[3])
+    sub_fg = fg_alpha[yi0:yi1, xi0:xi1]
+    if sub_fg.any():
+        ys, xs = np.nonzero(sub_fg)
+        pos_pt = [float(xi0 + np.median(xs)), float(yi0 + np.median(ys))]
+    pts = [pos_pt]
+    pt_labels = [1]
+    for j, other_box in enumerate(boxes_px):
+        if j == idx:
+            continue
+        # Do not place negative repulsion points on heavily overlapping candidate boxes
+        # so ghost duplicates are preserved for pre-exclusive deduplication instead of split.
+        if _box_iou(box, other_box) >= 0.35 or _box_containment(box, other_box) >= 0.60:
+            continue
+        ox, oy = centers[j]
+        if not (box[0] <= ox <= box[2] and box[1] <= oy <= box[3]):
+            pts.append([ox, oy])
+            pt_labels.append(0)
+        else:
+            oxi0, oyi0, oxi1, oyi1 = (
+                int(other_box[0]),
+                int(other_box[1]),
+                int(other_box[2]),
+                int(other_box[3]),
+            )
+            osub = fg_alpha[oyi0:oyi1, oxi0:oxi1]
+            if osub.any():
+                oys, oxs = np.nonzero(osub)
+                pts.append([float(oxi0 + np.median(oxs)), float(oyi0 + np.median(oys))])
+                pt_labels.append(0)
+    return pts, pt_labels
 
 
 def _flow_magnitude(prev_rgb: np.ndarray, curr_rgb: np.ndarray) -> float:
@@ -200,8 +669,12 @@ class GroundedSam2Tracker:
     crop_out_dir: Path | None = None
     mask_out_dir: Path | None = None
     max_instances: int = 6
+    use_video_model: bool = True
     _sam2_model: Any = field(default=None, init=False, repr=False)
     _sam2_proc: Any = field(default=None, init=False, repr=False)
+    _sam2_video_model: Any = field(default=None, init=False, repr=False)
+    _sam2_video_proc: Any = field(default=None, init=False, repr=False)
+    _sam2_video_unavailable: bool = field(default=False, init=False, repr=False)
     _gdino_model: Any = field(default=None, init=False, repr=False)
     _gdino_proc: Any = field(default=None, init=False, repr=False)
 
@@ -228,6 +701,27 @@ class GroundedSam2Tracker:
             )
             self._sam2_model.eval()
         return self._sam2_model, self._sam2_proc
+
+    def _load_sam2_video(self) -> tuple[Any, Any] | None:
+        if not self.use_video_model or self._sam2_video_unavailable:
+            return None
+        if self._sam2_video_model is None:
+            try:
+                import torch
+                from transformers import Sam2VideoModel, Sam2VideoProcessor
+
+                dtype = torch.bfloat16 if self.device.startswith("cuda") else torch.float32
+                proc_cls = cast(Any, Sam2VideoProcessor)
+                model_cls = cast(Any, Sam2VideoModel)
+                self._sam2_video_proc = proc_cls.from_pretrained(self.sam2_model_id)
+                self._sam2_video_model = model_cls.from_pretrained(
+                    self.sam2_model_id, torch_dtype=dtype
+                ).to(self.device)
+                self._sam2_video_model.eval()
+            except (ImportError, AttributeError, OSError, RuntimeError, ValueError):
+                self._sam2_video_unavailable = True
+                return None
+        return self._sam2_video_model, self._sam2_video_proc
 
     def _load_gdino(self) -> tuple[Any, Any]:
         if self._gdino_model is None:
@@ -288,6 +782,7 @@ class GroundedSam2Tracker:
                     "label": label,
                     "sampled_pos": pick[pos],
                     "box_px": px_box,
+                    "confidence": float(item.get("confidence", 0.5)),
                 }
             )
         return discovered
@@ -320,6 +815,7 @@ class GroundedSam2Tracker:
         boxes = results["boxes"].detach().cpu().tolist()
         scores = results["scores"].detach().cpu().tolist()
         text_labels = results.get("text_labels", results.get("labels", []))
+        fg_total = max(1, int(fg_alpha.sum()))
         for raw_box, score, text_lbl in zip(boxes, scores, text_labels, strict=False):
             rx0, ry0, rx1, ry1 = raw_box
             box = _clamp_box((float(rx0), float(ry0), float(rx1), float(ry1)), width, height)
@@ -327,61 +823,29 @@ class GroundedSam2Tracker:
             box_fg = fg_alpha[yi0:yi1, xi0:xi1]
             if box_fg.size == 0 or float(box_fg.mean()) < 0.05:
                 continue
-            # Reject full-foreground union boxes that swallow multiple objects when we have >1 label.
-            fg_total = max(1, int(fg_alpha.sum()))
             if len(labels) >= 2 and float(box_fg.sum()) / fg_total > 0.92:
                 continue
             detections.append((str(text_lbl).strip() or labels[0], box, float(score)))
         detections.sort(key=lambda item: item[2], reverse=True)
         return detections
 
-    def _segment_with_sam2(
+    def _segment_scores_with_sam2(
         self,
         rgb_pil: Image.Image,
         boxes_px: list[tuple[float, float, float, float]],
         fg_alpha: np.ndarray,
     ) -> list[np.ndarray]:
-        """Segment each instance box with SAM 2.1 Large using sibling-negative point repulsion."""
+        """Segment each instance box with framewise SAM 2.1 Large, returning raw score maps."""
         import torch
 
         if not boxes_px:
             return []
         model, proc = self._load_sam2()
         height, width = fg_alpha.shape
-        centers = [((b[0] + b[2]) * 0.5, (b[1] + b[3]) * 0.5) for b in boxes_px]
         score_maps: list[np.ndarray] = []
 
         for idx, box in enumerate(boxes_px):
-            pos_pt = [centers[idx][0], centers[idx][1]]
-            # Pull positive point inside foreground alpha within box if center is empty.
-            xi0, yi0, xi1, yi1 = int(box[0]), int(box[1]), int(box[2]), int(box[3])
-            sub_fg = fg_alpha[yi0:yi1, xi0:xi1]
-            if sub_fg.any():
-                ys, xs = np.nonzero(sub_fg)
-                pos_pt = [float(xi0 + np.median(xs)), float(yi0 + np.median(ys))]
-            pts = [pos_pt]
-            pt_labels = [1]
-            for j, other_box in enumerate(boxes_px):
-                if j == idx:
-                    continue
-                ox, oy = centers[j]
-                if not (box[0] <= ox <= box[2] and box[1] <= oy <= box[3]):
-                    pts.append([ox, oy])
-                    pt_labels.append(0)
-                else:
-                    # Sibling center is inside our box; put negative point at sibling's farthest corner inside fg.
-                    oxi0, oyi0, oxi1, oyi1 = (
-                        int(other_box[0]),
-                        int(other_box[1]),
-                        int(other_box[2]),
-                        int(other_box[3]),
-                    )
-                    osub = fg_alpha[oyi0:oyi1, oxi0:oxi1]
-                    if osub.any():
-                        oys, oxs = np.nonzero(osub)
-                        pts.append([float(oxi0 + np.median(oxs)), float(oyi0 + np.median(oys))])
-                        pt_labels.append(0)
-
+            pts, pt_labels = _build_prompt_points(idx, boxes_px, fg_alpha)
             inputs = proc(
                 images=rgb_pil,
                 input_boxes=[[[box[0], box[1], box[2], box[3]]]],
@@ -402,9 +866,116 @@ class GroundedSam2Tracker:
             if logits.shape != (height, width):
                 logits = cv2.resize(logits, (width, height), interpolation=cv2.INTER_LINEAR)
             prob = 1.0 / (1.0 + np.exp(-np.clip(logits, -20.0, 20.0)))
-            score_maps.append(np.where(prob >= 0.45, prob, 0.0).astype(np.float32))
+            score_maps.append(np.where((prob >= 0.45) & fg_alpha, prob, 0.0).astype(np.float32))
+        return score_maps
 
-        return _resolve_exclusive_masks(score_maps, fg_alpha)
+    @staticmethod
+    def _video_output_to_score_map(
+        out: Any, proc: Any, fg_alpha: np.ndarray, width: int, height: int
+    ) -> np.ndarray:
+        obj_logits = getattr(out, "object_score_logits", None)
+        if (
+            obj_logits is not None
+            and float(obj_logits.detach().float().cpu().reshape(-1)[0]) < -2.0
+        ):
+            return np.zeros((height, width), dtype=np.float32)
+        pred_masks = getattr(out, "pred_masks", None)
+        if pred_masks is None:
+            return np.zeros((height, width), dtype=np.float32)
+        pm = pred_masks.detach().float().cpu()
+        if pm.ndim == 3:
+            pm = pm.unsqueeze(1)
+        up = proc.post_process_masks([pm], [(height, width)], binarize=False)[0]
+        logits = up[0, 0].float().numpy()
+        if logits.shape != (height, width):
+            logits = cv2.resize(logits, (width, height), interpolation=cv2.INTER_LINEAR)
+        prob = 1.0 / (1.0 + np.exp(-np.clip(logits, -20.0, 20.0)))
+        return np.where((prob >= 0.45) & fg_alpha, prob, 0.0).astype(np.float32)
+
+    def _propagate_scores_video(
+        self,
+        seeds: list[dict[str, Any]],
+        rgb_pils: list[Image.Image],
+        fg_alphas: list[np.ndarray],
+        width: int,
+        height: int,
+    ) -> list[list[np.ndarray]] | None:
+        """Bidirectional dense video propagation via native Sam2VideoModel."""
+        loaded = self._load_sam2_video()
+        if loaded is None:
+            return None
+        import torch
+
+        model, proc = loaded
+        n_frames = len(rgb_pils)
+        n_inst = len(seeds)
+        dtype = torch.bfloat16 if self.device.startswith("cuda") else torch.float32
+        try:
+            session = proc.init_video_session(
+                video=rgb_pils,
+                inference_device=self.device,
+                max_vision_features_cache_size=n_frames,
+                dtype=dtype,
+            )
+            scores: list[list[np.ndarray]] = [
+                [np.zeros((height, width), dtype=np.float32) for _ in range(n_inst)]
+                for _ in range(n_frames)
+            ]
+            for i, seed in enumerate(seeds):
+                cond_t = max(0, min(n_frames - 1, int(seed["sampled_pos"])))
+                session.reset_tracking_data()
+                sibling_boxes = [
+                    s["box_px"]
+                    for k, s in enumerate(seeds)
+                    if k == i or int(s["sampled_pos"]) == cond_t
+                ]
+                self_pos = next(
+                    pos
+                    for pos, k in enumerate(
+                        [
+                            k
+                            for k, s in enumerate(seeds)
+                            if k == i or int(s["sampled_pos"]) == cond_t
+                        ]
+                    )
+                    if k == i
+                )
+                pts, pt_labels = _build_prompt_points(self_pos, sibling_boxes, fg_alphas[cond_t])
+                box = seed["box_px"]
+                proc.add_inputs_to_inference_session(
+                    inference_session=session,
+                    frame_idx=cond_t,
+                    obj_ids=i + 1,
+                    input_boxes=[[[box[0], box[1], box[2], box[3]]]],
+                    input_points=[[pts]],
+                    input_labels=[[pt_labels]],
+                )
+                with torch.no_grad():
+                    cond_out = model(inference_session=session, frame_idx=cond_t)
+                    scores[cond_t][i] = self._video_output_to_score_map(
+                        cond_out, proc, fg_alphas[cond_t], width, height
+                    )
+                    if cond_t < n_frames - 1:
+                        for out in model.propagate_in_video_iterator(
+                            session, start_frame_idx=cond_t, reverse=False
+                        ):
+                            f_idx = int(out.frame_idx)
+                            if f_idx != cond_t:
+                                scores[f_idx][i] = self._video_output_to_score_map(
+                                    out, proc, fg_alphas[f_idx], width, height
+                                )
+                    if cond_t > 0:
+                        for out in model.propagate_in_video_iterator(
+                            session, start_frame_idx=cond_t, reverse=True
+                        ):
+                            f_idx = int(out.frame_idx)
+                            if f_idx != cond_t:
+                                scores[f_idx][i] = self._video_output_to_score_map(
+                                    out, proc, fg_alphas[f_idx], width, height
+                                )
+            return scores
+        except (AttributeError, RuntimeError, TypeError, ValueError):
+            return None
 
     def _refine_seeds(
         self,
@@ -417,6 +988,7 @@ class GroundedSam2Tracker:
             pos = int(seed["sampled_pos"])
             gdino_dets = self._detect_gdino(rgb_pils[pos], [seed["label"]], fg_alphas[pos])
             best_box = seed["box_px"]
+            conf = float(seed.get("confidence", 0.5))
             if gdino_dets:
                 scored = sorted(
                     gdino_dets,
@@ -425,12 +997,15 @@ class GroundedSam2Tracker:
                 )
                 if _box_iou(scored[0][1], seed["box_px"]) > 0.15 or scored[0][2] > 0.35:
                     best_box = scored[0][1]
+                    conf = max(conf, scored[0][2])
             if any(
                 _box_iou(best_box, prev["box_px"]) > 0.72 and pos == prev["sampled_pos"]
                 for prev in refined
             ):
                 continue
-            refined.append({"label": seed["label"], "sampled_pos": pos, "box_px": best_box})
+            refined.append(
+                {"label": seed["label"], "sampled_pos": pos, "box_px": best_box, "confidence": conf}
+            )
         return refined[: self.max_instances]
 
     @staticmethod
@@ -490,7 +1065,7 @@ class GroundedSam2Tracker:
                     prompt_boxes[t][i] = cur
         return prompt_boxes
 
-    def _propagate_masks(
+    def _propagate_scores_framewise(
         self,
         seeds: list[dict[str, Any]],
         rgb_pils: list[Image.Image],
@@ -498,7 +1073,7 @@ class GroundedSam2Tracker:
         width: int,
         height: int,
     ) -> list[list[np.ndarray]]:
-        """Propagate boxes bidirectionally from each seed's best frame, then segment with SAM 2.1."""
+        """Fallback frame-by-frame SAM 2.1 propagation returning raw per-instance score maps."""
         n_inst = len(seeds)
         n_frames = len(rgb_pils)
         seed_labels = [s["label"] for s in seeds]
@@ -509,8 +1084,9 @@ class GroundedSam2Tracker:
         prompt_boxes = self._build_bidirectional_boxes(seeds, dets_by_frame, width, height)
         anchor_t = int(np.median([int(s["sampled_pos"]) for s in seeds])) if seeds else 0
         order = list(range(anchor_t, n_frames)) + list(range(anchor_t - 1, -1, -1))
-        masks_per_frame: list[list[np.ndarray]] = [
-            [np.zeros((height, width), dtype=bool) for _ in range(n_inst)] for _ in range(n_frames)
+        scores_per_frame: list[list[np.ndarray]] = [
+            [np.zeros((height, width), dtype=np.float32) for _ in range(n_inst)]
+            for _ in range(n_frames)
         ]
         prev_masks_boxes = {i: seeds[i]["box_px"] for i in range(n_inst)}
         for t in order:
@@ -532,16 +1108,34 @@ class GroundedSam2Tracker:
             ]
             if not active_ids:
                 continue
-            seg_active = self._segment_with_sam2(
+            seg_scores = self._segment_scores_with_sam2(
                 rgb_pils[t], [frame_boxes[i] for i in active_ids], fg
             )
             for idx_pos, i in enumerate(active_ids):
-                m = seg_active[idx_pos]
-                masks_per_frame[t][i] = m
-                mbox = _mask_to_box(m)
+                score_map = seg_scores[idx_pos]
+                scores_per_frame[t][i] = score_map
+                mbox = _mask_to_box(score_map > 0.0)
                 if mbox is not None:
                     prev_masks_boxes[i] = _expand_box(mbox, width, height, ratio=0.06)
-        return masks_per_frame
+        return scores_per_frame
+
+    def _propagate_masks(
+        self,
+        seeds: list[dict[str, Any]],
+        rgb_pils: list[Image.Image],
+        fg_alphas: list[np.ndarray],
+        width: int,
+        height: int,
+    ) -> tuple[list[dict[str, Any]], list[list[np.ndarray]]]:
+        """Propagate raw scores (video preferred, framewise fallback), deduplicate, then assign."""
+        raw_scores = self._propagate_scores_video(seeds, rgb_pils, fg_alphas, width, height)
+        if raw_scores is None:
+            raw_scores = self._propagate_scores_framewise(seeds, rgb_pils, fg_alphas, width, height)
+        dedup_seeds, dedup_scores = deduplicate_ghost_tracks(seeds, raw_scores)
+        masks_per_frame = [
+            _resolve_exclusive_masks(dedup_scores[t], fg_alphas[t]) for t in range(len(rgb_pils))
+        ]
+        return dedup_seeds, masks_per_frame
 
     def _compute_motion_stats(
         self,
@@ -551,10 +1145,9 @@ class GroundedSam2Tracker:
         centroids_by_inst: dict[str, list[tuple[float, float]]],
         areas_by_inst: dict[str, list[float]],
         diag_px: float,
-    ) -> tuple[list[float], list[float], int | None, int | None, list[tuple[str, str]]]:
+    ) -> tuple[list[float], list[float], int | None, list[tuple[str, str]]]:
         mean_flow: list[float] = []
         proximities: list[float] = []
-        active_counts: list[int] = []
         total_areas: list[float] = []
         prev_rgb: np.ndarray | None = None
         for t, frame_idx in enumerate(indices):
@@ -562,9 +1155,10 @@ class GroundedSam2Tracker:
             mean_flow.append(0.0 if prev_rgb is None else _flow_magnitude(prev_rgb, rgb))
             prev_rgb = rgb
             vis_centers = [
-                centroids_by_inst[eid][t] for eid in instance_ids if areas_by_inst[eid][t] > 25.0
+                centroids_by_inst[eid][t]
+                for eid in instance_ids
+                if areas_by_inst[eid][t] >= _MIN_VISIBLE_AREA_PX
             ]
-            active_counts.append(len(vis_centers))
             total_areas.append(sum(areas_by_inst[eid][t] for eid in instance_ids))
             if len(vis_centers) >= 2:
                 proximities.append(
@@ -582,14 +1176,6 @@ class GroundedSam2Tracker:
             else:
                 proximities.append(diag_px)
 
-        split_frame = next(
-            (
-                indices[k]
-                for k in range(1, len(active_counts))
-                if active_counts[k] > max(active_counts[:k]) and active_counts[k] >= 2
-            ),
-            None,
-        )
         comp_peak: int | None = None
         if total_areas and max(total_areas) > 0:
             min_idx = int(np.argmin(total_areas))
@@ -603,7 +1189,7 @@ class GroundedSam2Tracker:
                 other = next((oid for oid in instance_ids if oid != eid), None)
                 if other is not None:
                     occ_pairs.append((other, eid))
-        return mean_flow, proximities, split_frame, comp_peak, occ_pairs
+        return mean_flow, proximities, comp_peak, occ_pairs
 
     @staticmethod
     def _load_sampled_frames(
@@ -621,6 +1207,93 @@ class GroundedSam2Tracker:
             bg.paste(Image.fromarray(rgba, mode="RGBA"), mask=Image.fromarray(rgba[..., 3]))
             rgb_pils.append(bg)
         return rgba_frames, rgb_pils, fg_alphas
+
+    def _export_masks_and_stats(
+        self,
+        instance_ids: list[str],
+        indices: list[int],
+        masks_per_frame: list[list[np.ndarray]],
+        width: int,
+        height: int,
+    ) -> tuple[
+        dict[str, list[tuple[float, float]]],
+        dict[str, list[float]],
+        dict[str, dict[int, Path]],
+        dict[str, int],
+    ]:
+        centroids: dict[str, list[tuple[float, float]]] = {eid: [] for eid in instance_ids}
+        areas: dict[str, list[float]] = {eid: [] for eid in instance_ids}
+        mask_paths: dict[str, dict[int, Path]] = {eid: {} for eid in instance_ids}
+        first_visible: dict[str, int] = {}
+
+        for t, frame_idx in enumerate(indices):
+            for i, eid in enumerate(instance_ids):
+                m = np.asarray(masks_per_frame[t][i], dtype=bool)
+                area = float(m.sum())
+                if area < _MIN_VISIBLE_AREA_PX:
+                    m = np.zeros((height, width), dtype=bool)
+                    masks_per_frame[t][i] = m
+                    area = 0.0
+                areas[eid].append(area)
+                if area >= _MIN_VISIBLE_AREA_PX:
+                    if eid not in first_visible:
+                        first_visible[eid] = frame_idx
+                    ys, xs = np.nonzero(m)
+                    centroids[eid].append((float(xs.mean()), float(ys.mean())))
+                else:
+                    prev = centroids[eid][-1] if centroids[eid] else (width * 0.5, height * 0.5)
+                    centroids[eid].append(prev)
+                if self.mask_out_dir is not None:
+                    self.mask_out_dir.mkdir(parents=True, exist_ok=True)
+                    mpath = self.mask_out_dir / f"{eid}_{frame_idx:05d}.png"
+                    Image.fromarray((m.astype(np.uint8) * 255), mode="L").save(mpath)
+                    mask_paths[eid][frame_idx] = mpath
+        return centroids, areas, mask_paths, first_visible
+
+    def _export_clean_crops(
+        self,
+        instance_ids: list[str],
+        indices: list[int],
+        rgba_frames: list[np.ndarray],
+        masks_per_frame: list[list[np.ndarray]],
+    ) -> tuple[dict[str, int], dict[str, float], dict[str, Path], dict[str, list[Path]]]:
+        n_frames = len(indices)
+        height, width = rgba_frames[0].shape[:2]
+        best_frame_by_inst: dict[str, int] = {}
+        occ_ratio_by_inst: dict[str, float] = {}
+        cropped_rgba_paths: dict[str, Path] = {}
+        multi_crop_paths: dict[str, list[Path]] = {}
+
+        for i, eid in enumerate(instance_ids):
+            inst_masks = [masks_per_frame[t][i] for t in range(n_frames)]
+            other_masks: list[np.ndarray] = []
+            for t in range(n_frames):
+                others = [masks_per_frame[t][j] for j in range(len(instance_ids)) if j != i]
+                other_masks.append(
+                    np.logical_or.reduce(others)
+                    if others
+                    else np.zeros((height, width), dtype=bool)
+                )
+            best_t, best_occ, top_positions = select_best_crop_frame(
+                inst_masks, other_masks, top_k=3
+            )
+            best_frame_by_inst[eid] = indices[best_t]
+            occ_ratio_by_inst[eid] = best_occ
+            if self.crop_out_dir is not None and top_positions:
+                saved_paths: list[Path] = []
+                for rank, pos in enumerate(top_positions):
+                    crop_mask = trim_shared_border(inst_masks[pos], other_masks[pos], trim_px=2)
+                    cpath = (
+                        self.crop_out_dir / f"{eid}_crop.png"
+                        if rank == 0
+                        else self.crop_out_dir / f"{eid}_crop_f{indices[pos]:05d}.png"
+                    )
+                    saved = _save_isolated_crop(rgba_frames[pos], crop_mask, cpath)
+                    if rank == 0:
+                        cropped_rgba_paths[eid] = saved
+                    saved_paths.append(saved)
+                multi_crop_paths[eid] = saved_paths
+        return best_frame_by_inst, occ_ratio_by_inst, cropped_rgba_paths, multi_crop_paths
 
     def track(
         self, case: MvoikCase, *, cutoff_frame: int | None = None, max_frames: int = 12
@@ -641,49 +1314,41 @@ class GroundedSam2Tracker:
         seeds = self._discover_objects_vlm(sampled_paths, width, height)
         if not seeds:
             fg_box = _mask_to_box(fg_alphas[0]) or (0.0, 0.0, float(width), float(height))
-            seeds = [{"label": "object", "sampled_pos": 0, "box_px": fg_box}]
+            seeds = [{"label": "object", "sampled_pos": 0, "box_px": fg_box, "confidence": 0.5}]
         seeds = self._refine_seeds(seeds, rgb_pils, fg_alphas)
+
+        seeds, masks_per_frame = self._propagate_masks(seeds, rgb_pils, fg_alphas, width, height)
+        residual_tracks = discover_residual_foreground(
+            fg_alphas,
+            masks_per_frame,
+            max_new_instances=max(0, self.max_instances - len(seeds)),
+        )
+        for res_seq in residual_tracks:
+            seeds.append({"label": "discovered_object", "sampled_pos": 0, "confidence": 0.5})
+            for t in range(len(indices)):
+                masks_per_frame[t].append(res_seq[t])
 
         instance_ids = [f"entity_{i}" for i in range(len(seeds))]
         labels_by_instance = {instance_ids[i]: seeds[i]["label"] for i in range(len(seeds))}
-        masks_per_frame = self._propagate_masks(seeds, rgb_pils, fg_alphas, width, height)
+        (
+            instance_ids,
+            labels_by_instance,
+            masks_per_frame,
+            split_parent_by_inst,
+            split_frame,
+        ) = detect_topological_splits(instance_ids, labels_by_instance, masks_per_frame, indices)
 
-        centroids_by_inst: dict[str, list[tuple[float, float]]] = {eid: [] for eid in instance_ids}
-        areas_by_inst: dict[str, list[float]] = {eid: [] for eid in instance_ids}
-        mask_paths_by_inst: dict[str, dict[int, Path]] = {eid: {} for eid in instance_ids}
-        for t, frame_idx in enumerate(indices):
-            for i, eid in enumerate(instance_ids):
-                m = masks_per_frame[t][i]
-                area = float(m.sum())
-                areas_by_inst[eid].append(area)
-                if area > 0:
-                    ys, xs = np.nonzero(m)
-                    centroids_by_inst[eid].append((float(xs.mean()), float(ys.mean())))
-                else:
-                    prev = (
-                        centroids_by_inst[eid][-1]
-                        if centroids_by_inst[eid]
-                        else (width * 0.5, height * 0.5)
-                    )
-                    centroids_by_inst[eid].append(prev)
-                if self.mask_out_dir is not None:
-                    self.mask_out_dir.mkdir(parents=True, exist_ok=True)
-                    mpath = self.mask_out_dir / f"{eid}_{frame_idx:05d}.png"
-                    Image.fromarray((m.astype(np.uint8) * 255), mode="L").save(mpath)
-                    mask_paths_by_inst[eid][frame_idx] = mpath
+        centroids_by_inst, areas_by_inst, mask_paths_by_inst, first_vis_by_inst = (
+            self._export_masks_and_stats(instance_ids, indices, masks_per_frame, width, height)
+        )
+        best_frame_by_inst, occ_ratio_by_inst, cropped_rgba_paths, multi_crop_paths = (
+            self._export_clean_crops(instance_ids, indices, rgba_frames, masks_per_frame)
+        )
+        for eid in instance_ids:
+            if eid not in first_vis_by_inst:
+                first_vis_by_inst[eid] = best_frame_by_inst[eid]
 
-        best_frame_by_inst: dict[str, int] = {}
-        cropped_rgba_paths: dict[str, Path] = {}
-        for i, eid in enumerate(instance_ids):
-            best_t = int(np.argmax(areas_by_inst[eid]))
-            best_frame_by_inst[eid] = indices[best_t]
-            if self.crop_out_dir is not None:
-                cpath = self.crop_out_dir / f"{eid}_crop.png"
-                cropped_rgba_paths[eid] = _save_isolated_crop(
-                    rgba_frames[best_t], masks_per_frame[best_t][i], cpath
-                )
-
-        mean_flow, proximities, split_frame, comp_peak, occ_pairs = self._compute_motion_stats(
+        mean_flow, proximities, comp_peak, occ_pairs = self._compute_motion_stats(
             visible,
             indices,
             instance_ids,
@@ -696,7 +1361,8 @@ class GroundedSam2Tracker:
             frame_indices=indices,
             instance_ids=instance_ids,
             visibility_by_instance={
-                eid: [float(a > 25.0) for a in areas_by_inst[eid]] for eid in instance_ids
+                eid: [float(a >= _MIN_VISIBLE_AREA_PX) for a in areas_by_inst[eid]]
+                for eid in instance_ids
             },
             area_ratio_by_instance={
                 eid: [a / max(1.0, max(areas_by_inst[eid])) for a in areas_by_inst[eid]]
@@ -712,5 +1378,9 @@ class GroundedSam2Tracker:
             labels_by_instance=labels_by_instance,
             mask_paths_by_instance=mask_paths_by_inst,
             best_frame_by_instance=best_frame_by_inst,
+            first_visible_frame_by_instance=first_vis_by_inst,
+            split_parent_by_instance=split_parent_by_inst,
+            crop_occlusion_ratio_by_instance=occ_ratio_by_inst,
+            multi_crop_paths_by_instance=multi_crop_paths,
             tracker_id=self.capability.plugin_id,
         )
