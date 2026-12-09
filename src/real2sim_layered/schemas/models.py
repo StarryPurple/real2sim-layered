@@ -34,9 +34,43 @@ class MvoikCase(BaseModel):
     eval_gt_dir: Path
     input_frames: list[Path]
     eval_views: dict[str, list[Path]]
+    gt_ply_frames: list[Path] = Field(default_factory=list)
+    fps: float = Field(default=10.0, gt=0.0)
     num_frames: int = Field(ge=1)
     width: int = Field(ge=1)
     height: int = Field(ge=1)
+
+
+class ObservationScope(BaseModel):
+    """Leak-free inference-only view exposing whitelisted visible frames without GT paths."""
+
+    case_token: str
+    visible_frame_paths: list[Path] = Field(min_length=1)
+    visible_frame_count: int = Field(ge=1)
+    fps: float = Field(default=10.0, gt=0.0)
+    prefix_sha256: str = ""
+    width: int = Field(ge=1)
+    height: int = Field(ge=1)
+
+
+class EvaluationBundle(BaseModel):
+    """Post-inference evaluation ground truth strictly separated from ObservationScope."""
+
+    case_id: str
+    regime: PhysicalRegime
+    eval_views: dict[str, list[Path]] = Field(default_factory=dict)
+    gt_ply_frames: list[Path] = Field(default_factory=list)
+
+
+class Geometry3DMetrics(BaseModel):
+    """Viewpoint-independent 3D geometry accuracy metrics against GT point clouds."""
+
+    chamfer_l2_norm: float = Field(ge=0.0)
+    fscore_5pct: float = Field(ge=0.0, le=1.0)
+    fscore_10pct: float = Field(ge=0.0, le=1.0)
+    dynamic_centroid_drift_norm: float = Field(default=0.0, ge=0.0)
+    frame0_align_chamfer: float = Field(default=0.0, ge=0.0)
+    num_frames: int = Field(ge=1)
 
 
 class ProbeCaseSpec(BaseModel):
@@ -85,6 +119,8 @@ class ViewVisualMetrics(BaseModel):
     masked_psnr_db: float
     masked_mae: float = Field(ge=0.0)
     patch_cosine_sim: float = Field(ge=-1.0, le=1.0)
+    masked_ssim: float | None = Field(default=None, ge=-1.0, le=1.0)
+    masked_lpips: float | None = Field(default=None, ge=0.0)
 
 
 class VisualMetrics(BaseModel):
@@ -94,6 +130,8 @@ class VisualMetrics(BaseModel):
     mean_masked_psnr_db: float
     mean_masked_mae: float = Field(ge=0.0)
     mean_patch_cosine_sim: float = Field(ge=-1.0, le=1.0)
+    mean_masked_ssim: float | None = Field(default=None, ge=-1.0, le=1.0)
+    mean_masked_lpips: float | None = Field(default=None, ge=0.0)
     per_view: list[ViewVisualMetrics] = Field(default_factory=list)
 
 
@@ -115,6 +153,10 @@ class InstanceTrackBundle(BaseModel):
     labels_by_instance: dict[str, str] = Field(default_factory=dict)
     mask_paths_by_instance: dict[str, dict[int, Path]] = Field(default_factory=dict)
     best_frame_by_instance: dict[str, int] = Field(default_factory=dict)
+    first_visible_frame_by_instance: dict[str, int] = Field(default_factory=dict)
+    split_parent_by_instance: dict[str, str] = Field(default_factory=dict)
+    crop_occlusion_ratio_by_instance: dict[str, float] = Field(default_factory=dict)
+    multi_crop_paths_by_instance: dict[str, list[Path]] = Field(default_factory=dict)
     tracker_id: str = "unspecified"
 
 
@@ -125,17 +167,22 @@ class CameraDepthBundle(BaseModel):
     metric_scale: bool = True
     floor_z_m: float = 0.0
     floor_normal: Vec3 = (0.0, 0.0, 1.0)
+    floor_confidence: float = Field(default=0.0, ge=0.0, le=1.0)
     camera: CameraSpec = Field(
         default_factory=lambda: CameraSpec(name="input", position=(0.0, -1.2, 0.55))
     )
     depth_stats_m: dict[str, tuple[float, float]] = Field(default_factory=dict)
     positions_3d_by_instance: dict[str, list[tuple[int, Vec3]]] = Field(default_factory=dict)
+    orientations_3d_by_instance: dict[str, list[tuple[int, QuatWxyz]]] = Field(default_factory=dict)
+    pose_confidence_by_instance: dict[str, list[tuple[int, float]]] = Field(default_factory=dict)
     sizes_3d_by_instance: dict[str, Vec3] = Field(default_factory=dict)
     pointcloud_paths_by_instance: dict[str, Path] = Field(default_factory=dict)
+    depth_map_paths_by_frame: dict[int, Path] = Field(default_factory=dict)
+    normal_map_paths_by_frame: dict[int, Path] = Field(default_factory=dict)
 
 
 class LiftedAssetRecord(BaseModel):
-    """One 3D asset lifted for an entity (optionally carrying scene-aligned pose and parts)."""
+    """One 3D asset lifted for an entity in canonical local coordinates."""
 
     entity_id: str
     mesh_path: Path | None = None
@@ -144,6 +191,9 @@ class LiftedAssetRecord(BaseModel):
     mean_rgba: RgbaColor = (0.45, 0.55, 0.65, 1.0)
     primitive_fallback: PrimitiveKind = "box"
     size_m: Vec3 = (0.08, 0.08, 0.08)
+    front_surface_offset_m: float = 0.0
+    mesh_is_watertight: bool = True
+    canonical_axes_tag: str = "z_up_canonical"
     scene_position: Vec3 | None = None
     scene_quat_wxyz: QuatWxyz | None = None
     pre_segmented_part_paths: dict[str, Path] = Field(default_factory=dict)

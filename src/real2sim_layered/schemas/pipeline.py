@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from dataclasses import dataclass, field
 from enum import StrEnum
 from pathlib import Path
 from typing import Any, Literal, Protocol
@@ -11,6 +12,7 @@ from pydantic import BaseModel, Field
 
 from real2sim_layered.schemas.ir import (
     IR_SCHEMA_VERSION,
+    RUNTIME_CONTRACT_VERSION,
     ConstitutiveKind,
     FactorizedSceneIR,
     HandoverState,
@@ -24,6 +26,8 @@ from real2sim_layered.schemas.models import (
     LiftedAssetBundle,
     MultiGranularityPartGraph,
     MvoikCase,
+    QuatWxyz,
+    Vec3,
 )
 
 
@@ -36,11 +40,13 @@ class SlotCapabilitySpec(BaseModel):
         "depth_camera",
         "asset_lifter",
         "part_decomposer",
+        "pose_tracker",
         "reasoner",
         "visual_renderer",
     ]
     provides_instance_id: bool = False
     provides_scene_pose: bool = False
+    provides_6dof_pose: bool = False
     provides_parts: bool = False
     handles_occlusion: bool = False
     metric_scale: bool = False
@@ -58,7 +64,13 @@ class BackendCapabilitySpec(BaseModel):
     supports_runtime_constraint_toggle: bool = True
     supports_contact_exclusion: bool = True
     supports_state_injection: bool = True
+    supports_distance_query_rigid: bool = True
+    supports_distance_query_continuum: bool = False
+    supports_continuum_state_injection: bool = False
+    supports_dynamic_events: bool = False
     supports_offscreen_render: bool = False
+    supports_shadow_pass: bool = False
+    supports_debug_passes: bool = False
     differentiable: bool = False
 
     def missing_for(
@@ -104,11 +116,72 @@ class PipelineProfile(BaseModel):
     depth_camera: str | None = None
     asset_lifter: str
     part_decomposer: str
+    pose_tracker: str = "identity"
     reasoner: ReasonerProfile
     physics_backend: str = Field(min_length=1)
     visual_renderer: str
     allow_plugin_shift: bool = False
     on_unsupported_capability: Literal["fail_closed", "abstain_ood"] = "abstain_ood"
+
+
+class TimeInterval(BaseModel):
+    """Closed physical time interval [start_s, end_s] for pure read-only diagnostics."""
+
+    start_s: float = Field(default=0.0, ge=0.0)
+    end_s: float = Field(default=0.0, ge=0.0)
+
+
+class AdvanceResult(BaseModel):
+    """Outcome of advancing a physics session to a target physical timestamp."""
+
+    requested_time_s: float = Field(ge=0.0)
+    reached_time_s: float = Field(ge=0.0)
+    steps_taken: int = Field(default=0, ge=0)
+    stable: bool = True
+
+
+class DistanceStatus(StrEnum):
+    """Explicit fidelity classification for backend signed-distance queries."""
+
+    EXACT = "exact"
+    BOUNDED = "bounded"
+    UNSUPPORTED = "unsupported"
+
+
+class DistanceQuery(BaseModel):
+    """Engine-agnostic signed-distance probe between two mechanical parts."""
+
+    part_a: str
+    part_b: str
+    time_s: float = Field(default=0.0, ge=0.0)
+    candidate_pos_a: Vec3 | None = None
+    candidate_quat_a: QuatWxyz | None = None
+
+
+class DistanceResult(BaseModel):
+    """Structured signed-distance result (never uses inf to masquerade missing geometry)."""
+
+    status: DistanceStatus
+    distance_m: float | None = None
+    tolerance_m: float = Field(default=0.0, ge=0.0)
+    note: str = ""
+
+
+class BackendArtifact(BaseModel):
+    """Engine-agnostic serialized backend artifact replacing hardcoded MJCF paths."""
+
+    name: str
+    media_type: str = "text/plain"
+    content: str
+    runtime_contract_version: int = Field(default=RUNTIME_CONTRACT_VERSION, ge=1)
+
+
+@dataclass(frozen=True)
+class RenderPassBundle:
+    """Separated foreground RGBA and physical shadow transmittance passes per view."""
+
+    foreground_rgba: dict[str, list[np.ndarray]] = field(default_factory=dict)
+    shadow_transmittance: dict[str, list[np.ndarray]] = field(default_factory=dict)
 
 
 class PreflightOutcome(StrEnum):
@@ -170,6 +243,23 @@ class PartDecomposerProtocol(Protocol):
     def decompose(self, assets: LiftedAssetBundle) -> MultiGranularityPartGraph: ...
 
 
+class PoseTrackerProtocol(Protocol):
+    """Engine-agnostic Stage 2.5 6-DoF pose estimation & tracking plugin."""
+
+    @property
+    def capability(self) -> SlotCapabilitySpec: ...
+
+    def track_poses(
+        self,
+        case: MvoikCase,
+        tracks: InstanceTrackBundle,
+        depth: CameraDepthBundle,
+        assets: LiftedAssetBundle,
+        *,
+        cutoff_frame: int | None = None,
+    ) -> CameraDepthBundle: ...
+
+
 class FactorizedReasonerProtocol(Protocol):
     @property
     def capability(self) -> SlotCapabilitySpec: ...
@@ -198,6 +288,11 @@ class PhysicsSessionProtocol(Protocol):
     @property
     def backend_id(self) -> str: ...
 
+    @property
+    def time_s(self) -> float: ...
+
+    def advance_to(self, time_s: float) -> AdvanceResult: ...
+
     def step(self, num_steps: int = 1) -> None: ...
 
     def snapshot(self) -> Any: ...
@@ -210,9 +305,13 @@ class PhysicsSessionProtocol(Protocol):
 
     def pair_signed_distance(self, part_a: str, part_b: str) -> float: ...
 
+    def probe_distance(self, query: DistanceQuery) -> DistanceResult: ...
+
     def inject_state(self, state: HandoverState) -> None: ...
 
     def read_diagnostics(self, num_steps: int) -> PhysicsDiagnostics: ...
+
+    def export_artifacts(self) -> tuple[BackendArtifact, ...]: ...
 
     def render_views(
         self, cameras: list[CameraSpec], frame_indices: list[int]

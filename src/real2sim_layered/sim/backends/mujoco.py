@@ -4,13 +4,11 @@ from __future__ import annotations
 
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
-from itertools import pairwise
 from typing import Any, cast
 from xml.etree import ElementTree as ET
 
 import mujoco
 import numpy as np
-from scipy.interpolate import PchipInterpolator
 from scipy.spatial.transform import Rotation
 
 from real2sim_layered.schemas.ir import (
@@ -23,12 +21,18 @@ from real2sim_layered.schemas.ir import (
     InterfaceKind,
     MechanicsConstraintKind,
     MechanicsConstraintSpec,
-    ObservabilityKind,
     PartSpec,
     PhysicsDiagnostics,
 )
 from real2sim_layered.schemas.models import CameraSpec
-from real2sim_layered.schemas.pipeline import BackendCapabilitySpec
+from real2sim_layered.schemas.pipeline import (
+    AdvanceResult,
+    BackendArtifact,
+    BackendCapabilitySpec,
+    DistanceQuery,
+    DistanceResult,
+    DistanceStatus,
+)
 from real2sim_layered.sim._mujoco import (
     ScopedContactFilter,
     body_name_id,
@@ -40,9 +44,17 @@ from real2sim_layered.sim._mujoco import (
     restore_mj_state,
     snapshot_mj_state,
 )
+from real2sim_layered.sim.backends._mujoco_render import (
+    render_debug_orthogonal_views as _render_debug_orthogonal_views,
+)
+from real2sim_layered.sim.backends._mujoco_render import (
+    render_views as _render_views,
+)
+from real2sim_layered.sim.backends._mujoco_skinning import FlexVisualSyncer
 from real2sim_layered.sim.cavity import build_hollow_container_boxes
 from real2sim_layered.sim.diagnostics import evaluate_mujoco_rollout
 from real2sim_layered.sim.registry import CapabilityMismatchError
+from real2sim_layered.sim.trajectory import interpolate_entity_pose
 
 _mj = cast(Any, mujoco)
 _WELDS = frozenset(
@@ -263,6 +275,7 @@ def _continuum(part: PartSpec) -> tuple[ContinuumPartSpec, tuple[int, ...]]:
 
 def _add_flex(parent: ET.Element, part: PartSpec, pose: dict[str, str], attached: bool) -> None:
     spec, counts = _continuum(part)
+    extra_attrs = {"group": "3"} if part.mesh_path is not None else {}
     flex = ET.SubElement(
         parent,
         "flexcomp",
@@ -275,6 +288,7 @@ def _add_flex(parent: ET.Element, part: PartSpec, pose: dict[str, str], attached
         mass=str(part.mass_kg),
         radius=str(spec.radius_m),
         rgba=_numbers(part.rgba),
+        **extra_attrs,
         **pose,
     )
     ET.SubElement(flex, "contact", selfcollide="none")
@@ -353,6 +367,11 @@ class _SceneLowering:
         pose = _relative_pose(_pose(entity, part), parent_pose)
         if part.constitutive != ConstitutiveKind.RIGID and not entity.is_kinematic_carrier:
             _add_flex(parent, part, pose, relation is not None)
+            if part.mesh_path is not None:
+                vis_body = ET.SubElement(
+                    parent, "body", {}, name=f"{part.part_id}__flexvis", **pose
+                )
+                _visual_mesh_geom(vis_body, part, self.asset, visual_only=True)
             self.bodies[part_id] = parent
         else:
             body = ET.SubElement(parent, "body", {}, name=part_id, **pose)
@@ -438,7 +457,10 @@ class MuJoCoBackend:
                     MechanicsConstraintKind.HOLLOW_SHELL_COLLIDER,
                 }
             ),
+            supports_distance_query_rigid=True,
+            supports_distance_query_continuum=False,
             supports_offscreen_render=True,
+            supports_debug_passes=True,
         )
 
     def compile(self, ir: FactorizedSceneIR) -> MuJoCoSession:
@@ -461,71 +483,9 @@ class _Snapshot:
     manual_constraints: frozenset[str] = frozenset()
 
 
-_ACTIVATION_RGBA: dict[ActivationMode, tuple[float, float, float, float]] = {
-    ActivationMode.L3_AUTONOMOUS: (0.00, 0.62, 0.45, 1.0),
-    ActivationMode.L2_BRIDGE: (0.34, 0.71, 0.91, 1.0),
-    ActivationMode.L1_DRIVEN: (0.90, 0.62, 0.00, 1.0),
-    ActivationMode.L0_OOD: (0.84, 0.37, 0.00, 1.0),
-    ActivationMode.L0_LOW_GAIN: (0.84, 0.37, 0.00, 1.0),
-    ActivationMode.L0_INFEASIBLE: (0.65, 0.22, 0.22, 1.0),
-}
-
-_CONSTITUTIVE_RGBA: dict[ConstitutiveKind, tuple[float, float, float, float]] = {
-    ConstitutiveKind.RIGID: (0.00, 0.45, 0.70, 1.0),
-    ConstitutiveKind.ELASTIC_SOLID: (0.80, 0.47, 0.65, 1.0),
-    ConstitutiveKind.FLEXIBLE_1D_2D: (0.94, 0.89, 0.26, 1.0),
-    ConstitutiveKind.PLASTIC_OR_FRACTURE: (0.84, 0.37, 0.00, 1.0),
-    ConstitutiveKind.FLUID_OR_MULTIPHYSICS: (0.45, 0.45, 0.45, 1.0),
-}
-
-_INTERFACE_RGBA: dict[InterfaceKind, tuple[float, float, float, float]] = {
-    InterfaceKind.HOLLOW_CAVITY: (0.00, 0.72, 0.85, 0.40),
-    InterfaceKind.CONVEX_HULL: (0.18, 0.65, 0.58, 1.0),
-    InterfaceKind.BOUNDARY_ATTACHMENT: (0.95, 0.76, 0.12, 1.0),
-    InterfaceKind.FRICTION_SUPPORT: (0.50, 0.56, 0.68, 1.0),
-}
-
-
-def _interpolate_entity_pose(
-    entity: EntitySpec, frame_f: float
-) -> tuple[np.ndarray, Rotation] | None:
-    if not entity.keyframes:
-        return None
-    # Deduplicate frame indices while preserving sorted order for monotonic PCHIP interpolation.
-    by_frame = {key.frame_idx: key for key in entity.keyframes}
-    ordered = [by_frame[idx] for idx in sorted(by_frame)]
-    if len(ordered) == 1 or frame_f <= ordered[0].frame_idx:
-        k0 = ordered[0]
-        return np.asarray(k0.position, dtype=float), Rotation.from_quat(
-            k0.quat_wxyz, scalar_first=True
-        )
-    if frame_f >= ordered[-1].frame_idx:
-        k1 = ordered[-1]
-        return np.asarray(k1.position, dtype=float), Rotation.from_quat(
-            k1.quat_wxyz, scalar_first=True
-        )
-    pos: np.ndarray | None = None
-    if len(ordered) >= 3:
-        xs = np.asarray([float(key.frame_idx) for key in ordered], dtype=float)
-        ys = np.asarray([key.position for key in ordered], dtype=float)
-        pos = np.asarray(PchipInterpolator(xs, ys, axis=0)(frame_f), dtype=float)
-    for left, right in pairwise(ordered):
-        if left.frame_idx <= frame_f <= right.frame_idx:
-            span = max(1e-9, float(right.frame_idx - left.frame_idx))
-            alpha = (frame_f - left.frame_idx) / span
-            if pos is None:
-                pos = (1.0 - alpha) * np.asarray(left.position, dtype=float) + alpha * np.asarray(
-                    right.position, dtype=float
-                )
-            q_left = np.asarray(left.quat_wxyz, dtype=float)
-            q_right = np.asarray(right.quat_wxyz, dtype=float)
-            if float(np.dot(q_left, q_right)) < 0.0:
-                q_right = -q_right
-            q_mix = (1.0 - alpha) * q_left + alpha * q_right
-            norm = float(np.linalg.norm(q_mix))
-            q_unit = q_mix / norm if norm > 1e-12 else np.array([1.0, 0.0, 0.0, 0.0])
-            return pos, Rotation.from_quat(q_unit, scalar_first=True)
-    return None
+def _continuum_grid(part: PartSpec) -> tuple[int, tuple[int, int, int]]:
+    spec, counts = _continuum(part)
+    return spec.dim, (int(counts[0]), int(counts[1]), int(counts[2]))
 
 
 class MuJoCoSession:
@@ -543,10 +503,23 @@ class MuJoCoSession:
         self._manual_constraints: set[str] = set()
         self._apply_timeline_at_time(0.0)
         self._forward()
+        self._flex_syncer = FlexVisualSyncer(self.model, self.data, self._ir, _continuum_grid)
 
     @property
     def backend_id(self) -> str:
         return "mujoco"
+
+    @property
+    def time_s(self) -> float:
+        return float(self.data.time)
+
+    @property
+    def scene_ir(self) -> FactorizedSceneIR:
+        return self._ir
+
+    @property
+    def flex_syncer(self) -> FlexVisualSyncer:
+        return self._flex_syncer
 
     def _body(self, part_id: str) -> int:
         body_id = body_name_id(self.model, part_id)
@@ -562,7 +535,7 @@ class MuJoCoSession:
         for entity in self._ir.entities:
             if not entity.is_kinematic_carrier or len(entity.keyframes) < 2:
                 continue
-            pose = _interpolate_entity_pose(entity, frame_f)
+            pose = interpolate_entity_pose(entity, frame_f)
             if pose is None:
                 continue
             origin, rotation = pose
@@ -602,6 +575,30 @@ class MuJoCoSession:
         frame_f = sim_time_s * self._ir.fps
         self._apply_kinematic_poses(frame_f)
         self._apply_scheduled_constraints(frame_f)
+
+    def advance_to(self, time_s: float) -> AdvanceResult:
+        """Advance simulation forward to `time_s` using timeline-synced stepping."""
+        if time_s < self.time_s - 1e-9:
+            raise ValueError(
+                f"Cannot advance backwards: requested {time_s:.6f}s < current {self.time_s:.6f}s"
+            )
+        steps = max(0, round((time_s - self.time_s) / float(self.model.opt.timestep)))
+        if steps > 0:
+            self.step(steps)
+        else:
+            self._apply_timeline_at_time(self.time_s)
+            self._forward()
+        stable = bool(
+            np.isfinite(self.data.qpos).all()
+            and np.isfinite(self.data.qvel).all()
+            and np.isfinite(self.data.qacc).all()
+        )
+        return AdvanceResult(
+            requested_time_s=time_s,
+            reached_time_s=self.time_s,
+            steps_taken=steps,
+            stable=stable,
+        )
 
     def step(self, num_steps: int = 1) -> None:
         if num_steps < 0:
@@ -672,6 +669,43 @@ class MuJoCoSession:
             default=float("inf"),
         )
 
+    def probe_distance(self, query: DistanceQuery) -> DistanceResult:
+        """Engine-agnostic signed-distance probe distinguishing missing geometry from exact."""
+        if (
+            body_name_id(self.model, query.part_a) is None
+            or body_name_id(self.model, query.part_b) is None
+        ):
+            return DistanceResult(
+                status=DistanceStatus.UNSUPPORTED,
+                distance_m=None,
+                note=f"No rigid body for pair ({query.part_a}, {query.part_b})",
+            )
+        geoms_a = self._collision_geoms(query.part_a)
+        geoms_b = self._collision_geoms(query.part_b)
+        if not geoms_a or not geoms_b:
+            return DistanceResult(
+                status=DistanceStatus.UNSUPPORTED,
+                distance_m=None,
+                note=f"Missing collision geometry for pair ({query.part_a}, {query.part_b})",
+            )
+        _mj.mj_kinematics(self.model, self.data)
+        dist = min(
+            float(_mj.mj_geomDistance(self.model, self.data, first, second, float("inf"), None))
+            for first in geoms_a
+            for second in geoms_b
+        )
+        return DistanceResult(status=DistanceStatus.EXACT, distance_m=dist, tolerance_m=1e-4)
+
+    def export_artifacts(self) -> tuple[BackendArtifact, ...]:
+        """Export serialized MuJoCo scene artifact without exposing backend internals."""
+        return (
+            BackendArtifact(
+                name="scene.mjcf.xml",
+                media_type="application/xml",
+                content=self.mjcf_xml,
+            ),
+        )
+
     def _collision_geoms(self, part_id: str) -> list[int]:
         body_id = self._body(part_id)
         start = int(self.model.body_geomadr[body_id])
@@ -733,162 +767,12 @@ class MuJoCoSession:
         scheduled_handovers: list[tuple[int, HandoverState]] | None = None,
     ) -> dict[str, list[np.ndarray]]:
         """Render absolute frame times at IR fps without changing the session state."""
-        if len({camera.name for camera in cameras}) != len(cameras):
-            raise ValueError("Camera names must be unique")
-        if any(
-            frame < 0 or frame / self._ir.fps < self.data.time - 1e-9 for frame in frame_indices
-        ):
-            raise ValueError("Cannot render frames preceding the current simulation time")
-        checkpoint = self.snapshot()
-        frames: dict[str, dict[int, np.ndarray]] = {camera.name: {} for camera in cameras}
-        pending = sorted(scheduled_handovers or [], key=lambda item: item[0])
-        handover_idx = 0
-        try:
-            for frame in sorted(set(frame_indices)):
-                while handover_idx < len(pending) and pending[handover_idx][0] <= frame:
-                    h_frame, h_state = pending[handover_idx]
-                    h_steps = round(
-                        (h_frame / self._ir.fps - self.data.time) / self.model.opt.timestep
-                    )
-                    if h_steps > 0:
-                        self.step(h_steps)
-                    self.inject_state(h_state)
-                    handover_idx += 1
-                steps = round((frame / self._ir.fps - self.data.time) / self.model.opt.timestep)
-                self.step(max(0, steps))
-                for camera in cameras:
-                    frames[camera.name][frame] = self._render_camera(camera)
-        finally:
-            self.restore(checkpoint)
-        return {
-            camera.name: [frames[camera.name][frame].copy() for frame in frame_indices]
-            for camera in cameras
-        }
-
-    @staticmethod
-    def _camera_basis(camera: CameraSpec) -> tuple[np.ndarray, np.ndarray]:
-        direction = np.asarray(camera.target, dtype=float) - np.asarray(
-            camera.position, dtype=float
+        return _render_views(
+            self,
+            cameras,
+            frame_indices,
+            scheduled_handovers=scheduled_handovers,
         )
-        right = np.cross(direction, camera.up)
-        if np.linalg.norm(direction) == 0 or np.linalg.norm(right) < 1e-12:
-            raise ValueError("Camera direction and up must form a nondegenerate frame")
-        direction /= np.linalg.norm(direction)
-        right /= np.linalg.norm(right)
-        up = np.cross(right, direction)
-        return direction, up
-
-    @staticmethod
-    def _configure_renderer_camera(
-        renderer: Any, camera: CameraSpec, direction: np.ndarray, up: np.ndarray
-    ) -> None:
-        for view in renderer.scene.camera:
-            view.pos[:] = camera.position
-            view.forward[:] = direction
-            view.up[:] = up
-            view.frustum_center = 0
-            view.frustum_top = view.frustum_near * np.tan(np.deg2rad(camera.fov_deg) / 2)
-            view.frustum_bottom = -view.frustum_top
-
-    def _apply_semantic_palette(
-        self,
-        palette_by_part: Mapping[str, tuple[float, float, float, float]],
-        *,
-        include_collision_group: bool,
-    ) -> None:
-        for part_id, rgba in palette_by_part.items():
-            body_id = body_name_id(self.model, part_id)
-            if body_id is not None:
-                start = int(self.model.body_geomadr[body_id])
-                stop = start + int(self.model.body_geomnum[body_id])
-                for gid in range(start, stop):
-                    if not include_collision_group and int(self.model.geom_group[gid]) == 3:
-                        continue
-                    self.model.geom_matid[gid] = -1
-                    self.model.geom_rgba[gid] = rgba
-            flex_id = int(_mj.mj_name2id(self.model, _mj.mjtObj.mjOBJ_FLEX, part_id))
-            if flex_id >= 0 and self.model.nflex > 0:
-                self.model.flex_rgba[flex_id] = rgba
-
-    @staticmethod
-    def _interface_obs_rgba(
-        entity: EntitySpec, part: PartSpec
-    ) -> tuple[float, float, float, float]:
-        if part.interface == InterfaceKind.HOLLOW_CAVITY:
-            return _INTERFACE_RGBA[InterfaceKind.HOLLOW_CAVITY]
-        if entity.observability == ObservabilityKind.ENCLOSED_UNOBSERVED:
-            return (0.86, 0.20, 0.62, 1.0)
-        if entity.observability == ObservabilityKind.CONTACT_OCCLUDED:
-            return (0.92, 0.50, 0.72, 1.0)
-        return _INTERFACE_RGBA.get(part.interface, (0.18, 0.65, 0.58, 1.0))
-
-    def _build_orthogonal_palettes(
-        self, committed_modes: Mapping[str, ActivationMode]
-    ) -> tuple[
-        dict[str, tuple[float, float, float, float]],
-        dict[str, tuple[float, float, float, float]],
-        dict[str, tuple[float, float, float, float]],
-    ]:
-        activation_palette: dict[str, tuple[float, float, float, float]] = {}
-        constitutive_palette: dict[str, tuple[float, float, float, float]] = {}
-        interface_palette: dict[str, tuple[float, float, float, float]] = {}
-        for entity in self._ir.entities:
-            mode = committed_modes.get(entity.entity_id, ActivationMode.L1_DRIVEN)
-            act_rgba = _ACTIVATION_RGBA.get(mode, (0.90, 0.62, 0.00, 1.0))
-            for part in entity.parts:
-                activation_palette[part.part_id] = act_rgba
-                constitutive_palette[part.part_id] = _CONSTITUTIVE_RGBA.get(
-                    part.constitutive, (0.5, 0.5, 0.5, 1.0)
-                )
-                interface_palette[part.part_id] = self._interface_obs_rgba(entity, part)
-        return activation_palette, constitutive_palette, interface_palette
-
-    def _advance_to_frame(
-        self, frame: int, pending: list[tuple[int, HandoverState]], handover_idx: int
-    ) -> int:
-        while handover_idx < len(pending) and pending[handover_idx][0] <= frame:
-            h_frame, h_state = pending[handover_idx]
-            h_steps = round((h_frame / self._ir.fps - self.data.time) / self.model.opt.timestep)
-            if h_steps > 0:
-                self.step(h_steps)
-            self.inject_state(h_state)
-            handover_idx += 1
-        steps = round((frame / self._ir.fps - self.data.time) / self.model.opt.timestep)
-        self.step(max(0, steps))
-        return handover_idx
-
-    def _frame_contact_telemetry(self, frame: int) -> dict[str, float | int]:
-        ncon = int(self.data.ncon)
-        max_pen_m = max(
-            (
-                -float(self.data.contact[i].dist)
-                for i in range(ncon)
-                if float(self.data.contact[i].dist) < 0.0
-            ),
-            default=0.0,
-        )
-        return {"frame_idx": frame, "ncon": ncon, "max_pen_mm": round(max_pen_m * 1000.0, 2)}
-
-    def _render_debug_pass(
-        self,
-        renderer: Any,
-        camera: CameraSpec,
-        basis: tuple[np.ndarray, np.ndarray],
-        *,
-        palette: Mapping[str, tuple[float, float, float, float]] | None,
-        show_col_group: bool,
-        show_contacts: bool,
-    ) -> np.ndarray:
-        if palette is not None:
-            self._apply_semantic_palette(palette, include_collision_group=show_col_group)
-        options = _mj.MjvOption()
-        options.geomgroup[3] = 1 if show_col_group else 0
-        options.geomgroup[5] = 1
-        if show_contacts:
-            options.flags[_mj.mjtVisFlag.mjVIS_CONTACTPOINT] = 1
-        renderer.update_scene(self.data, scene_option=options)
-        self._configure_renderer_camera(renderer, camera, basis[0], basis[1])
-        return np.asarray(renderer.render(), dtype=np.uint8)
 
     def render_debug_orthogonal_views(
         self,
@@ -899,89 +783,10 @@ class MuJoCoSession:
         scheduled_handovers: list[tuple[int, HandoverState]] | None = None,
     ) -> tuple[dict[str, list[np.ndarray]], list[dict[str, float | int]]]:
         """Render 4 orthogonal debug passes (textured, activation, constitutive, interface) in one pass."""
-        if any(
-            frame < 0 or frame / self._ir.fps < self.data.time - 1e-9 for frame in frame_indices
-        ):
-            raise ValueError("Cannot render frames preceding the current simulation time")
-        basis = self._camera_basis(camera)
-        act_pal, const_pal, iface_pal = self._build_orthogonal_palettes(committed_modes)
-        pass_specs: tuple[
-            tuple[str, Mapping[str, tuple[float, float, float, float]] | None, bool, bool], ...
-        ] = (
-            ("textured", None, False, False),
-            ("activation", act_pal, False, False),
-            ("constitutive", const_pal, False, False),
-            ("interface_contacts", iface_pal, True, True),
+        return _render_debug_orthogonal_views(
+            self,
+            camera,
+            frame_indices,
+            committed_modes=committed_modes,
+            scheduled_handovers=scheduled_handovers,
         )
-        checkpoint = self.snapshot()
-        orig_geom_rgba = self.model.geom_rgba.copy()
-        orig_geom_matid = self.model.geom_matid.copy()
-        orig_flex_rgba = self.model.flex_rgba.copy() if self.model.nflex > 0 else None
-        width, height = self.model.vis.global_.offwidth, self.model.vis.global_.offheight
-        self.model.vis.global_.offwidth = max(width, camera.width)
-        self.model.vis.global_.offheight = max(height, camera.height)
-        rendered: dict[str, dict[int, np.ndarray]] = {spec[0]: {} for spec in pass_specs}
-        telemetry_by_frame: dict[int, dict[str, float | int]] = {}
-        pending = sorted(scheduled_handovers or [], key=lambda item: item[0])
-        handover_idx = 0
-
-        def _restore_appearance() -> None:
-            self.model.geom_rgba[:] = orig_geom_rgba
-            self.model.geom_matid[:] = orig_geom_matid
-            if orig_flex_rgba is not None:
-                self.model.flex_rgba[:] = orig_flex_rgba
-
-        try:
-            with _mj.Renderer(self.model, height=camera.height, width=camera.width) as renderer:
-                renderer.disable_segmentation_rendering()
-                for frame in sorted(set(frame_indices)):
-                    handover_idx = self._advance_to_frame(frame, pending, handover_idx)
-                    telemetry_by_frame[frame] = self._frame_contact_telemetry(frame)
-                    for name, palette, show_col, show_con in pass_specs:
-                        _restore_appearance()
-                        rendered[name][frame] = self._render_debug_pass(
-                            renderer,
-                            camera,
-                            basis,
-                            palette=palette,
-                            show_col_group=show_col,
-                            show_contacts=show_con,
-                        )
-        finally:
-            _restore_appearance()
-            self.model.vis.global_.offwidth, self.model.vis.global_.offheight = width, height
-            self.restore(checkpoint)
-
-        return (
-            {spec[0]: [rendered[spec[0]][f].copy() for f in frame_indices] for spec in pass_specs},
-            [dict(telemetry_by_frame[frame]) for frame in frame_indices],
-        )
-
-    def _render_camera(self, camera: CameraSpec) -> np.ndarray:
-        direction, up = self._camera_basis(camera)
-        width, height = self.model.vis.global_.offwidth, self.model.vis.global_.offheight
-        self.model.vis.global_.offwidth = max(width, camera.width)
-        self.model.vis.global_.offheight = max(height, camera.height)
-        try:
-            with _mj.Renderer(self.model, height=camera.height, width=camera.width) as renderer:
-                options = _mj.MjvOption()
-                options.geomgroup[3] = 0
-                options.geomgroup[5] = 1
-                renderer.disable_segmentation_rendering()
-                renderer.update_scene(self.data, scene_option=options)
-                self._configure_renderer_camera(renderer, camera, direction, up)
-                rgb = renderer.render().astype(np.float32) / 255
-                renderer.enable_segmentation_rendering()
-                try:
-                    segmentation = renderer.render()
-                finally:
-                    renderer.disable_segmentation_rendering()
-                floor_id = _mj.mj_name2id(self.model, _mj.mjtObj.mjOBJ_GEOM, "__floor")
-                foreground = (segmentation[..., 1] == _mj.mjtObj.mjOBJ_GEOM) & (
-                    segmentation[..., 0] != floor_id
-                )
-                foreground |= segmentation[..., 1] == _mj.mjtObj.mjOBJ_FLEX
-                alpha = foreground.astype(np.float32)[..., None]
-                return np.concatenate((rgb, alpha), axis=2)
-        finally:
-            self.model.vis.global_.offwidth, self.model.vis.global_.offheight = width, height

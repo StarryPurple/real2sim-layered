@@ -11,6 +11,7 @@ from typing import Literal
 from pydantic import BaseModel, Field, model_validator
 
 from real2sim_layered.schemas.models import (
+    Geometry3DMetrics,
     KeyframePose,
     PhysicalRegime,
     PrimitiveKind,
@@ -20,6 +21,7 @@ from real2sim_layered.schemas.models import (
 )
 
 IR_SCHEMA_VERSION = 1
+RUNTIME_CONTRACT_VERSION = 2
 
 
 # ---------------------------------------------------------------------------
@@ -125,8 +127,58 @@ class HollowShellSpec(BaseModel):
     verified_against_motion: bool = False
 
 
+class MechanicalDomainKind(StrEnum):
+    """Engine-agnostic mechanical continuum/rigid domain classification."""
+
+    RIGID = "rigid"
+    SOLID = "solid"
+    SHELL = "shell"
+    ROD = "rod"
+
+
+class MechanicalDomainSpec(BaseModel):
+    """Engine-agnostic physical material and geometric domain (zero solver discretization)."""
+
+    domain_kind: MechanicalDomainKind = MechanicalDomainKind.RIGID
+    thickness_m: float | None = Field(default=None, gt=0.0)
+    cross_section_radius_m: float | None = Field(default=None, gt=0.0)
+    young_modulus_pa: float = Field(default=1.5e4, gt=0.0)
+    poisson_ratio: float = Field(default=0.3, ge=0.0, lt=0.49)
+    damping: float = Field(default=1.5, ge=0.0)
+    density_kg_m3: float | None = Field(default=None, gt=0.0)
+
+
+class AttachmentRegionSpec(BaseModel):
+    """Engine-agnostic geometric attachment region in part-local coordinates."""
+
+    anchor_local_m: Vec3 = (0.0, 0.0, 0.0)
+    radius_m: float = Field(default=0.015, gt=0.0)
+    target_part_id: str
+
+
+class SceneEventKind(StrEnum):
+    """Physical/epistemic scene lifecycle and contact-regime transition events."""
+
+    OCCLUSION_REVEAL = "occlusion_reveal"
+    FIELD_ENTRY = "field_entry"
+    FISSION_SPLIT = "fission_split"
+    GRASP_ENGAGE = "grasp_engage"
+    GRASP_RELEASE = "grasp_release"
+
+
+class SceneEventSpec(BaseModel):
+    """Time-stamped engine-agnostic scene event distinguishing visibility from physical birth."""
+
+    event_id: str
+    kind: SceneEventKind
+    time_s: float = Field(ge=0.0)
+    entity_ids: list[str] = Field(min_length=1)
+    parent_entity_id: str | None = None
+    evidence_frame: int | None = Field(default=None, ge=0)
+
+
 class ContinuumPartSpec(BaseModel):
-    """Coarse continuum discretization parameters for elastic or slender/shell parts."""
+    """Legacy continuum discretization parameters retained strictly for backward compatibility."""
 
     dim: Literal[1, 2, 3] = 3
     grid_counts: tuple[int, int, int] = (3, 3, 3)
@@ -152,6 +204,9 @@ class MechanicsConstraintSpec(BaseModel):
     anchor_local_m: Vec3 = (0.0, 0.0, 0.0)
     range_rad_or_m: tuple[float, float] = (-1.57, 1.57)
     max_force_n: float = Field(default=60.0, gt=0.0)
+    joint_damping: float = Field(default=0.05, ge=0.0)
+    joint_stiffness: float = Field(default=0.0, ge=0.0)
+    joint_keyframes: list[tuple[int, float]] = Field(default_factory=list)
 
 
 class PartSpec(BaseModel):
@@ -170,6 +225,8 @@ class PartSpec(BaseModel):
     local_offset_m: Vec3 = (0.0, 0.0, 0.0)
     mass_kg: float = Field(default=0.2, gt=0.0)
     rgba: RgbaColor = (0.35, 0.62, 0.42, 1.0)
+    mechanical_domain: MechanicalDomainSpec | None = None
+    attachments: list[AttachmentRegionSpec] = Field(default_factory=list)
     continuum: ContinuumPartSpec | None = None
     hollow_shell: HollowShellSpec | None = None
 
@@ -234,6 +291,7 @@ class FactorizedSceneIR(BaseModel):
     entities: list[EntitySpec] = Field(min_length=1)
     constraints: list[MechanicsConstraintSpec] = Field(default_factory=list)
     handover_windows: list[HandoverWindow] = Field(default_factory=list)
+    events: list[SceneEventSpec] = Field(default_factory=list)
     reasoner_tag: str = "unspecified"
     reasoner_tokens_used: int = Field(default=0, ge=0)
 
@@ -302,7 +360,12 @@ class PhysicsDiagnostics(BaseModel):
     stable: bool
     warning_flags: dict[str, int] = Field(default_factory=dict)
     scale_normalized_max_pen: float = Field(default=0.0, ge=0.0)
+    flex_scale_normalized_max_pen: float = Field(default=0.0, ge=0.0)
     raw_max_penetration_m: float = Field(default=0.0, ge=0.0)
+    per_entity_max_pen: dict[str, float] = Field(default_factory=dict)
+    worst_contact_pair: str | None = None
+    interval_start_s: float = Field(default=0.0, ge=0.0)
+    interval_end_s: float = Field(default=0.0, ge=0.0)
     floating_ratio: float = Field(default=0.0, ge=0.0, le=1.0)
     handover_max_vel_jump_mps: float = Field(default=0.0, ge=0.0)
     handover_impulse_ns: float = Field(default=0.0, ge=0.0)
@@ -351,6 +414,7 @@ class PrefixForecastMetrics(BaseModel):
     matched_child_count: int = Field(default=0, ge=0)
     missing_child_penalty: float = Field(default=0.0, ge=0.0)
     penalized_tail_score: float = 0.0
+    tail_3d_chamfer_norm: float | None = Field(default=None, ge=0.0)
 
 
 class DualTrackReport(BaseModel):
@@ -362,11 +426,19 @@ class DualTrackReport(BaseModel):
     backend_id: str
     committed_modes: dict[str, ActivationMode] = Field(default_factory=dict)
     recon_available: bool | None = None
+    eval_camera_mode: str = "canonical"
+    eval_frame0_align_iou: float | None = Field(default=None, ge=0.0, le=1.0)
+    eval_dynamic_iou: float | None = Field(default=None, ge=0.0, le=1.0)
     input_view_iou: float | None = Field(default=None, ge=0.0, le=1.0)
     input_view_psnr_db: float | None = None
+    input_view_ssim: float | None = Field(default=None, ge=-1.0, le=1.0)
+    input_view_lpips: float | None = Field(default=None, ge=0.0)
     recon_mean_iou: float = Field(default=0.0, ge=0.0, le=1.0)
     recon_masked_psnr_db: float = 0.0
+    recon_masked_ssim: float | None = Field(default=None, ge=-1.0, le=1.0)
+    recon_masked_lpips: float | None = Field(default=None, ge=0.0)
     recon_patch_cosine_sim: float = Field(default=0.0, ge=-1.0, le=1.0)
+    geometry_3d: Geometry3DMetrics | None = None
     physics: PhysicsDiagnostics | None = None
     prefix_forecast: PrefixForecastMetrics | None = None
     refinement_rounds: int = Field(default=0, ge=0)

@@ -49,8 +49,13 @@ from real2sim_layered.schemas.models import (
     Vec3,
 )
 from real2sim_layered.schemas.pipeline import (
+    AdvanceResult,
     ArtifactManifest,
+    BackendArtifact,
     BackendCapabilitySpec,
+    DistanceQuery,
+    DistanceResult,
+    DistanceStatus,
     FactorizedReasonerProtocol,
     PhysicsSessionProtocol,
     PipelineProfile,
@@ -75,6 +80,20 @@ class MemorySession(PhysicsSessionProtocol):
     def backend_id(self) -> str:
         return "memory"
 
+    @property
+    def time_s(self) -> float:
+        return self.steps * 0.002
+
+    def advance_to(self, time_s: float) -> AdvanceResult:
+        steps = max(0, round((time_s - self.time_s) / 0.002))
+        self.step(steps)
+        return AdvanceResult(
+            requested_time_s=time_s,
+            reached_time_s=self.time_s,
+            steps_taken=steps,
+            stable=True,
+        )
+
     def step(self, num_steps: int = 1) -> None:
         self.steps += num_steps
 
@@ -93,6 +112,15 @@ class MemorySession(PhysicsSessionProtocol):
     def pair_signed_distance(self, part_a: str, part_b: str) -> float:
         assert part_a != part_b
         return 0.1 if self.steps >= self.clear_after else -0.1
+
+    def probe_distance(self, query: DistanceQuery) -> DistanceResult:
+        return DistanceResult(
+            status=DistanceStatus.EXACT,
+            distance_m=self.pair_signed_distance(query.part_a, query.part_b),
+        )
+
+    def export_artifacts(self) -> tuple[BackendArtifact, ...]:
+        return (BackendArtifact(name="memory.txt", content="memory"),)
 
     def inject_state(self, state: HandoverState) -> None:
         self.states[state.entity_id] = state
