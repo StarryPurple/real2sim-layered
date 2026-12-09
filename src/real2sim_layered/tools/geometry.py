@@ -691,7 +691,13 @@ class Hunyuan3DLifter:
             if last_error is None:
                 raise RuntimeError("Hunyuan3D did not return a triangle mesh")
         else:
-            raw_mesh = self._try_paint_mesh(meshes[0], used_pil)
+            raw_mesh = meshes[0]
+            if len(raw_mesh.faces) > 12000:
+                try:
+                    raw_mesh = raw_mesh.simplify_quadric_decimation(face_count=8000)
+                except Exception as exc:
+                    warnings.warn(f"Mesh decimation skipped ({exc})", RuntimeWarning, stacklevel=2)
+            raw_mesh = self._try_paint_mesh(raw_mesh, used_pil)
         align_y2z = True
         if obs_points_world is not None and len(obs_points_world) >= 16:
             raw_mesh = _normalized_mesh(raw_mesh, target_size_m, True)

@@ -131,6 +131,14 @@ def _constraint_is_valid(constraint: Any, parts_by_id: Mapping[str, tuple[Any, P
         and part_a.hollow_shell is None
     ):
         return False
+    if constraint.kind in {
+        MechanicsConstraintKind.BILATERAL_COUPLING,
+        MechanicsConstraintKind.COHESIVE_INTERFACE,
+    }:
+        return (
+            part_a.constitutive == ConstitutiveKind.RIGID
+            and part_b.constitutive == ConstitutiveKind.RIGID
+        )
     structural = {
         MechanicsConstraintKind.BOUNDARY_ATTACHMENT,
         MechanicsConstraintKind.REVOLUTE_JOINT,
