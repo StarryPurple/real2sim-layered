@@ -361,3 +361,98 @@ def test_temporal_median_static_background_and_real_bg_composite(tmp_path: Path)
     pred[10:22, 16:28] = (0.1, 0.8, 0.2, 1.0)
     video = export_real_bg_composite_video_mp4([pred, pred], recovered, tmp_path / "real_bg.mp4")
     _assert_video(video, 2)
+
+
+def test_asset_cache_reuses_perception_and_isolates_prefix(
+    dataset: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from real2sim_layered import cli as cli_mod
+    from real2sim_layered.agent import load_pipeline_profile
+    from real2sim_layered.cli import ReconstructionOptions, reconstruct_case_pipeline
+    from real2sim_layered.tools import load_case
+
+    profile = load_pipeline_profile(PROFILE)
+    case = load_case(dataset, CASE_ID)
+    cache_dir = tmp_path / "asset_cache"
+
+    lift_calls = 0
+    real_make_lifter = cli_mod._make_lifter
+
+    def _counting_lifter(*args: object, **kwargs: object) -> object:
+        nonlocal lift_calls
+        lift_calls += 1
+        return real_make_lifter(*args, **kwargs)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(cli_mod, "_make_lifter", _counting_lifter)
+
+    opts_a = ReconstructionOptions(
+        num_steps=10,
+        max_frames=4,
+        no_render=True,
+        skip_track_b=True,
+        asset_cache_dir=cache_dir,
+    )
+    reconstruct_case_pipeline(case, profile, tmp_path / "run1", options=opts_a)
+    assert lift_calls == 1
+    # Second full-length run must reuse cached perception/depth/assets.
+    reconstruct_case_pipeline(case, profile, tmp_path / "run2", options=opts_a)
+    assert lift_calls == 1
+    # 80% prefix run MUST miss the full-length cache (leak-free isolation).
+    opts_b = ReconstructionOptions(
+        num_steps=10,
+        max_frames=4,
+        no_render=True,
+        prefix_only=True,
+        skip_track_b=True,
+        asset_cache_dir=cache_dir,
+    )
+    reconstruct_case_pipeline(case, profile, tmp_path / "run3_prefix", options=opts_b)
+    assert lift_calls == 2
+    slot_names = sorted(p.name for p in cache_dir.iterdir() if p.is_dir())
+    assert len(slot_names) == 2
+    assert any("__f10__" in name for name in slot_names)
+    assert any("__f8__" in name for name in slot_names)
+
+
+def test_baseline_modes_and_calibrated_input_iou(dataset: Path, tmp_path: Path) -> None:
+    from real2sim_layered.agent import load_pipeline_profile
+    from real2sim_layered.cli import ReconstructionOptions, reconstruct_case_pipeline
+    from real2sim_layered.schemas import ActivationMode
+    from real2sim_layered.tools import load_case
+
+    profile = load_pipeline_profile(PROFILE)
+    case = load_case(dataset, CASE_ID)
+    cache_dir = tmp_path / "cache"
+
+    run_rigid = reconstruct_case_pipeline(
+        case,
+        profile,
+        tmp_path / "rigid",
+        options=ReconstructionOptions(
+            num_steps=10,
+            max_frames=3,
+            skip_track_b=True,
+            asset_cache_dir=cache_dir,
+            baseline_mode="always_rigid",
+        ),
+    )
+    assert run_rigid.report.method_tag.endswith("__always_rigid")
+    assert set(run_rigid.report.committed_modes.values()) == {ActivationMode.L3_AUTONOMOUS}
+    assert run_rigid.report.input_view_iou is not None
+    assert 0.0 <= run_rigid.report.input_view_iou <= 1.0
+
+    run_l1 = reconstruct_case_pipeline(
+        case,
+        profile,
+        tmp_path / "l1",
+        options=ReconstructionOptions(
+            num_steps=10,
+            max_frames=3,
+            no_render=True,
+            skip_track_b=True,
+            asset_cache_dir=cache_dir,
+            baseline_mode="always_l1",
+        ),
+    )
+    assert run_l1.report.method_tag.endswith("__always_l1")
+    assert set(run_l1.report.committed_modes.values()) == {ActivationMode.L1_DRIVEN}

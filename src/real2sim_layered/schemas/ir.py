@@ -362,6 +362,8 @@ class DualTrackReport(BaseModel):
     backend_id: str
     committed_modes: dict[str, ActivationMode] = Field(default_factory=dict)
     recon_available: bool | None = None
+    input_view_iou: float | None = Field(default=None, ge=0.0, le=1.0)
+    input_view_psnr_db: float | None = None
     recon_mean_iou: float = Field(default=0.0, ge=0.0, le=1.0)
     recon_masked_psnr_db: float = 0.0
     recon_patch_cosine_sim: float = Field(default=0.0, ge=-1.0, le=1.0)

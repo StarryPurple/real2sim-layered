@@ -238,14 +238,35 @@ def assemble_dual_track_report(
     """Assemble a decoupled DualTrackReport from Track A recon/physics and Track B forecast."""
     run_meta = meta or DualTrackRunMeta()
     backend_id = physics.backend_id if physics is not None else run_meta.backend_id
+    input_view_iou: float | None = None
+    input_view_psnr_db: float | None = None
     recon_mean_iou = 0.0
     recon_masked_psnr_db = 0.0
     recon_patch_cosine_sim = 0.0
+    has_recon = False
     if recon_pred_by_view is not None and recon_gt_by_view is not None:
-        visual = evaluate_multiview_rgba(recon_pred_by_view, recon_gt_by_view)
-        recon_mean_iou = visual.mean_silhouette_iou
-        recon_masked_psnr_db = visual.mean_masked_psnr_db
-        recon_patch_cosine_sim = visual.mean_patch_cosine_sim
+        if "input" in recon_pred_by_view and "input" in recon_gt_by_view:
+            in_vis = evaluate_multiview_rgba(
+                {"input": recon_pred_by_view["input"]},
+                {"input": recon_gt_by_view["input"]},
+            )
+            input_view_iou = in_vis.mean_silhouette_iou
+            input_view_psnr_db = in_vis.mean_masked_psnr_db
+        eval_pred = {k: v for k, v in recon_pred_by_view.items() if k != "input"}
+        eval_gt = {k: v for k, v in recon_gt_by_view.items() if k != "input"}
+        shared_eval = set(eval_pred) & set(eval_gt)
+        if shared_eval:
+            visual = evaluate_multiview_rgba(eval_pred, eval_gt)
+            recon_mean_iou = visual.mean_silhouette_iou
+            recon_masked_psnr_db = visual.mean_masked_psnr_db
+            recon_patch_cosine_sim = visual.mean_patch_cosine_sim
+            has_recon = True
+        elif input_view_iou is None:
+            visual = evaluate_multiview_rgba(recon_pred_by_view, recon_gt_by_view)
+            recon_mean_iou = visual.mean_silhouette_iou
+            recon_masked_psnr_db = visual.mean_masked_psnr_db
+            recon_patch_cosine_sim = visual.mean_patch_cosine_sim
+            has_recon = True
 
     return DualTrackReport(
         case_id=case.case_id,
@@ -253,7 +274,9 @@ def assemble_dual_track_report(
         method_tag=method_tag,
         backend_id=backend_id,
         committed_modes=dict(committed_modes),
-        recon_available=recon_pred_by_view is not None and recon_gt_by_view is not None,
+        recon_available=has_recon,
+        input_view_iou=input_view_iou,
+        input_view_psnr_db=input_view_psnr_db,
         recon_mean_iou=recon_mean_iou,
         recon_masked_psnr_db=recon_masked_psnr_db,
         recon_patch_cosine_sim=recon_patch_cosine_sim,
@@ -305,6 +328,7 @@ def _format_report_row(rep: DualTrackReport, *, rollout_only: bool) -> str:
     """Format one DualTrackReport as a single Markdown table row."""
     modes = _format_modes(rep.committed_modes)
     show_recon = rep.recon_available is not False and not rollout_only
+    in_iou = "—" if (not show_recon or rep.input_view_iou is None) else f"{rep.input_view_iou:.3f}"
     recon_iou = "—" if not show_recon else f"{rep.recon_mean_iou:.3f}"
     recon_psnr = "—" if not show_recon else f"{rep.recon_masked_psnr_db:.1f}"
     max_pen = f"{rep.physics.scale_normalized_max_pen:.3f}" if rep.physics else "—"
@@ -320,7 +344,7 @@ def _format_report_row(rep: DualTrackReport, *, rollout_only: bool) -> str:
     flags = _format_abstentions_and_warnings(rep)
     return (
         f"| `{rep.case_id}` | `{rep.regime}` | `{rep.method_tag}` | {modes} | "
-        f"{recon_iou} | {recon_psnr} | {max_pen} | {vel_jump} | {perturb} | "
+        f"{in_iou} | {recon_iou} | {recon_psnr} | {max_pen} | {vel_jump} | {perturb} | "
         f"{tail_iou} | {miss_pen} | {pen_score} | {flags} | {rep.wall_time_s:.2f} |"
     )
 
@@ -330,10 +354,10 @@ def format_dual_track_markdown(
 ) -> str:
     """Render a compact dual-track (Track A recon/physics + Track B 80% forecast) Markdown table."""
     header = (
-        "| Case | Regime | Method | Modes | Recon IoU | Recon PSNR | MaxPen | "
+        "| Case | Regime | Method | Modes | Input IoU | Recon IoU | Recon PSNR | MaxPen | "
         r"max\|\|dv\|\| | Perturb-Surv% | Tail IoU | MissPen | PenScore | "
         "Abstain/Warn | Time(s) |\n"
-        "| :--- | :--- | :--- | :--- | :---: | :---: | :---: | :---: | "
+        "| :--- | :--- | :--- | :--- | :---: | :---: | :---: | :---: | :---: | "
         ":---: | :---: | :---: | :---: | :--- | :---: |"
     )
     rows = [header, *(_format_report_row(rep, rollout_only=rollout_only) for rep in reports)]

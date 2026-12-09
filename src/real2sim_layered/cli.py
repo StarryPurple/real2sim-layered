@@ -35,11 +35,17 @@ from real2sim_layered.eval import (
 from real2sim_layered.schemas import (
     ActivationMode,
     AssetLifterProtocol,
+    CameraDepthBundle,
     CameraSpec,
+    ConstitutiveKind,
     DualTrackReport,
     FactorizedReasonerProtocol,
     FactorizedSceneIR,
+    ForcingKind,
     HandoverState,
+    InstanceTrackBundle,
+    InterfaceKind,
+    LiftedAssetBundle,
     MechanicsConstraintKind,
     MvoikCase,
     PhysicalRegime,
@@ -73,6 +79,8 @@ from real2sim_layered.tools import (
     truncate_case_prefix,
 )
 
+_BASELINE_MODES = ("none", "always_rigid", "always_l1", "no_cavity", "no_refiner")
+
 
 @dataclass(frozen=True)
 class ReconstructionOptions:
@@ -87,6 +95,8 @@ class ReconstructionOptions:
     no_render: bool = False
     prefix_only: bool = False
     skip_track_b: bool = False
+    asset_cache_dir: Path | None = None
+    baseline_mode: str = "none"
 
 
 @dataclass
@@ -226,6 +236,156 @@ def _make_reasoner(
     return VlmFactorizedReasoner(client=OpenAICompatVlmClient(config=_vlm_config(profile, options)))
 
 
+def _atomic_write_text(path: Path, text: str) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(f"{path.name}.tmp")
+    tmp.write_text(text, encoding="utf-8")
+    tmp.replace(path)
+
+
+def _cached_paths_exist(
+    tracks: InstanceTrackBundle, depth: CameraDepthBundle, assets: LiftedAssetBundle
+) -> bool:
+    """Verify every disk artifact referenced by cached perception/asset manifests still exists."""
+    paths: list[Path] = [
+        *tracks.cropped_rgba_paths.values(),
+        *(p for per_f in tracks.mask_paths_by_instance.values() for p in per_f.values()),
+        *depth.pointcloud_paths_by_instance.values(),
+    ]
+    for rec in assets.assets.values():
+        if rec.mesh_path is not None:
+            paths.append(rec.mesh_path)
+        if rec.texture_path is not None:
+            paths.append(rec.texture_path)
+        paths.extend(rec.collision_mesh_paths)
+        paths.extend(rec.pre_segmented_part_paths.values())
+    return all(p.is_file() for p in paths)
+
+
+def _load_or_build_perception_assets(
+    case: MvoikCase,
+    profile: PipelineProfile,
+    options: ReconstructionOptions,
+    out_dir: Path,
+) -> tuple[InstanceTrackBundle, CameraDepthBundle, LiftedAssetBundle]:
+    """Run or load leak-free cached perception, metric depth, and 3D lifted assets."""
+    if options.asset_cache_dir is not None:
+        slot_name = (
+            f"{_safe_component(case.case_id)}__f{case.num_frames}__m{options.max_frames}"
+            f"__{_safe_component(profile.mask_tracker)}"
+            f"__{_safe_component(profile.depth_camera or 'none')}"
+            f"__{_safe_component(profile.asset_lifter)}"
+        )
+        work_dir = options.asset_cache_dir / slot_name
+        tracks_p = work_dir / "01_perception" / "tracks.json"
+        depth_p = work_dir / "01_perception" / "depth.json"
+        assets_p = work_dir / "02_assets_3d" / "assets_manifest.json"
+        if tracks_p.is_file() and depth_p.is_file() and assets_p.is_file():
+            tracks = InstanceTrackBundle.model_validate_json(tracks_p.read_text(encoding="utf-8"))
+            depth = CameraDepthBundle.model_validate_json(depth_p.read_text(encoding="utf-8"))
+            assets = LiftedAssetBundle.model_validate_json(assets_p.read_text(encoding="utf-8"))
+            if _cached_paths_exist(tracks, depth, assets):
+                return tracks, depth, assets
+    else:
+        work_dir = out_dir
+
+    work_dir.mkdir(parents=True, exist_ok=True)
+    tracker = _make_tracker(profile, options, work_dir)
+    tracks = tracker.track(case, max_frames=options.max_frames)
+    depth_est = _make_depth_estimator(profile, options, work_dir)
+    depth = (
+        depth_est.estimate(case, tracks=tracks)
+        if "tracks" in inspect.signature(depth_est.estimate).parameters
+        else depth_est.estimate(case)
+    )
+    assets = _make_lifter(profile, options, work_dir).lift(case, tracks, depth)
+    if options.asset_cache_dir is not None:
+        _atomic_write_text(
+            work_dir / "01_perception" / "tracks.json", tracks.model_dump_json(indent=2)
+        )
+        _atomic_write_text(
+            work_dir / "01_perception" / "depth.json", depth.model_dump_json(indent=2)
+        )
+        _atomic_write_text(
+            work_dir / "02_assets_3d" / "assets_manifest.json", assets.model_dump_json(indent=2)
+        )
+    return tracks, depth, assets
+
+
+def _apply_baseline_mode(
+    initial: FactorizedSceneIR,
+    profile: PipelineProfile,
+    baseline_mode: str,
+) -> tuple[FactorizedSceneIR, PipelineProfile]:
+    """Transform IR/profile cleanly for controlled benchmark baselines and ablations."""
+    if baseline_mode not in _BASELINE_MODES:
+        raise ValueError(f"Unsupported baseline_mode={baseline_mode!r}; choose {_BASELINE_MODES}")
+    if baseline_mode == "none":
+        return initial, profile
+    if baseline_mode == "no_refiner":
+        return initial, profile.model_copy(
+            update={"reasoner": profile.reasoner.model_copy(update={"max_refinement_rounds": 0})},
+            deep=True,
+        )
+    if baseline_mode == "no_cavity":
+        entities = [
+            ent.model_copy(
+                update={
+                    "parts": [
+                        part.model_copy(
+                            update={
+                                "interface": (
+                                    InterfaceKind.CONVEX_HULL
+                                    if part.interface == InterfaceKind.HOLLOW_CAVITY
+                                    else part.interface
+                                ),
+                                "hollow_shell": None,
+                            }
+                        )
+                        for part in ent.parts
+                    ]
+                }
+            )
+            for ent in initial.entities
+        ]
+        return initial.model_copy(update={"entities": entities}, deep=True), profile
+    if baseline_mode == "always_rigid":
+        entities = [
+            ent.model_copy(
+                update={
+                    "forcing": ForcingKind.AUTONOMOUS,
+                    "is_kinematic_carrier": False,
+                    "parts": [
+                        part.model_copy(
+                            update={
+                                "constitutive": ConstitutiveKind.RIGID,
+                                "interface": InterfaceKind.CONVEX_HULL,
+                                "hollow_shell": None,
+                                "continuum": None,
+                            }
+                        )
+                        for part in ent.parts
+                    ],
+                }
+            )
+            for ent in initial.entities
+        ]
+        return (
+            initial.model_copy(update={"entities": entities, "constraints": []}, deep=True),
+            profile.model_copy(
+                update={
+                    "reasoner": profile.reasoner.model_copy(update={"max_refinement_rounds": 0})
+                },
+                deep=True,
+            ),
+        )
+    # always_l1: kinematic tracking replay without autonomous physics escalation.
+    return initial, profile.model_copy(
+        update={"reasoner": profile.reasoner.model_copy(update={"max_refinement_rounds": 0})},
+        deep=True,
+    )
+
+
 def _execute_stages(
     case: MvoikCase, profile: PipelineProfile, options: ReconstructionOptions, out_dir: Path
 ) -> tuple[CaseStageArtifacts, SceneExecutionResult]:
@@ -233,28 +393,29 @@ def _execute_stages(
     if options.num_steps < 1 or options.max_frames < 1:
         raise ValueError("num_steps and max_frames must be positive")
     out_dir.mkdir(parents=True, exist_ok=True)
-    tracker = _make_tracker(profile, options, out_dir)
-    tracks = tracker.track(case, max_frames=options.max_frames)
-    depth_est = _make_depth_estimator(profile, options, out_dir)
-    depth = (
-        depth_est.estimate(case, tracks=tracks)
-        if "tracks" in inspect.signature(depth_est.estimate).parameters
-        else depth_est.estimate(case)
-    )
-    assets = _make_lifter(profile, options, out_dir).lift(case, tracks, depth)
+    tracks, depth, assets = _load_or_build_perception_assets(case, profile, options, out_dir)
     parts = PassthroughPartDecomposer().decompose(assets)
     reasoner = _make_reasoner(profile, options)
     initial = reasoner.propose(case, tracks, parts, depth=depth)
+    initial, effective_profile = _apply_baseline_mode(initial, profile, options.baseline_mode)
     ray_res = resolve_ray_consistent_contacts(initial, depth)
     initial = ray_res.ir
     result = execute_factorized_scene(
         initial,
-        profile,
+        effective_profile,
         build_backend_registry(),
         slot_caps=active,
         reasoner=reasoner,
         num_steps=options.num_steps,
     )
+    if options.baseline_mode == "always_rigid":
+        result.committed_modes = {
+            ent.entity_id: ActivationMode.L3_AUTONOMOUS for ent in result.ir.entities
+        }
+    elif options.baseline_mode == "always_l1":
+        result.committed_modes = {
+            ent.entity_id: ActivationMode.L1_DRIVEN for ent in result.ir.entities
+        }
     if ray_res.residual_diagnostics:
         result.preflight.warnings.extend(ray_res.residual_diagnostics)
     return CaseStageArtifacts(
@@ -612,7 +773,6 @@ def reconstruct_case_pipeline(
         if predicted
         else None
     )
-    eval_gt = {name: frames for name, frames in gt.items() if name != "input"}
     forecast = (
         None
         if (options.prefix_only or options.skip_track_b)
@@ -627,12 +787,17 @@ def reconstruct_case_pipeline(
         warnings.append("Track B unavailable: insufficient frames or unsupported prefix mechanics.")
     if predicted:
         warnings.append("Canonical cameras are uncalibrated.")
+    method_tag = (
+        profile.profile_name
+        if options.baseline_mode == "none"
+        else f"{profile.profile_name}__{options.baseline_mode}"
+    )
     report = assemble_dual_track_report(
         visible,
-        method_tag=profile.profile_name,
+        method_tag=method_tag,
         committed_modes=result.committed_modes,
-        recon_pred_by_view=predicted if eval_gt else None,
-        recon_gt_by_view=eval_gt or None,
+        recon_pred_by_view=predicted if gt else None,
+        recon_gt_by_view=gt or None,
         physics=result.diagnostics,
         prefix_forecast=forecast,
         meta=DualTrackRunMeta(
@@ -686,6 +851,8 @@ def _cmd_reconstruct(args: argparse.Namespace, profile: PipelineProfile) -> None
     )
     if args.case:
         case_ids = [args.case]
+    elif getattr(args, "cases", None):
+        case_ids = [cid.strip() for cid in args.cases.split(",") if cid.strip()]
     elif args.probe:
         case_ids = [spec.case_id for spec in DEFAULT_PROBE_MANIFEST.cases]
     else:
@@ -702,6 +869,8 @@ def _cmd_reconstruct(args: argparse.Namespace, profile: PipelineProfile) -> None
         no_render=args.no_render,
         prefix_only=args.prefix_only,
         skip_track_b=args.skip_track_b,
+        asset_cache_dir=args.asset_cache_dir,
+        baseline_mode=args.baseline_mode,
     )
     reports = []
     for case_id in case_ids:
@@ -741,6 +910,18 @@ def _add_execution_arguments(parser: argparse.ArgumentParser) -> None:
         action="store_true",
         help="Skip 80%%-prefix Track B rollout for 2x faster visual/physics iteration.",
     )
+    parser.add_argument(
+        "--asset-cache-dir",
+        type=Path,
+        default=None,
+        help="Optional leak-free cache dir for perception, depth, and lifted 3D assets.",
+    )
+    parser.add_argument(
+        "--baseline-mode",
+        choices=_BASELINE_MODES,
+        default="none",
+        help="Optional controlled baseline/ablation override.",
+    )
     parser.set_defaults(prefix_only=False, probe=False)
 
 
@@ -760,6 +941,7 @@ def _build_parser() -> argparse.ArgumentParser:
     _add_execution_arguments(evaluation)
     selection = evaluation.add_mutually_exclusive_group(required=True)
     selection.add_argument("--case")
+    selection.add_argument("--cases", help="Comma-separated list of explicit MVOIK-4D case IDs.")
     selection.add_argument("--probe", action="store_true")
     selection.add_argument("--all-cases", action="store_true")
     return parser
