@@ -493,6 +493,34 @@ def _extract_json_text(raw_text: str) -> str:
     return raw_text.strip()
 
 
+def _compact_ir_for_refiner(ir: FactorizedSceneIR) -> str:
+    """Serialize IR without bulky file paths or dense trajectories to stay well within VLM context."""
+    payload = ir.model_dump(mode="json")
+    for ent in payload.get("entities", []):
+        kfs = ent.get("keyframes") or []
+        if len(kfs) > 2:
+            ent["keyframes"] = [kfs[0], kfs[-1]]
+        for part in ent.get("parts", []):
+            for bulky in ("mesh_path", "texture_path", "collision_mesh_paths"):
+                part.pop(bulky, None)
+    return json.dumps(payload, separators=(",", ":"))
+
+
+def _restore_dense_keyframes(
+    revised: FactorizedSceneIR, original: FactorizedSceneIR
+) -> FactorizedSceneIR:
+    """Keep dense metric trajectories from the original IR when refiner returns compact endpoints."""
+    orig_by_id = {ent.entity_id: ent.keyframes for ent in original.entities if ent.keyframes}
+    if not orig_by_id:
+        return revised
+    updated = revised.model_copy(deep=True)
+    for ent in updated.entities:
+        orig_kf = orig_by_id.get(ent.entity_id)
+        if orig_kf and len(ent.keyframes) < len(orig_kf):
+            ent.keyframes = [kf.model_copy(deep=True) for kf in orig_kf]
+    return updated
+
+
 @dataclass
 class OpenAICompatVlmClient:
     """OpenAI-compatible Vision-Language client emitting validated FactorizedSceneIR."""
@@ -576,14 +604,16 @@ class OpenAICompatVlmClient:
         """Revise a FactorizedSceneIR given structured PhysicsDiagnostics from the simulator."""
         prompt = (
             f"Diagnostic revision round {round_idx}. Fix physical anomalies while preserving "
-            "valid orthogonal axes and Entity/Part granularity. Return updated FactorizedSceneIR JSON.\n"
-            f"Current IR:\n{ir.model_dump_json(indent=2)}\n"
-            f"Simulator Diagnostics:\n{diagnostics.model_dump_json(indent=2)}"
+            "valid orthogonal axes and Entity/Part granularity. Output compact valid JSON "
+            "(at most 2 keyframes per entity; file paths and dense trajectories are restored automatically).\n"
+            f"Current IR:\n{_compact_ir_for_refiner(ir)}\n"
+            f"Simulator Diagnostics:\n{json.dumps(diagnostics.model_dump(mode='json'), separators=(',', ':'))}"
         )
         revised = self._call_and_parse([{"type": "text", "text": prompt}], case_token=ir.case_token)
-        return _preserve_part_geometry(
+        restored = _preserve_part_geometry(
             revised, {part.part_id: part for entity in ir.entities for part in entity.parts}
         )
+        return _restore_dense_keyframes(restored, ir)
 
     def _call_and_parse(
         self,
@@ -592,10 +622,11 @@ class OpenAICompatVlmClient:
         case_token: str,
         max_attempts: int = 3,
     ) -> FactorizedSceneIR:
-        messages: list[dict[str, Any]] = [
+        base_messages: list[dict[str, Any]] = [
             {"role": "system", "content": FACTORIZED_SYSTEM_PROMPT},
             {"role": "user", "content": user_content},
         ]
+        messages = list(base_messages)
         total_tokens = 0
         last_exc: Exception | None = None
         for attempt in range(max_attempts):
@@ -605,6 +636,7 @@ class OpenAICompatVlmClient:
                 messages=messages,
                 temperature=temp,
                 max_tokens=self.config.max_tokens,
+                response_format={"type": "json_object"},
             )
             raw_text = str(resp.choices[0].message.content or "")
             total_tokens += int(getattr(getattr(resp, "usage", None), "total_tokens", 0) or 0)
@@ -622,8 +654,9 @@ class OpenAICompatVlmClient:
                 last_exc = exc
                 if attempt + 1 >= max_attempts:
                     break
-                messages.append({"role": "assistant", "content": raw_text[:1200]})
-                messages.append(
+                messages = [
+                    *base_messages,
+                    {"role": "assistant", "content": raw_text[:600]},
                     {
                         "role": "user",
                         "content": (
@@ -631,8 +664,8 @@ class OpenAICompatVlmClient:
                             "Output ONLY a single compact valid JSON object conforming to "
                             "FactorizedSceneIR with at most 2 keyframes per entity and no prose."
                         ),
-                    }
-                )
+                    },
+                ]
         raise ValueError(
             f"VLM output failed FactorizedSceneIR validation: {last_exc}"
         ) from last_exc
