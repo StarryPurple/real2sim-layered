@@ -30,13 +30,115 @@ class FlexVisualBinding:
     rest_mesh_normal: np.ndarray
     tx: np.ndarray | None = None
     ty: np.ndarray | None = None
-    z_offset: np.ndarray | None = None
-    rest_normal: np.ndarray | None = None
+    rest_basis_inv: np.ndarray | None = None
+    rest_frame: np.ndarray | None = None
+
+
+def _cell_edges_3d(corners: np.ndarray) -> np.ndarray:
+    """Compute cell-averaged edge vectors [ex, ey, ez] as columns of shape (N, 3, 3)."""
+    ex = 0.25 * (
+        (corners[:, 4] - corners[:, 0])
+        + (corners[:, 5] - corners[:, 1])
+        + (corners[:, 6] - corners[:, 2])
+        + (corners[:, 7] - corners[:, 3])
+    )
+    ey = 0.25 * (
+        (corners[:, 2] - corners[:, 0])
+        + (corners[:, 3] - corners[:, 1])
+        + (corners[:, 6] - corners[:, 4])
+        + (corners[:, 7] - corners[:, 5])
+    )
+    ez = 0.25 * (
+        (corners[:, 1] - corners[:, 0])
+        + (corners[:, 3] - corners[:, 2])
+        + (corners[:, 5] - corners[:, 4])
+        + (corners[:, 7] - corners[:, 6])
+    )
+    return np.stack((ex, ey, ez), axis=2)
+
+
+def _polar_rotation_so3(deform_grad: np.ndarray) -> np.ndarray:
+    """Extract proper SO(3) polar rotations from batched 3x3 deformation gradients."""
+    u, singular, vt = np.linalg.svd(deform_grad)
+    rot = u @ vt
+    det_neg = np.linalg.det(rot) < 0.0
+    if np.any(det_neg):
+        u_fixed = u.copy()
+        u_fixed[det_neg, :, 2] *= -1.0
+        rot = u_fixed @ vt
+    collapsed = singular[:, 0] < 1e-10
+    if np.any(collapsed):
+        rot[collapsed] = np.eye(3, dtype=np.float64)
+    return rot
+
+
+def _quad_tangent_frames(
+    corners: np.ndarray,
+    tx: np.ndarray,
+    ty: np.ndarray,
+    fallback: np.ndarray | None = None,
+) -> np.ndarray:
+    """Build right-handed orthonormal [t1, t2, n] frames on bilinear quad cells."""
+    tx_c = np.clip(tx, 0.0, 1.0)[:, None]
+    ty_c = np.clip(ty, 0.0, 1.0)[:, None]
+    du = (1.0 - ty_c) * (corners[:, 1] - corners[:, 0]) + ty_c * (corners[:, 3] - corners[:, 2])
+    dv = (1.0 - tx_c) * (corners[:, 2] - corners[:, 0]) + tx_c * (corners[:, 3] - corners[:, 1])
+    normals = np.cross(du, dv)
+    n_norm = np.linalg.norm(normals, axis=1, keepdims=True)
+    u_norm = np.linalg.norm(du, axis=1, keepdims=True)
+    valid = (n_norm[:, 0] > 1e-12) & (u_norm[:, 0] > 1e-12)
+    unit_n = normals / np.maximum(n_norm, 1e-12)
+    t1 = du / np.maximum(u_norm, 1e-12)
+    t2 = np.cross(unit_n, t1)
+    frames = np.stack((t1, t2, unit_n), axis=2)
+    if not np.all(valid):
+        if fallback is not None:
+            frames[~valid] = fallback[~valid]
+        else:
+            frames[~valid] = np.eye(3, dtype=np.float64)
+    return frames
+
+
+def _orthonormal_frame_from_tangent(tangents: np.ndarray) -> np.ndarray:
+    """Build deterministic right-handed orthonormal [e_x, e_y, e_z] frames aligned with tangents."""
+    ref = np.where(
+        np.abs(tangents[:, 0:1]) < 0.9,
+        np.array([[1.0, 0.0, 0.0]], dtype=np.float64),
+        np.array([[0.0, 1.0, 0.0]], dtype=np.float64),
+    )
+    e_y = np.cross(tangents, ref)
+    e_y = e_y / np.maximum(np.linalg.norm(e_y, axis=1, keepdims=True), 1e-12)
+    e_z = np.cross(tangents, e_y)
+    return np.stack((tangents, e_y, e_z), axis=2)
+
+
+def _minimal_rotation_between(
+    src: np.ndarray, dst: np.ndarray, perp_axis: np.ndarray
+) -> np.ndarray:
+    """Compute minimal-angle SO(3) rotations mapping unit vectors `src` onto `dst`."""
+    n = src.shape[0]
+    v = np.cross(src, dst)
+    c = np.einsum("ij,ij->i", src, dst)
+    skew = np.zeros((n, 3, 3), dtype=np.float64)
+    skew[:, 0, 1] = -v[:, 2]
+    skew[:, 0, 2] = v[:, 1]
+    skew[:, 1, 0] = v[:, 2]
+    skew[:, 1, 2] = -v[:, 0]
+    skew[:, 2, 0] = -v[:, 1]
+    skew[:, 2, 1] = v[:, 0]
+    eye = np.broadcast_to(np.eye(3, dtype=np.float64), (n, 3, 3))
+    denom = np.maximum(1.0 + c, 1e-12)[:, None, None]
+    rot = eye + skew + (skew @ skew) / denom
+    anti = c <= -1.0 + 1e-8
+    if np.any(anti):
+        axis = perp_axis[anti]
+        rot[anti] = 2.0 * np.einsum("ni,nj->nij", axis, axis) - np.eye(3, dtype=np.float64)
+    return rot
 
 
 def _bind_flex_3d(
     grid: np.ndarray, v_world: np.ndarray, rest_flex: np.ndarray
-) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
     nx, ny, nz, _ = grid.shape
     origin = grid[0, 0, 0]
     basis = np.column_stack(
@@ -65,13 +167,19 @@ def _bind_flex_3d(
                 w_cols.append(wx * wy * wz)
     indices = np.column_stack(idx_cols)
     weights = np.column_stack(w_cols)
-    interp = np.einsum("ij,ijk->ik", weights, rest_flex[indices])
-    return indices, weights, v_world - interp
+    corners = rest_flex[indices]
+    interp = np.einsum("ij,ijk->ik", weights, corners)
+    rest_edges = _cell_edges_3d(corners)
+    valid = np.abs(np.linalg.det(rest_edges)) > 1e-15
+    rest_basis_inv = np.broadcast_to(np.eye(3, dtype=np.float64), rest_edges.shape).copy()
+    if np.any(valid):
+        rest_basis_inv[valid] = np.linalg.inv(rest_edges[valid])
+    return indices, weights, v_world - interp, rest_basis_inv
 
 
 def _bind_flex_2d(
     grid: np.ndarray, v_world: np.ndarray, rest_flex: np.ndarray
-) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
     nx, ny, _, _ = grid.shape
     origin = grid[0, 0, 0]
     ex = (grid[-1, 0, 0] - origin) / (nx - 1)
@@ -84,13 +192,37 @@ def _bind_flex_2d(
     iy = np.clip(np.floor(u[:, 1]).astype(int), 0, ny - 2)
     tx = np.clip(u[:, 0] - ix, -0.5, 1.5)
     ty = np.clip(u[:, 1] - iy, -0.5, 1.5)
-    z_off = u[:, 2]
     indices = np.column_stack(
         (ix * ny + iy, (ix + 1) * ny + iy, ix * ny + (iy + 1), (ix + 1) * ny + (iy + 1))
     )
     weights = np.column_stack(((1.0 - tx) * (1.0 - ty), tx * (1.0 - ty), (1.0 - tx) * ty, tx * ty))
-    interp = np.einsum("ij,ijk->ik", weights, rest_flex[indices]) + z_off[:, None] * en[None, :]
-    return indices, weights, v_world - interp, tx, ty, z_off, en
+    corners = rest_flex[indices]
+    base_rest = np.einsum("ij,ijk->ik", weights, corners)
+    rest_frame = _quad_tangent_frames(corners, tx, ty)
+    rest_residual_local = np.einsum("nji,nj->ni", rest_frame, v_world - base_rest)
+    return indices, weights, rest_residual_local, tx, ty, rest_frame
+
+
+def _bind_flex_1d(
+    grid: np.ndarray, v_world: np.ndarray, rest_flex: np.ndarray
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    nx = grid.shape[0]
+    origin = grid[0, 0, 0]
+    ex = (grid[-1, 0, 0] - origin) / (nx - 1)
+    ux = ((v_world - origin) @ ex) / max(float(np.dot(ex, ex)), 1e-12)
+    ix = np.clip(np.floor(ux).astype(int), 0, nx - 2)
+    tx = np.clip(ux - ix, -0.5, 1.5)
+    indices = np.column_stack((ix, ix + 1))
+    weights = np.column_stack((1.0 - tx, tx))
+    corners = rest_flex[indices]
+    base_rest = np.einsum("ij,ijk->ik", weights, corners)
+    seg_rest = corners[:, 1] - corners[:, 0]
+    seg_norm = np.linalg.norm(seg_rest, axis=1, keepdims=True)
+    fallback_x = np.broadcast_to(np.array([[1.0, 0.0, 0.0]], dtype=np.float64), seg_rest.shape)
+    e_x_0 = np.where(seg_norm > 1e-12, seg_rest / np.maximum(seg_norm, 1e-12), fallback_x)
+    rest_frame = _orthonormal_frame_from_tangent(e_x_0)
+    rest_residual_local = np.einsum("nji,nj->ni", rest_frame, v_world - base_rest)
+    return indices, weights, rest_residual_local, rest_frame
 
 
 def build_flex_visual_binding(
@@ -124,7 +256,7 @@ def build_flex_visual_binding(
     v_world = geom_xpos + rest_mesh_vert.astype(np.float64) @ geom_xmat.T
     grid = rest_flex.reshape(nx, ny, nz, 3)
     if dim == 3:
-        indices, weights, residual = _bind_flex_3d(grid, v_world, rest_flex)
+        indices, weights, residual, rest_basis_inv = _bind_flex_3d(grid, v_world, rest_flex)
         return FlexVisualBinding(
             flex_id,
             mesh_id,
@@ -135,9 +267,12 @@ def build_flex_visual_binding(
             residual,
             rest_mesh_vert,
             rest_mesh_normal,
+            rest_basis_inv=rest_basis_inv,
         )
     if dim == 2:
-        indices, weights, residual, tx, ty, z_off, en = _bind_flex_2d(grid, v_world, rest_flex)
+        indices, weights, residual_local, tx, ty, rest_frame = _bind_flex_2d(
+            grid, v_world, rest_flex
+        )
         return FlexVisualBinding(
             flex_id,
             mesh_id,
@@ -145,51 +280,56 @@ def build_flex_visual_binding(
             2,
             indices,
             weights,
-            residual,
+            residual_local,
             rest_mesh_vert,
             rest_mesh_normal,
             tx=tx,
             ty=ty,
-            z_offset=z_off,
-            rest_normal=en,
+            rest_frame=rest_frame,
         )
-    origin = grid[0, 0, 0]
-    ex = (grid[-1, 0, 0] - origin) / (nx - 1)
-    ux = ((v_world - origin) @ ex) / max(float(np.dot(ex, ex)), 1e-12)
-    ix = np.clip(np.floor(ux).astype(int), 0, nx - 2)
-    tx = np.clip(ux - ix, -0.5, 1.5)
-    indices = np.column_stack((ix, ix + 1))
-    weights = np.column_stack((1.0 - tx, tx))
-    residual = v_world - np.einsum("ij,ijk->ik", weights, rest_flex[indices])
+    indices, weights, residual_local, rest_frame = _bind_flex_1d(grid, v_world, rest_flex)
     return FlexVisualBinding(
-        flex_id, mesh_id, geom_id, 1, indices, weights, residual, rest_mesh_vert, rest_mesh_normal
+        flex_id,
+        mesh_id,
+        geom_id,
+        1,
+        indices,
+        weights,
+        residual_local,
+        rest_mesh_vert,
+        rest_mesh_normal,
+        rest_frame=rest_frame,
     )
 
 
 def deform_flex_vertices(binding: FlexVisualBinding, curr_flex: np.ndarray) -> np.ndarray:
     """Map current flexcomp world vertex coordinates onto bound visual mesh world vertices."""
+    corners = curr_flex[binding.indices]
+    base = np.einsum("ij,ijk->ik", binding.weights, corners)
+    if binding.dim == 3 and binding.rest_basis_inv is not None:
+        curr_edges = _cell_edges_3d(corners)
+        rot = _polar_rotation_so3(curr_edges @ binding.rest_basis_inv)
+        return base + np.einsum("nij,nj->ni", rot, binding.rest_residual)
     if (
         binding.dim == 2
         and binding.tx is not None
         and binding.ty is not None
-        and binding.z_offset is not None
-        and binding.rest_normal is not None
+        and binding.rest_frame is not None
     ):
-        corners = curr_flex[binding.indices]
-        base = np.einsum("ij,ijk->ik", binding.weights, corners)
-        du = (1.0 - binding.ty)[:, None] * (corners[:, 1] - corners[:, 0]) + binding.ty[:, None] * (
-            corners[:, 3] - corners[:, 2]
+        curr_frame = _quad_tangent_frames(
+            corners, binding.tx, binding.ty, fallback=binding.rest_frame
         )
-        dv = (1.0 - binding.tx)[:, None] * (corners[:, 2] - corners[:, 0]) + binding.tx[:, None] * (
-            corners[:, 3] - corners[:, 1]
-        )
-        normals = np.cross(du, dv)
-        norms = np.linalg.norm(normals, axis=1, keepdims=True)
-        unit_n = np.where(norms > 1e-12, normals / np.maximum(norms, 1e-12), binding.rest_normal)
-        return base + binding.z_offset[:, None] * unit_n + binding.rest_residual
-    return (
-        np.einsum("ij,ijk->ik", binding.weights, curr_flex[binding.indices]) + binding.rest_residual
-    )
+        return base + np.einsum("nij,nj->ni", curr_frame, binding.rest_residual)
+    if binding.dim == 1 and binding.rest_frame is not None:
+        seg = corners[:, 1] - corners[:, 0]
+        seg_norm = np.linalg.norm(seg, axis=1, keepdims=True)
+        e_x_0 = binding.rest_frame[:, :, 0]
+        e_y_0 = binding.rest_frame[:, :, 1]
+        e_x_curr = np.where(seg_norm > 1e-12, seg / np.maximum(seg_norm, 1e-12), e_x_0)
+        rot = _minimal_rotation_between(e_x_0, e_x_curr, e_y_0)
+        curr_frame = rot @ binding.rest_frame
+        return base + np.einsum("nij,nj->ni", curr_frame, binding.rest_residual)
+    return base + binding.rest_residual
 
 
 def recompute_mesh_normals(model: Any, mesh_id: int) -> None:

@@ -3,10 +3,12 @@
 from __future__ import annotations
 
 from collections.abc import Mapping
+from contextlib import ExitStack
 from typing import Any, Protocol, cast
 
 import mujoco
 import numpy as np
+from scipy.ndimage import gaussian_filter
 
 from real2sim_layered.schemas.ir import (
     ActivationMode,
@@ -19,10 +21,24 @@ from real2sim_layered.schemas.ir import (
     PartSpec,
 )
 from real2sim_layered.schemas.models import CameraSpec
+from real2sim_layered.schemas.pipeline import RenderPassBundle
 from real2sim_layered.sim._mujoco import body_name_id
 from real2sim_layered.sim.backends._mujoco_skinning import FlexVisualSyncer
 
 _mj = cast(Any, mujoco)
+
+_SHADOW_FLOOR_MIN = 0.35
+_SHADOW_BLUR_SIGMA = 1.0
+_SHADOW_DOME_SAMPLES: tuple[tuple[tuple[float, float, float], float], ...] = (
+    ((0.35, -0.35, -1.0), 2.5),
+    *(
+        (
+            (float(0.75 * np.cos(k * np.pi / 4.0)), float(0.75 * np.sin(k * np.pi / 4.0)), -1.0),
+            1.0,
+        )
+        for k in range(8)
+    ),
+)
 
 _ACTIVATION_RGBA: dict[ActivationMode, tuple[float, float, float, float]] = {
     ActivationMode.L3_AUTONOMOUS: (0.00, 0.62, 0.45, 1.0),
@@ -203,39 +219,273 @@ def _render_debug_pass(
     return np.asarray(renderer.render(), dtype=np.uint8)
 
 
+def _default_render_options() -> Any:
+    options = _mj.MjvOption()
+    options.geomgroup[3] = 0
+    options.flexgroup[3] = 0
+    options.geomgroup[5] = 1
+    return options
+
+
+def _shadow_clip_for_camera(model: Any, camera: CameraSpec, orig_clip: float) -> float:
+    cam_dist = float(
+        np.linalg.norm(
+            np.asarray(camera.position, dtype=np.float64)
+            - np.asarray(camera.target, dtype=np.float64)
+        )
+    )
+    extent = max(float(model.stat.extent), 1e-3)
+    return max(orig_clip, max(4.0, 2.5 * cam_dist) / extent)
+
+
+def _configure_studio_lights(renderer: Any, camera: CameraSpec) -> None:
+    """Configure directional shadow-casting key + soft fill studio lights on the scene."""
+    renderer.scene.flags[_mj.mjtRndFlag.mjRND_SHADOW] = 1
+    target = np.asarray(camera.target, dtype=np.float32)
+    cam_dist = float(
+        np.linalg.norm(
+            np.asarray(camera.position, dtype=np.float64)
+            - np.asarray(camera.target, dtype=np.float64)
+        )
+    )
+    shadow_dist = max(1.5, cam_dist)
+    key_dir = np.array([0.35, -0.35, -1.0], dtype=np.float32)
+    key_dir /= np.linalg.norm(key_dir)
+    fill_dir = np.array([-0.45, 0.40, -0.85], dtype=np.float32)
+    fill_dir /= np.linalg.norm(fill_dir)
+
+    renderer.scene.nlight = 3
+    key = renderer.scene.lights[0]
+    key.type = int(_mj.mjtLightType.mjLIGHT_DIRECTIONAL)
+    key.headlight = 0
+    key.castshadow = 1
+    key.dir[:] = key_dir
+    key.pos[:] = target - shadow_dist * key_dir
+    key.ambient[:] = (0.22, 0.22, 0.22)
+    key.diffuse[:] = (0.72, 0.72, 0.72)
+    key.specular[:] = (0.18, 0.18, 0.18)
+
+    fill = renderer.scene.lights[1]
+    fill.type = int(_mj.mjtLightType.mjLIGHT_DIRECTIONAL)
+    fill.headlight = 0
+    fill.castshadow = 0
+    fill.dir[:] = fill_dir
+    fill.pos[:] = target - shadow_dist * fill_dir
+    fill.ambient[:] = (0.10, 0.10, 0.10)
+    fill.diffuse[:] = (0.30, 0.30, 0.30)
+    fill.specular[:] = (0.05, 0.05, 0.05)
+
+    rim = renderer.scene.lights[2]
+    rim.type = int(_mj.mjtLightType.mjLIGHT_DIRECTIONAL)
+    rim.headlight = 1
+    rim.castshadow = 0
+    rim.ambient[:] = (0.10, 0.10, 0.10)
+    rim.diffuse[:] = (0.18, 0.18, 0.18)
+    rim.specular[:] = (0.05, 0.05, 0.05)
+
+
+def _render_shadow_transmittance(
+    model: Any,
+    data: Any,
+    renderer: Any,
+    camera: CameraSpec,
+    basis: tuple[np.ndarray, np.ndarray],
+    floor_mask: np.ndarray,
+    floor_id: int,
+) -> np.ndarray:
+    """Render physical floor shadow transmittance in [0.35, 1.0] (1.0 off-floor)."""
+    if floor_id < 0 or not np.any(floor_mask):
+        return np.ones((camera.height, camera.width), dtype=np.float32)
+
+    orig_rgba = model.geom_rgba[floor_id].copy()
+    orig_matid = int(model.geom_matid[floor_id])
+    orig_clip = float(model.vis.map.shadowclip)
+    target = np.asarray(camera.target, dtype=np.float32)
+    cam_dist = float(
+        np.linalg.norm(
+            np.asarray(camera.position, dtype=np.float64)
+            - np.asarray(camera.target, dtype=np.float64)
+        )
+    )
+    shadow_dist = max(1.5, cam_dist)
+    try:
+        model.geom_rgba[floor_id] = (1.0, 1.0, 1.0, 1.0)
+        model.geom_matid[floor_id] = -1
+        model.vis.map.shadowclip = _shadow_clip_for_camera(model, camera, orig_clip)
+        renderer.disable_segmentation_rendering()
+        renderer.update_scene(data, scene_option=_default_render_options())
+        configure_renderer_camera(renderer, camera, basis[0], basis[1])
+        renderer.scene.flags[_mj.mjtRndFlag.mjRND_SHADOW] = 1
+        renderer.scene.nlight = 1
+        light = renderer.scene.lights[0]
+        light.type = int(_mj.mjtLightType.mjLIGHT_DIRECTIONAL)
+        light.headlight = 0
+        light.ambient[:] = (0.0, 0.0, 0.0)
+        light.diffuse[:] = (1.0, 1.0, 1.0)
+        light.specular[:] = (0.0, 0.0, 0.0)
+
+        acc_shadow = np.zeros((camera.height, camera.width), dtype=np.float32)
+        acc_unlit = np.zeros((camera.height, camera.width), dtype=np.float32)
+        for raw_dir, weight in _SHADOW_DOME_SAMPLES:
+            light_dir = np.asarray(raw_dir, dtype=np.float32)
+            light_dir /= np.linalg.norm(light_dir)
+            light.dir[:] = light_dir
+            light.pos[:] = target - shadow_dist * light_dir
+            light.castshadow = 1
+            lit_shadow = renderer.render().astype(np.float32).mean(axis=2) / 255.0
+            light.castshadow = 0
+            lit_floor = renderer.render().astype(np.float32).mean(axis=2) / 255.0
+            acc_shadow += weight * lit_shadow
+            acc_unlit += weight * lit_floor
+    finally:
+        model.geom_rgba[floor_id] = orig_rgba
+        model.geom_matid[floor_id] = orig_matid
+        model.vis.map.shadowclip = orig_clip
+
+    raw = np.where(floor_mask, acc_shadow / np.maximum(acc_unlit, 1e-3), 1.0).astype(np.float32)
+    mask_f = floor_mask.astype(np.float32)
+    num = gaussian_filter(raw * mask_f, sigma=_SHADOW_BLUR_SIGMA)
+    den = gaussian_filter(mask_f, sigma=_SHADOW_BLUR_SIGMA)
+    soft = np.where(floor_mask, num / np.maximum(den, 1e-6), 1.0)
+    return np.where(floor_mask, np.clip(soft, _SHADOW_FLOOR_MIN, 1.0), 1.0).astype(np.float32)
+
+
+def _render_camera_with_renderer(
+    session: RenderableMuJoCoSession,
+    renderer: Any,
+    camera: CameraSpec,
+    basis: tuple[np.ndarray, np.ndarray],
+    *,
+    include_shadow: bool,
+) -> tuple[np.ndarray, np.ndarray | None]:
+    model = session.model
+    orig_clip = float(model.vis.map.shadowclip)
+    try:
+        model.vis.map.shadowclip = _shadow_clip_for_camera(model, camera, orig_clip)
+        renderer.disable_segmentation_rendering()
+        renderer.update_scene(session.data, scene_option=_default_render_options())
+        _configure_studio_lights(renderer, camera)
+        configure_renderer_camera(renderer, camera, basis[0], basis[1])
+        rgb = renderer.render().astype(np.float32) / 255.0
+        renderer.enable_segmentation_rendering()
+        try:
+            segmentation = renderer.render()
+        finally:
+            renderer.disable_segmentation_rendering()
+    finally:
+        model.vis.map.shadowclip = orig_clip
+
+    floor_id = int(_mj.mj_name2id(model, _mj.mjtObj.mjOBJ_GEOM, "__floor"))
+    is_geom = segmentation[..., 1] == _mj.mjtObj.mjOBJ_GEOM
+    foreground = (is_geom & (segmentation[..., 0] != floor_id)) | (
+        segmentation[..., 1] == _mj.mjtObj.mjOBJ_FLEX
+    )
+    alpha = foreground.astype(np.float32)[..., None]
+    rgba = np.concatenate((rgb, alpha), axis=2)
+    if not include_shadow:
+        return rgba, None
+    floor_mask = is_geom & (segmentation[..., 0] == floor_id)
+    shadow = _render_shadow_transmittance(
+        model, session.data, renderer, camera, basis, floor_mask, floor_id
+    )
+    return rgba, shadow
+
+
 def render_camera_rgba(session: RenderableMuJoCoSession, camera: CameraSpec) -> np.ndarray:
     """Render one RGBA frame (RGB in [0, 1], binary foreground alpha in {0, 1})."""
-    direction, up = camera_basis(camera)
+    basis = camera_basis(camera)
     model = session.model
     width, height = model.vis.global_.offwidth, model.vis.global_.offheight
     model.vis.global_.offwidth = max(width, camera.width)
     model.vis.global_.offheight = max(height, camera.height)
     try:
-        session.flex_syncer.sync()
         with _mj.Renderer(model, height=camera.height, width=camera.width) as renderer:
-            options = _mj.MjvOption()
-            options.geomgroup[3] = 0
-            options.flexgroup[3] = 0
-            options.geomgroup[5] = 1
-            renderer.disable_segmentation_rendering()
-            renderer.update_scene(session.data, scene_option=options)
-            configure_renderer_camera(renderer, camera, direction, up)
-            rgb = renderer.render().astype(np.float32) / 255
-            renderer.enable_segmentation_rendering()
-            try:
-                segmentation = renderer.render()
-            finally:
-                renderer.disable_segmentation_rendering()
-            floor_id = _mj.mj_name2id(model, _mj.mjtObj.mjOBJ_GEOM, "__floor")
-            foreground = (segmentation[..., 1] == _mj.mjtObj.mjOBJ_GEOM) & (
-                segmentation[..., 0] != floor_id
+            session.flex_syncer.sync(renderer)
+            rgba, _ = _render_camera_with_renderer(
+                session, renderer, camera, basis, include_shadow=False
             )
-            foreground |= segmentation[..., 1] == _mj.mjtObj.mjOBJ_FLEX
-            alpha = foreground.astype(np.float32)[..., None]
-            return np.concatenate((rgb, alpha), axis=2)
+            return rgba
     finally:
         session.flex_syncer.restore()
         model.vis.global_.offwidth, model.vis.global_.offheight = width, height
+
+
+def render_views_with_passes(
+    session: RenderableMuJoCoSession,
+    cameras: list[CameraSpec],
+    frame_indices: list[int],
+    *,
+    scheduled_handovers: list[tuple[int, HandoverState]] | None = None,
+    include_shadows: bool = True,
+) -> RenderPassBundle:
+    """Render foreground RGBA and optional floor shadow transmittance reusing EGL renderers."""
+    if len({camera.name for camera in cameras}) != len(cameras):
+        raise ValueError("Camera names must be unique")
+    if any(
+        frame < 0 or frame / session.scene_ir.fps < session.data.time - 1e-9
+        for frame in frame_indices
+    ):
+        raise ValueError("Cannot render frames preceding the current simulation time")
+    bases = {camera.name: camera_basis(camera) for camera in cameras}
+    if not cameras or not frame_indices:
+        empty_rgba = {camera.name: [] for camera in cameras}
+        empty_sh = {camera.name: [] for camera in cameras} if include_shadows else {}
+        return RenderPassBundle(foreground_rgba=empty_rgba, shadow_transmittance=empty_sh)
+
+    model = session.model
+    checkpoint = session.snapshot()
+    orig_offwidth, orig_offheight = model.vis.global_.offwidth, model.vis.global_.offheight
+    model.vis.global_.offwidth = max(orig_offwidth, *(camera.width for camera in cameras))
+    model.vis.global_.offheight = max(orig_offheight, *(camera.height for camera in cameras))
+
+    frames: dict[str, dict[int, np.ndarray]] = {camera.name: {} for camera in cameras}
+    shadows: dict[str, dict[int, np.ndarray]] = {camera.name: {} for camera in cameras}
+    pending = sorted(scheduled_handovers or [], key=lambda item: item[0])
+    handover_idx = 0
+    try:
+        with ExitStack() as stack:
+            renderers: dict[tuple[int, int], Any] = {}
+            for camera in cameras:
+                size_key = (camera.width, camera.height)
+                if size_key not in renderers:
+                    renderers[size_key] = stack.enter_context(
+                        _mj.Renderer(model, height=camera.height, width=camera.width)
+                    )
+            for frame in sorted(set(frame_indices)):
+                handover_idx = _advance_to_frame(session, frame, pending, handover_idx)
+                for renderer in renderers.values():
+                    session.flex_syncer.sync(renderer)
+                for camera in cameras:
+                    renderer = renderers[(camera.width, camera.height)]
+                    rgba, shadow = _render_camera_with_renderer(
+                        session,
+                        renderer,
+                        camera,
+                        bases[camera.name],
+                        include_shadow=include_shadows,
+                    )
+                    frames[camera.name][frame] = rgba
+                    if shadow is not None:
+                        shadows[camera.name][frame] = shadow
+    finally:
+        session.flex_syncer.restore()
+        model.vis.global_.offwidth, model.vis.global_.offheight = orig_offwidth, orig_offheight
+        session.restore(checkpoint)
+
+    return RenderPassBundle(
+        foreground_rgba={
+            camera.name: [frames[camera.name][frame].copy() for frame in frame_indices]
+            for camera in cameras
+        },
+        shadow_transmittance=(
+            {
+                camera.name: [shadows[camera.name][frame].copy() for frame in frame_indices]
+                for camera in cameras
+            }
+            if include_shadows
+            else {}
+        ),
+    )
 
 
 def render_views(
@@ -246,28 +496,13 @@ def render_views(
     scheduled_handovers: list[tuple[int, HandoverState]] | None = None,
 ) -> dict[str, list[np.ndarray]]:
     """Render absolute frame times at IR fps without mutating the session state."""
-    if len({camera.name for camera in cameras}) != len(cameras):
-        raise ValueError("Camera names must be unique")
-    if any(
-        frame < 0 or frame / session.scene_ir.fps < session.data.time - 1e-9
-        for frame in frame_indices
-    ):
-        raise ValueError("Cannot render frames preceding the current simulation time")
-    checkpoint = session.snapshot()
-    frames: dict[str, dict[int, np.ndarray]] = {camera.name: {} for camera in cameras}
-    pending = sorted(scheduled_handovers or [], key=lambda item: item[0])
-    handover_idx = 0
-    try:
-        for frame in sorted(set(frame_indices)):
-            handover_idx = _advance_to_frame(session, frame, pending, handover_idx)
-            for camera in cameras:
-                frames[camera.name][frame] = render_camera_rgba(session, camera)
-    finally:
-        session.restore(checkpoint)
-    return {
-        camera.name: [frames[camera.name][frame].copy() for frame in frame_indices]
-        for camera in cameras
-    }
+    return render_views_with_passes(
+        session,
+        cameras,
+        frame_indices,
+        scheduled_handovers=scheduled_handovers,
+        include_shadows=False,
+    ).foreground_rgba
 
 
 def render_debug_orthogonal_views(
