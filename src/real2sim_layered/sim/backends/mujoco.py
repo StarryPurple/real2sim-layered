@@ -3,12 +3,14 @@
 from __future__ import annotations
 
 import copy
+import hashlib
 import math
-from collections import deque
+from collections import OrderedDict, deque
 from collections.abc import Callable, Iterable, Mapping
 from contextlib import AbstractContextManager
 from dataclasses import dataclass
 from itertools import pairwise
+from pathlib import Path
 from typing import Any, Literal, cast
 from xml.etree import ElementTree as ET
 
@@ -67,7 +69,10 @@ from real2sim_layered.sim.backends._mujoco_render import (
     render_views_with_passes as _render_views_with_passes,
 )
 from real2sim_layered.sim.backends._mujoco_skinning import FlexVisualSyncer
-from real2sim_layered.sim.cavity import build_hollow_container_boxes, carve_container_mesh_walls
+from real2sim_layered.sim.cavity import (
+    build_hollow_container_boxes,
+    carve_container_mesh_walls_bounded,
+)
 from real2sim_layered.sim.diagnostics import (
     _contact_metrics,
     capture_mujoco_diagnostics,
@@ -308,12 +313,45 @@ def _add_geoms(body: ET.Element, part: PartSpec, asset: ET.Element) -> None:
     ET.SubElement(body, "geom", {}, name=part.part_id, mass=str(part.mass_kg), **geometry, **common)
 
 
+_MESH_CACHE: OrderedDict[tuple[str, int, int], tuple[str, trimesh.Trimesh]] = OrderedDict()
+_MESH_CACHE_MAX_ENTRIES = 32
+
+
+def _load_mesh_with_digest(path: Path) -> tuple[trimesh.Trimesh, str]:
+    resolved = path.resolve()
+    stat = resolved.stat()
+    key = (str(resolved), stat.st_mtime_ns, stat.st_size)
+    cached = _MESH_CACHE.get(key)
+    if cached is not None:
+        _MESH_CACHE.move_to_end(key)
+        digest, mesh = cached
+        return mesh, digest
+    digest = hashlib.sha256(resolved.read_bytes()).hexdigest()
+    mesh = cast(trimesh.Trimesh, trimesh.load_mesh(resolved, force="mesh"))
+    _MESH_CACHE[key] = (digest, mesh)
+    _MESH_CACHE.move_to_end(key)
+    while len(_MESH_CACHE) > _MESH_CACHE_MAX_ENTRIES:
+        _MESH_CACHE.popitem(last=False)
+    return mesh, digest
+
+
 def _carved_geoms(body: ET.Element, part: PartSpec, asset: ET.Element) -> bool:
     assert part.mesh_path is not None
     assert part.hollow_shell is not None
-    mesh = trimesh.load_mesh(part.mesh_path, force="mesh")
-    walls = carve_container_mesh_walls(mesh, part.hollow_shell)
-    for index, wall in enumerate(walls):
+    mesh, mesh_digest = _load_mesh_with_digest(part.mesh_path)
+    carved = carve_container_mesh_walls_bounded(
+        mesh,
+        part.hollow_shell,
+        mesh_digest=mesh_digest,
+    )
+    if not (
+        carved.report.within_budget
+        and carved.report.opening_preserved
+        and carved.walls
+        and len(carved.mass_fractions) == len(carved.walls)
+    ):
+        return False
+    for index, (wall, frac) in enumerate(zip(carved.walls, carved.mass_fractions, strict=True)):
         name = f"{part.part_id}_wall_mesh_{index}"
         ET.SubElement(
             asset,
@@ -330,10 +368,10 @@ def _carved_geoms(body: ET.Element, part: PartSpec, asset: ET.Element) -> bool:
             mesh=name,
             group="3",
             rgba="0 0 0 0",
-            mass=str(part.mass_kg / len(walls)),
+            mass=str(part.mass_kg * frac),
             friction="0.8 0.005 0.0001",
         )
-    return bool(walls)
+    return True
 
 
 def _domain_continuum(part: PartSpec) -> ContinuumPartSpec:
@@ -699,12 +737,21 @@ class MuJoCoSession:
             for entity in self._ir.entities
             for part in entity.parts
         }
+        self._entity_support_states = {
+            entity.entity_id: entity.support_state for entity in self._ir.entities
+        }
         self._entity_obs_trajectories = self._build_entity_obs_trajectories()
         self._apply_timeline_at_time(0.0)
         self._initialize_velocities()
         self._forward()
         self._verify_flex_clearance()
-        initial_sample = capture_mujoco_diagnostics(self.model, self.data, self._owners)
+        initial_sample = capture_mujoco_diagnostics(
+            self.model,
+            self.data,
+            self._owners,
+            floor_z_m=self._ir.floor_z_m,
+            entity_meta=self._entity_support_states,
+        )
         self._attach_traj_errors(initial_sample)
         self._telemetry.append(initial_sample)
         self._flex_syncer = FlexVisualSyncer(self.model, self.data, self._ir, _continuum_grid)
@@ -733,7 +780,10 @@ class MuJoCoSession:
                     Rotation.from_quat(key.quat_wxyz, scalar_first=True),
                 )
                 for key in keys[1:]
+                if key.frame_idx > keys[0].frame_idx
             ]
+            if not obs_samples:
+                continue
             primary_body: int | None = None
             primary_offset = np.zeros(3, dtype=float)
             flex_ids: list[int] = []
@@ -782,9 +832,16 @@ class MuJoCoSession:
             if matched is None:
                 continue
             obs_origin, obs_rot = matched
+            rot_err_rad: float | None = None
             if primary_body is not None:
                 sim_pos = np.asarray(self.data.xpos[primary_body], dtype=float)
                 obs_pos = obs_origin + obs_rot.apply(primary_offset)
+                sim_quat = np.asarray(self.data.xquat[primary_body], dtype=float)
+                if np.isfinite(sim_quat).all() and float(np.linalg.norm(sim_quat)) > 1e-12:
+                    sim_rot = Rotation.from_quat(sim_quat, scalar_first=True)
+                    rot_err = float((sim_rot.inv() * obs_rot).magnitude())
+                    if math.isfinite(rot_err):
+                        rot_err_rad = rot_err
             else:
                 verts = [
                     self.data.flexvert_xpos[
@@ -798,9 +855,18 @@ class MuJoCoSession:
                     continue
                 sim_pos = np.mean(np.concatenate(verts, axis=0), axis=0)
                 obs_pos = obs_origin
-            sample.per_entity_traj_err_norm[entity_id] = float(
-                np.linalg.norm(sim_pos - obs_pos) / scale_m
-            )
+            pos_err = float(np.linalg.norm(sim_pos - obs_pos) / scale_m)
+            if not math.isfinite(pos_err):
+                continue
+            sample.per_entity_traj_err_norm[entity_id] = pos_err
+            if rot_err_rad is not None:
+                sample.per_entity_rot_err_rad[entity_id] = rot_err_rad
+            sample.per_entity_obs_samples[entity_id] = 1
+            local = sample.per_entity_diagnostics.get(entity_id)
+            if local is not None:
+                local.pos_err_norm = pos_err
+                local.rot_err_rad = rot_err_rad
+                local.observed_samples = 1
 
     def _verify_flex_clearance(self) -> None:
         for entity, part in self._ir.part_map().values():
@@ -988,7 +1054,13 @@ class MuJoCoSession:
             }
             impulse = _contact_metrics(self.model, self.data, set(released))[1]
             self._forward()
-            sample = capture_mujoco_diagnostics(self.model, self.data, self._owners)
+            sample = capture_mujoco_diagnostics(
+                self.model,
+                self.data,
+                self._owners,
+                floor_z_m=self._ir.floor_z_m,
+                entity_meta=self._entity_support_states,
+            )
             self._attach_traj_errors(sample)
             sample.handover_impulse_ns = impulse
             sample.handover_max_vel_jump_mps = max(
@@ -1202,7 +1274,12 @@ class MuJoCoSession:
         start = self.time_s
         self.step(num_steps)
         samples = [sample for sample in self._telemetry if sample.interval_end_s > start]
-        return summarize_diagnostics(samples, start, self.time_s)
+        return summarize_diagnostics(
+            samples,
+            start,
+            self.time_s,
+            entity_support_states=self._entity_support_states,
+        )
 
     def read_diagnostics_interval(self, interval: TimeInterval) -> PhysicsDiagnostics:
         if (
@@ -1223,6 +1300,7 @@ class MuJoCoSession:
             ),
             interval.start_s,
             interval.end_s,
+            entity_support_states=self._entity_support_states,
         )
 
     def render_views(

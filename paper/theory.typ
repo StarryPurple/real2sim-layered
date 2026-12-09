@@ -115,7 +115,7 @@ where $cal(G)_("IR")$ is an engine-agnostic _Factorized Multi-View Scene IR_, $c
 
 Existing monocular 4D paradigms exhibit three structural failure modes on composite interactions:
 1. *Visual-only 4D representations* (HAT-4D @hat4d, Topo-4DGS) fit observed appearance without equations of motion, contact forces, or autonomous rollout; they degrade sharply under $80\%$ prefix forecasting, external impulses, and zero human-in-the-loop correction (`HIF=0`).
-2. *Static rigid Real2Sim pipelines* (OVOW, global rigid simulation) assume monolithic rigid bodies, invariant topology, and unconditional physics activation; they diverge on topological splits, rigidify flexible attachments (e.g., backpack straps), and deadlock inside enclosed cavities.
+2. *Non-layered Real2Sim and deformable-mesh reconstruction pipelines* (global rigid simulation; deformable vertex-sequence methods such as OVOW, `arXiv:2606.31388v1`) split along opposite limits: global rigid pipelines assume monolithic rigid bodies, invariant topology, and unconditional physics activation—diverging on topological splits, rigidifying flexible attachments (e.g., backpack straps), and deadlocking inside enclosed cavities—while OVOW reconstructs deformable mesh sequences via direct vertex deformation without autonomous forward physics rollout, on-demand layered activation gating, or conditional physical verification across topological splits and enclosed cavities.
 3. *Single-pass VLMs and single-field estimators* miss discrete topological/containment events or exhibit severe uncalibrated overconfidence ($0.95$ confidence on misclassified regimes in local `Qwen3.5-4B` probes) when forced into mutually exclusive single-label buckets.
 
 = Two-Plane Orthogonal Entity/Part Scene IR <sec:ir>
@@ -309,7 +309,7 @@ Our architecture separates _specialized perceptual/geometric muscles_ from the _
 ]
 
 === Testable Hypotheses
-*H1 (Unified Real2Sim lift):* outperforms HAT-4D (`HIF=0`), static rigid Real2Sim (`OVOW + physics`), and always-on rigid simulation on Track A and Track B.
+*H1 (Unified Real2Sim lift):* outperforms HAT-4D (`HIF=0`), non-layered `OVOW + physics`, and always-on rigid simulation on Track A and Track B.
 *H2 (Orthogonal multi-view gain):* factorized Entity/Part representation outperforms mutually exclusive 5-way single-label routing on composite rigid-flexible and topological scenes.
 *H3 (Closed-loop necessity):* ablating $Phi_("bridge")$, $cal(H)_("cav")$, worthiness gating, or refinement rounds ($K = 0$ vs. $1$ vs. $2$–$3$) degrades handover stability, physical validity, and tail forecasting.
 

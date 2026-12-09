@@ -165,6 +165,7 @@ def _wait_for_clearance(
             if (
                 not advanced.stable
                 or not diagnostics.stable
+                or diagnostics.fatal_error
                 or any(diagnostics.warning_flags.values())
             ):
                 return False, steps + 1

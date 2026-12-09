@@ -1,0 +1,21 @@
+# Explicit 9-case P0 hard-regime ablation manifest for MVOIK-4D (with_gt).
+# Distinct from the 5-case default --probe split (DEFAULT_PROBE_MANIFEST); invoke explicitly via:
+#   real2sim-layered eval-dual-track --profile configs/profiles/sota_sam2_moge2_hy3d2_qwen27b_mujoco.yaml \
+#       --cases-file configs/experiments/p0_nine_case.yaml ...
+name: p0_nine_case
+description: >
+  Explicit 9-case P0 hard-regime ablation manifest covering rigid fall, peeling/topological split,
+  deformable pressing, multi-cup occlusion/shuffling, and container uncovering. Never conflate with
+  the 5-case default --probe manifest.
+split: with_gt
+profile: configs/profiles/sota_sam2_moge2_hy3d2_qwen27b_mujoco.yaml
+cases:
+  - 0005_brick_fall_2
+  - 0010_peel_pear_1
+  - 0014_press_ball_1
+  - 0016_press_toy_1
+  - 0017_press_toy_2
+  - 0019_press_plastic_bag_1
+  - 0023_shuffle_5
+  - 0029_cups_uncover_object
+  - 0031_cups_change_position

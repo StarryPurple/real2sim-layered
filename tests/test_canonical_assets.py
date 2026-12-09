@@ -29,6 +29,7 @@ from real2sim_layered.tools.geometry import (
 
 
 def _synthetic_case(tmp_path: Path, rgba: np.ndarray) -> MvoikCase:
+    tmp_path.mkdir(parents=True, exist_ok=True)
     frame_path = tmp_path / "0000.png"
     Image.fromarray(rgba, mode="RGBA").save(frame_path)
     return MvoikCase(
@@ -271,3 +272,107 @@ def test_front_surface_offset_independent_of_cone_tessellation(tmp_path: Path) -
         cone, target_size_m=(0.08, 0.10, 0.08), out_dir=tmp_path / "cone", asset_id="cone64"
     )
     assert rec.front_surface_offset_m == pytest.approx(0.05, abs=1e-3)
+
+
+def test_hunyuan_layered_cache_reuses_raw_mesh_across_target_sizes_and_invalidates_on_crop_change(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    rgba_a = np.zeros((64, 64, 4), dtype=np.uint8)
+    rgba_a[12:52, 12:52] = (200, 60, 40, 255)
+    case_a = _synthetic_case(tmp_path / "case_a", rgba_a)
+    tracks = InstanceTrackBundle(cutoff_frame=1, frame_indices=[0], instance_ids=["entity_0"])
+
+    raw_calls = 0
+
+    def fake_pipeline(**_kwargs: Any) -> list[trimesh.Trimesh]:
+        nonlocal raw_calls
+        raw_calls += 1
+        # Y-up box (X=0.5, Y_up=0.5, Z_fwd=1.0) -> Z-up canonical (X=0.5, Y=1.0, Z=0.5).
+        return [trimesh.creation.box(extents=(0.5, 0.5, 1.0))]
+
+    lifter = Hunyuan3DLifter(repo_dir=tmp_path, out_dir=tmp_path / "lifted", device="cpu")
+    monkeypatch.setattr(lifter, "_load_pipeline", lambda: fake_pipeline)
+
+    # 1. Cold run with target_size_m = (0.10, 0.10, 0.10) -> invokes raw generator once.
+    depth_small = CameraDepthBundle(
+        estimator_id="moge2_metric",
+        sizes_3d_by_instance={"entity_0": (0.10, 0.10, 0.10)},
+    )
+    rec_small = lifter.lift(case_a, tracks, depth_small).assets["entity_0"]
+    assert raw_calls == 1
+    assert rec_small.raw_generation_sha256 is not None
+    assert rec_small.raw_mesh_path is not None
+    assert rec_small.raw_mesh_path.is_file()
+    np.testing.assert_allclose(rec_small.size_m, (0.05, 0.10, 0.05), atol=1e-5)
+    assert rec_small.front_surface_offset_m == pytest.approx(0.05, abs=1e-4)
+
+    # 2. Change target_size_m -> Layer 1 raw mesh MUST be reused with ZERO raw generator re-runs.
+    depth_large = CameraDepthBundle(
+        estimator_id="moge2_metric",
+        sizes_3d_by_instance={"entity_0": (0.20, 0.20, 0.20)},
+    )
+    rec_large = lifter.lift(case_a, tracks, depth_large).assets["entity_0"]
+    assert raw_calls == 1
+    assert rec_large.raw_generation_sha256 == rec_small.raw_generation_sha256
+    assert rec_large.raw_mesh_path == rec_small.raw_mesh_path
+    np.testing.assert_allclose(rec_large.size_m, (0.10, 0.20, 0.10), atol=1e-5)
+    assert rec_large.front_surface_offset_m == pytest.approx(0.10, abs=1e-4)
+
+    # 3. Change crop pixels -> Layer 1 MUST miss and re-invoke raw generator.
+    rgba_b = rgba_a.copy()
+    rgba_b[20:44, 20:44] = (40, 120, 210, 255)
+    case_b = _synthetic_case(tmp_path / "case_b", rgba_b)
+    rec_b = lifter.lift(case_b, tracks, depth_large).assets["entity_0"]
+    assert raw_calls == 2
+    assert rec_b.raw_generation_sha256 != rec_small.raw_generation_sha256
+    assert rec_b.raw_mesh_path is not None
+    assert rec_b.raw_mesh_path != rec_small.raw_mesh_path
+    assert rec_b.raw_mesh_path.is_file()
+
+    # No stray .tmp files left behind anywhere in output directory.
+    assert not list((tmp_path / "lifted").rglob("*.tmp"))
+
+
+def test_hunyuan_fallback_never_poisons_shared_raw_cache(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """R2 regression: a failed/fallback generation must never overwrite a valid raw cache slot."""
+    rgba = np.zeros((64, 64, 4), dtype=np.uint8)
+    rgba[16:48, 16:48] = (200, 90, 50, 255)
+    case = _synthetic_case(tmp_path / "case_fb", rgba)
+    tracks = InstanceTrackBundle(cutoff_frame=1, frame_indices=[0], instance_ids=["entity_0"])
+    depth = CameraDepthBundle(
+        estimator_id="moge2_metric",
+        sizes_3d_by_instance={"entity_0": (0.10, 0.10, 0.10)},
+    )
+
+    calls = 0
+
+    def failing_then_succeeding(clean_crop: np.ndarray) -> tuple[trimesh.Trimesh, bool]:
+        nonlocal calls
+        calls += 1
+        _ = clean_crop
+        if calls == 1:
+            return trimesh.creation.box(extents=(0.2, 0.2, 0.2)), True
+        return trimesh.creation.box(extents=(0.5, 0.5, 1.0)), False
+
+    lifter = Hunyuan3DLifter(
+        repo_dir=tmp_path,
+        out_dir=tmp_path / "lifted_fb",
+        raw_cache_dir=tmp_path / "shared_raw",
+        device="cpu",
+    )
+    monkeypatch.setattr(lifter, "_run_shape_pipeline", failing_then_succeeding)
+
+    rec1 = lifter.lift(case, tracks, depth).assets["entity_0"]
+    assert calls == 1
+    assert rec1.raw_mesh_path is None
+    assert rec1.raw_generation_sha256 is None
+    assert not list((tmp_path / "shared_raw").rglob("*.glb"))
+
+    # Next attempt must NOT be poisoned by the prior fallback and must invoke real generation.
+    rec2 = lifter.lift(case, tracks, depth).assets["entity_0"]
+    assert calls == 2
+    assert rec2.raw_mesh_path is not None
+    assert rec2.raw_mesh_path.is_file()
+    assert rec2.raw_generation_sha256 is not None

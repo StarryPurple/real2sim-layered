@@ -14,7 +14,15 @@ from real2sim_layered.agent.handover import (
     read_session_diagnostics,
     run_clearance_and_inject,
 )
-from real2sim_layered.agent.orchestrator import execute_factorized_scene
+from real2sim_layered.agent.orchestrator import (
+    _check_observation_consistency,
+    _diagnostic_loss,
+    _has_physical_trigger,
+    _run_replay,
+    build_committed_execution_ir,
+    execute_factorized_scene,
+    recheck_committed_execution,
+)
 from real2sim_layered.agent.ray_contact import (
     _floor_feasible_range,
     _scale_entity_keyframes_on_ray,
@@ -29,6 +37,7 @@ from real2sim_layered.schemas import (
     CameraSpec,
     ConstitutiveKind,
     ContinuumPartSpec,
+    EntityLocalDiagnostics,
     EntitySpec,
     FactorizedSceneIR,
     ForcingKind,
@@ -44,6 +53,7 @@ from real2sim_layered.schemas import (
     PipelineProfile,
     SceneEventKind,
     StiffnessTier,
+    SupportState,
 )
 from real2sim_layered.schemas.models import Vec3
 from real2sim_layered.schemas.pipeline import (
@@ -720,3 +730,442 @@ def test_worthiness_rejects_visible_l3_trajectory_collapse_and_keeps_true_fall()
     )
     occ_res = _run_mj(occluded_ir)
     assert occ_res.committed_modes["held_obj"] == ActivationMode.L3_AUTONOMOUS
+
+
+def test_unknown_support_stationary_platform_gets_zero_replay_floating_and_no_jitter_trigger() -> (
+    None
+):
+    """Static elevated object with UNKNOWN support must not eat replay floating penalty or jitter N3."""
+    gingerbread = EntitySpec(
+        entity_id="gingerbread",
+        label="gingerbread",
+        forcing=ForcingKind.AUTONOMOUS,
+        observability=ObservabilityKind.FULLY_VISIBLE,
+        support_state=SupportState.UNKNOWN,
+        parts=[PartSpec(part_id="gb_body", label="gb_body", size_m=(0.08, 0.08, 0.10))],
+        keyframes=[
+            KeyframePose(frame_idx=0, position=(0.0, 0.0, 0.30)),
+            # Sub-centimeter tracking jitter (< 0.015 m) on an unmodeled raised platform.
+            KeyframePose(frame_idx=5, position=(0.004, -0.003, 0.302)),
+            KeyframePose(frame_idx=10, position=(0.002, 0.002, 0.298)),
+        ],
+    )
+    ir = FactorizedSceneIR(
+        case_token="static_platform_0017",
+        num_frames=11,
+        fps=10.0,
+        floor_z_m=0.0,
+        entities=[gingerbread],
+    )
+    assert not _has_physical_trigger(ir, gingerbread)
+
+    replay_diag = _run_replay(ir, RepairBackend(), num_steps=11)
+    assert replay_diag.execution_stage == "replay_baseline"
+    assert replay_diag.floating_ratio == 0.0
+    assert replay_diag.per_entity_floating_ratio["gingerbread"] == 0.0
+    assert replay_diag.per_entity_diagnostics["gingerbread"].floating_ratio == 0.0
+    assert _diagnostic_loss(replay_diag, ObservabilityKind.FULLY_VISIBLE) == 0.0
+
+    # Even if a synthetic replay diagnostic sets floating_ratio=1.0 under UNKNOWN support,
+    # _diagnostic_loss must not charge unmodeled support as a confirmed violation.
+    synthetic_replay = PhysicsDiagnostics(
+        backend_id="repair",
+        num_steps=10,
+        stable=True,
+        execution_stage="replay_baseline",
+        floating_ratio=1.0,
+        per_entity_diagnostics={
+            "gingerbread": EntityLocalDiagnostics(
+                floating_ratio=1.0, support_state=SupportState.UNKNOWN
+            )
+        },
+    )
+    assert _diagnostic_loss(synthetic_replay, ObservabilityKind.FULLY_VISIBLE) == 0.0
+
+    # Disproved support IS a confirmed replay floating violation and physical trigger.
+    disproved = gingerbread.model_copy(update={"support_state": SupportState.DISPROVED})
+    ir_disproved = ir.model_copy(update={"entities": [disproved]})
+    assert _has_physical_trigger(ir_disproved, disproved)
+    disproved_replay = _run_replay(ir_disproved, RepairBackend(), num_steps=11)
+    assert disproved_replay.per_entity_floating_ratio["gingerbread"] == 1.0
+    assert disproved_replay.per_entity_diagnostics["gingerbread"].floating_ratio == 1.0
+
+
+def test_local_diagnostics_decontaminate_unrelated_floating_and_penetration() -> None:
+    """An unrelated floating/penetrating entity must not pollute a clean entity's loss or verdict."""
+    clean = _entity("clean", (0.0, 0.0, 0.05))
+    clean.keyframes = [
+        KeyframePose(frame_idx=0, position=(0.0, 0.0, 0.05)),
+        KeyframePose(frame_idx=4, position=(0.10, 0.0, 0.05)),
+    ]
+    polluter = _entity("polluter", (0.8, 0.0, 0.50))
+    polluter.support_state = SupportState.DISPROVED
+
+    clean_local = EntityLocalDiagnostics(
+        max_pen_norm=0.0,
+        flex_max_pen_norm=0.0,
+        floating_ratio=0.0,
+        pos_err_norm=0.05,
+        rot_err_rad=0.10,
+        observed_samples=4,
+        support_state=SupportState.OBSERVED,
+    )
+    bad_local = EntityLocalDiagnostics(
+        max_pen_norm=0.65,
+        flex_max_pen_norm=0.40,
+        floating_ratio=1.0,
+        pos_err_norm=2.5,
+        rot_err_rad=2.8,
+        observed_samples=4,
+        support_state=SupportState.DISPROVED,
+    )
+    solo_diag = PhysicsDiagnostics(
+        backend_id="mujoco",
+        num_steps=10,
+        stable=True,
+        fatal_error=False,
+        scale_normalized_max_pen=0.0,
+        floating_ratio=0.0,
+        per_entity_diagnostics={"clean": clean_local},
+    )
+    mixed_diag = PhysicsDiagnostics(
+        backend_id="mujoco",
+        num_steps=10,
+        stable=False,
+        fatal_error=False,
+        scale_normalized_max_pen=0.65,
+        flex_scale_normalized_max_pen=0.40,
+        floating_ratio=0.95,
+        per_entity_diagnostics={"clean": clean_local, "polluter": bad_local},
+    )
+
+    solo_clean = entity_diagnostics(solo_diag, clean)
+    mixed_clean = entity_diagnostics(mixed_diag, clean)
+    assert is_physically_consistent(mixed_clean)[0]
+    assert mixed_clean.floating_ratio == 0.0
+    assert mixed_clean.scale_normalized_max_pen == 0.0
+    assert _diagnostic_loss(mixed_clean, clean.observability) == pytest.approx(
+        _diagnostic_loss(solo_clean, clean.observability)
+    )
+    assert _check_observation_consistency(clean, mixed_clean) is True
+
+    mixed_polluter = entity_diagnostics(mixed_diag, polluter)
+    assert not is_physically_consistent(mixed_polluter)[0]
+    assert _check_observation_consistency(polluter, mixed_polluter) is False
+
+    # Global fatal_error MUST still mark every entity fatally inconsistent.
+    fatal_diag = mixed_diag.model_copy(update={"fatal_error": True})
+    assert not is_physically_consistent(entity_diagnostics(fatal_diag, clean))[0]
+
+
+def test_missing_observation_samples_are_never_treated_as_zero_error() -> None:
+    """observed_samples=0 / pos_err_norm=None must remain None and never silently pass as 0 error."""
+    visible_entity = _entity("vis", (0.0, 0.0, 0.05))
+    visible_entity.keyframes = [
+        KeyframePose(frame_idx=0, position=(0.0, 0.0, 0.05)),
+        KeyframePose(frame_idx=10, position=(0.20, 0.0, 0.05)),
+    ]
+    missing_local = EntityLocalDiagnostics(
+        max_pen_norm=0.0,
+        floating_ratio=0.0,
+        pos_err_norm=None,
+        rot_err_rad=None,
+        observed_samples=0,
+        support_state=SupportState.OBSERVED,
+    )
+    diag = PhysicsDiagnostics(
+        backend_id="mujoco",
+        num_steps=10,
+        stable=True,
+        per_entity_diagnostics={"vis": missing_local},
+    )
+    scoped = entity_diagnostics(diag, visible_entity)
+    assert scoped.per_entity_traj_err_norm == {}
+    assert scoped.per_entity_rot_err_rad == {}
+    assert scoped.per_entity_obs_samples == {"vis": 0}
+    assert _check_observation_consistency(visible_entity, scoped) is None
+
+    # End-to-end with a backend emitting per_entity_diagnostics with observed_samples=0:
+    # fully visible entity with >=2 keyframes must NOT be promoted to L3_AUTONOMOUS.
+    class MissingObsSession(RepairSession):
+        def read_diagnostics(self, num_steps: TimeInterval | int) -> PhysicsDiagnostics:
+            assert isinstance(num_steps, TimeInterval)
+            self.intervals.append(num_steps)
+            replay = all(entity.is_kinematic_carrier for entity in self.ir.entities)
+            return PhysicsDiagnostics(
+                backend_id=self.backend_id,
+                num_steps=max(1, round(self.time_s / 0.002)),
+                stable=True,
+                scale_normalized_max_pen=0.1 if replay else 0.0,
+                per_entity_diagnostics={
+                    "vis": EntityLocalDiagnostics(
+                        max_pen_norm=0.1 if replay else 0.0,
+                        observed_samples=0,
+                        pos_err_norm=None,
+                    )
+                },
+            )
+
+    class MissingObsBackend(RepairBackend):
+        def compile(self, ir: FactorizedSceneIR) -> RepairSession:
+            session = MissingObsSession(ir, self)
+            self.sessions.append(session)
+            return session
+
+    ir = FactorizedSceneIR(
+        case_token="missing_obs", num_frames=12, fps=10.0, entities=[visible_entity]
+    )
+    res = _execute(ir, MissingObsBackend(), num_steps=12)
+    assert res.verdicts[0].obs_consistent is None
+    assert res.committed_modes["vis"] == ActivationMode.L0_LOW_GAIN
+
+
+def test_observation_consistency_checks_rotation_and_observability_tiers() -> None:
+    """Rotation error contributes to both _diagnostic_loss and _check_observation_consistency."""
+    ent = _entity("cube", (0.0, 0.0, 0.05))
+    good_pos_bad_rot = PhysicsDiagnostics(
+        backend_id="mujoco",
+        num_steps=10,
+        stable=True,
+        per_entity_diagnostics={
+            "cube": EntityLocalDiagnostics(
+                pos_err_norm=0.10,
+                rot_err_rad=1.10,
+                observed_samples=5,
+            )
+        },
+    )
+    scoped = entity_diagnostics(good_pos_bad_rot, ent)
+    assert _check_observation_consistency(ent, scoped) is False
+    # Same 1.10 rad error is tolerated under CONTACT_OCCLUDED (<= 1.25 rad) and ignored if ENCLOSED.
+    occluded = ent.model_copy(update={"observability": ObservabilityKind.CONTACT_OCCLUDED})
+    assert _check_observation_consistency(occluded, scoped) is True
+    enclosed = ent.model_copy(update={"observability": ObservabilityKind.ENCLOSED_UNOBSERVED})
+    assert _check_observation_consistency(enclosed, scoped) is True
+
+    # Rotation error increases visual loss proportionally to observability_visual_weight.
+    no_rot = entity_diagnostics(
+        PhysicsDiagnostics(
+            backend_id="mujoco",
+            num_steps=10,
+            stable=True,
+            per_entity_diagnostics={
+                "cube": EntityLocalDiagnostics(
+                    pos_err_norm=0.10, rot_err_rad=0.0, observed_samples=5
+                )
+            },
+        ),
+        ent,
+    )
+    loss_rot = _diagnostic_loss(scoped, ObservabilityKind.FULLY_VISIBLE)
+    loss_no_rot = _diagnostic_loss(no_rot, ObservabilityKind.FULLY_VISIBLE)
+    assert loss_rot - loss_no_rot == pytest.approx(0.5 * (1.10 / math.pi), abs=1e-6)
+
+
+def test_recheck_committed_execution_downgrades_drifting_l3_in_mixed_mode() -> None:
+    """Committed mixed-mode recheck stamps execution_stage and downgrades drifting L3 entities."""
+    from real2sim_layered.sim.backends.mujoco import MuJoCoBackend
+
+    falling = EntitySpec(
+        entity_id="falling_box",
+        label="falling_box",
+        forcing=ForcingKind.AUTONOMOUS,
+        observability=ObservabilityKind.FULLY_VISIBLE,
+        support_state=SupportState.DISPROVED,
+        parts=[PartSpec(part_id="falling_body", label="falling_body", size_m=(0.08, 0.08, 0.08))],
+        keyframes=[
+            KeyframePose(
+                frame_idx=f,
+                position=(0.0, 0.0, max(0.04, 0.25 - 0.5 * 9.81 * (f / 10.0) ** 2)),
+            )
+            for f in range(10)
+        ],
+    )
+    hovering = EntitySpec(
+        entity_id="hovering_box",
+        label="hovering_box",
+        forcing=ForcingKind.AUTONOMOUS,
+        observability=ObservabilityKind.FULLY_VISIBLE,
+        support_state=SupportState.UNKNOWN,
+        parts=[PartSpec(part_id="hovering_body", label="hovering_body", size_m=(0.08, 0.08, 0.08))],
+        keyframes=[
+            KeyframePose(frame_idx=0, position=(0.5, 0.0, 0.25)),
+            KeyframePose(frame_idx=9, position=(0.5, 0.0, 0.25)),
+        ],
+    )
+    ood_entity = EntitySpec(
+        entity_id="fluid_ood",
+        label="fluid_ood",
+        parts=[
+            PartSpec(
+                part_id="fluid_part",
+                label="fluid_part",
+                constitutive=ConstitutiveKind.FLUID_OR_MULTIPHYSICS,
+            )
+        ],
+        keyframes=[KeyframePose(frame_idx=0, position=(1.0, 0.0, 0.1))],
+    )
+    ir = FactorizedSceneIR(
+        case_token="mixed_recheck",
+        num_frames=10,
+        fps=10.0,
+        floor_z_m=0.0,
+        entities=[falling, hovering, ood_entity],
+    )
+    initial_modes = {
+        "falling_box": ActivationMode.L3_AUTONOMOUS,
+        "hovering_box": ActivationMode.L3_AUTONOMOUS,
+        "fluid_ood": ActivationMode.L0_OOD,
+    }
+
+    built = build_committed_execution_ir(ir, initial_modes)
+    assert built is not None
+    assert [e.entity_id for e in built.entities] == ["falling_box", "hovering_box"]
+
+    recheck = recheck_committed_execution(ir, initial_modes, MuJoCoBackend(), num_steps=10)
+    assert recheck.diagnostics is not None
+    assert recheck.diagnostics.execution_stage == "committed_mixed_mode"
+    assert recheck.downgraded_entities == ["hovering_box"]
+    assert recheck.committed_modes["falling_box"] == ActivationMode.L3_AUTONOMOUS
+    assert recheck.committed_modes["hovering_box"] == ActivationMode.L0_LOW_GAIN
+    assert recheck.committed_modes["fluid_ood"] == ActivationMode.L0_OOD
+    assert recheck.consistent is True
+    # Downgraded entity must now be compiled as kinematic in the final IR.
+    final_by_id = {entity.entity_id: entity for entity in recheck.ir.entities}
+    assert final_by_id["falling_box"].is_kinematic_carrier is False
+    assert final_by_id["hovering_box"].is_kinematic_carrier is True
+
+
+def test_airborne_ballistic_freefall_before_landing_commits_l3() -> None:
+    """R1 regression: 8cm block falling from 2.0m at 60fps for 10 frames stays airborne and commits L3."""
+    from real2sim_layered.sim.backends.mujoco import MuJoCoBackend
+    from real2sim_layered.sim.registry import BackendRegistry
+
+    kfs = [
+        KeyframePose(
+            frame_idx=f,
+            position=(0.0, 0.0, 2.0 - 0.5 * 9.81 * (f / 60.0) ** 2),
+        )
+        for f in range(10)
+    ]
+    ir = FactorizedSceneIR(
+        case_token="airborne_drop",
+        num_frames=10,
+        fps=60.0,
+        floor_z_m=0.0,
+        entities=[
+            EntitySpec(
+                entity_id="drop_block",
+                label="drop_block",
+                forcing=ForcingKind.AUTONOMOUS,
+                observability=ObservabilityKind.FULLY_VISIBLE,
+                support_state=SupportState.DISPROVED,
+                parts=[PartSpec(part_id="drop_body", label="drop_body", size_m=(0.08, 0.08, 0.08))],
+                keyframes=kfs,
+            )
+        ],
+    )
+    registry = BackendRegistry()
+    registry.register(MuJoCoBackend())
+    profile = PipelineProfile(
+        profile_name="airborne_test",
+        mask_tracker="mask",
+        asset_lifter="lifter",
+        part_decomposer="parts",
+        reasoner=ReasonerProfile(plugin_id="reasoner"),
+        physics_backend="mujoco",
+        visual_renderer="renderer",
+    )
+    result = execute_factorized_scene(ir, profile, registry, num_steps=10)
+    assert result.committed_modes["drop_block"] == ActivationMode.L3_AUTONOMOUS
+    recheck = recheck_committed_execution(
+        result.ir, result.committed_modes, MuJoCoBackend(), num_steps=10
+    )
+    assert recheck.consistent is True
+    assert recheck.committed_modes["drop_block"] == ActivationMode.L3_AUTONOMOUS
+
+
+def test_recheck_cascading_downgrade_converges_to_fixed_point() -> None:
+    """R1+R2 regression: when downgrading A causes B to fail on round 2, B is also downgraded."""
+    from real2sim_layered.schemas import EntityLocalDiagnostics
+
+    class CascadingBackend(RepairBackend):
+        def __init__(self) -> None:
+            super().__init__()
+            self.call_count = 0
+
+        def compile(self, ir: FactorizedSceneIR) -> RepairSession:
+            self.call_count += 1
+            call_idx = self.call_count
+
+            class CascadingSession(RepairSession):
+                def read_diagnostics(self, num_steps: TimeInterval | int) -> PhysicsDiagnostics:
+                    _ = num_steps
+                    if call_idx == 1:
+                        # Round 1: ent_a fails penetration, ent_b passes.
+                        return PhysicsDiagnostics(
+                            backend_id=self.backend_id,
+                            num_steps=10,
+                            stable=True,
+                            scale_normalized_max_pen=0.25,
+                            per_entity_diagnostics={
+                                "ent_a": EntityLocalDiagnostics(
+                                    max_pen_norm=0.25, pos_err_norm=0.05, observed_samples=5
+                                ),
+                                "ent_b": EntityLocalDiagnostics(
+                                    max_pen_norm=0.01, pos_err_norm=0.05, observed_samples=5
+                                ),
+                            },
+                        )
+                    if call_idx == 2:
+                        # Round 2 (after ent_a became kinematic): ent_b now fails penetration!
+                        return PhysicsDiagnostics(
+                            backend_id=self.backend_id,
+                            num_steps=10,
+                            stable=True,
+                            scale_normalized_max_pen=0.22,
+                            per_entity_diagnostics={
+                                "ent_a": EntityLocalDiagnostics(
+                                    max_pen_norm=0.0, pos_err_norm=0.0, observed_samples=5
+                                ),
+                                "ent_b": EntityLocalDiagnostics(
+                                    max_pen_norm=0.22, pos_err_norm=0.05, observed_samples=5
+                                ),
+                            },
+                        )
+                    # Round 3 (both kinematic): fully consistent!
+                    return PhysicsDiagnostics(
+                        backend_id=self.backend_id,
+                        num_steps=10,
+                        stable=True,
+                        scale_normalized_max_pen=0.0,
+                        per_entity_diagnostics={
+                            "ent_a": EntityLocalDiagnostics(
+                                max_pen_norm=0.0, pos_err_norm=0.0, observed_samples=5
+                            ),
+                            "ent_b": EntityLocalDiagnostics(
+                                max_pen_norm=0.0, pos_err_norm=0.0, observed_samples=5
+                            ),
+                        },
+                    )
+
+            return CascadingSession(ir, self)
+
+    ir = FactorizedSceneIR(
+        case_token="cascade_test",
+        num_frames=10,
+        fps=10.0,
+        entities=[
+            _entity("ent_a"),
+            _entity("ent_b"),
+        ],
+    )
+    modes = {
+        "ent_a": ActivationMode.L3_AUTONOMOUS,
+        "ent_b": ActivationMode.L3_AUTONOMOUS,
+    }
+    recheck = recheck_committed_execution(ir, modes, CascadingBackend(), num_steps=10)
+    assert recheck.consistent is True
+    assert recheck.committed_modes["ent_a"] == ActivationMode.L0_LOW_GAIN
+    assert recheck.committed_modes["ent_b"] == ActivationMode.L0_LOW_GAIN
+    assert recheck.downgraded_entities == ["ent_a", "ent_b"]

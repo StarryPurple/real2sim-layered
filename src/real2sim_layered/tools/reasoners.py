@@ -48,6 +48,7 @@ from real2sim_layered.tools.vlm import (
     OpenAICompatVlmClient,
     _ground_keyframes_from_depth,
     _normalize_ir_mechanics,
+    annotate_ir_support_states,
 )
 
 
@@ -249,7 +250,8 @@ class HeuristicFactorizedReasoner:
             handover_windows=windows,
             reasoner_tag=self.capability.plugin_id,
         )
-        return _normalize_ir_mechanics(_ground_keyframes_from_depth(ir, depth))
+        grounded = _ground_keyframes_from_depth(ir, depth)
+        return annotate_ir_support_states(_normalize_ir_mechanics(grounded), depth)
 
     def refine(
         self,

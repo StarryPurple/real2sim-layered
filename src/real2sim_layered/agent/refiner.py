@@ -19,13 +19,17 @@ def is_physically_consistent(
     max_vel_jump_mps: float = 4.0,
     max_flex_pen_ratio: float = 0.2,
 ) -> tuple[bool, list[str]]:
-    """Reject divergence, warnings, cavity conflict and excessive physical residuals."""
+    """Reject fatal solver errors, warnings, cavity conflict and excessive local residuals."""
     if not all(
         math.isfinite(value) and value >= 0
         for value in (max_pen_ratio, max_floating_ratio, max_vel_jump_mps, max_flex_pen_ratio)
     ):
         raise ValueError("diagnostic thresholds must be finite and nonnegative")
-    failures = []
+    failures: list[str] = []
+    if diag.fatal_error:
+        failures.append("fatal solver error detected")
+    elif not diag.stable:
+        failures.append("solver is unstable")
     for name, limit in (
         ("scale_normalized_max_pen", max_pen_ratio),
         ("flex_scale_normalized_max_pen", max_flex_pen_ratio),
@@ -35,8 +39,6 @@ def is_physically_consistent(
         value = getattr(diag, name)
         if not math.isfinite(value) or value > limit:
             failures.append(f"{name}={value!r} exceeds {limit!r} or is nonfinite")
-    if not diag.stable:
-        failures.append("solver is unstable")
     if diag.cavity_conflict_detected:
         failures.append("cavity conflict detected")
     failures.extend(

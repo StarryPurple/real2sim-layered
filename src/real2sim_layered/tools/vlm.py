@@ -39,6 +39,8 @@ from real2sim_layered.schemas import (
     SceneEventKind,
     SceneEventSpec,
     StiffnessTier,
+    SupportEvidence,
+    SupportState,
     VlmConfig,
 )
 from real2sim_layered.schemas.models import QuatWxyz
@@ -75,6 +77,13 @@ _GEOMETRY_FIELDS = (
     "size_m",
     "local_offset_m",
 )
+_SUPPORT_TOLERANCE_M = 0.03
+_SUPPORT_CONFIDENCE_THRESHOLD = 0.4
+_FREE_FALL_ACCEL_THRESHOLD_MPS2 = -5.0
+_FALL_DROP_MIN_M = 0.04
+_FALL_SEGMENT_ACCEL_THRESHOLD_MPS2 = -3.0
+
+BoundsByEntity = Mapping[str, Mapping[int, tuple[np.ndarray, np.ndarray]]]
 
 
 def _default_hollow_shell(
@@ -193,7 +202,7 @@ def _normalize_ir_mechanics(ir: FactorizedSceneIR) -> FactorizedSceneIR:
         seen_ids.add(constraint.constraint_id)
         valid_constraints.append(constraint)
     revised.constraints = valid_constraints
-    # Keep welded targets dynamic so MuJoCo compiles a physical weld without muting collisions.
+    # Keep coupled targets dynamic so bilateral_coupling enforces a physical constraint without muting collisions.
     for constraint in valid_constraints:
         if constraint.kind == MechanicsConstraintKind.BILATERAL_COUPLING:
             ent_a, _ = parts_by_id[constraint.part_a]
@@ -296,32 +305,35 @@ def _unit_orientation(quaternion: QuatWxyz) -> QuatWxyz:
 def _ground_keyframes_from_depth(
     ir: FactorizedSceneIR, depth: CameraDepthBundle | None
 ) -> FactorizedSceneIR:
-    """Lock tracked entities to real MoGe-2 metric 3D trajectories so VLM never hallucinates poses."""
-    if depth is None or not depth.positions_3d_by_instance:
-        return ir
+    """Lock tracked entities to real metric 3D trajectories and annotate tri-state support."""
     revised = ir.model_copy(deep=True)
-    for entity in revised.entities:
-        traj = depth.positions_3d_by_instance.get(entity.entity_id)
-        if not traj and entity.split_parent_id:
-            traj = depth.positions_3d_by_instance.get(entity.split_parent_id)
-        if not traj:
-            continue
-        orientations = dict(depth.orientations_3d_by_instance.get(entity.entity_id, []))
-        if not orientations and entity.split_parent_id:
-            orientations = dict(depth.orientations_3d_by_instance.get(entity.split_parent_id, []))
-        if len(traj) > 16:
-            picks = sorted({round(i * (len(traj) - 1) / 15) for i in range(16)})
-            traj = [traj[p] for p in picks]
-        entity.keyframes = [
-            KeyframePose(
-                frame_idx=int(frame_idx),
-                position=(float(pos[0]), float(pos[1]), float(pos[2])),
-                quat_wxyz=_unit_orientation(orientations.get(int(frame_idx), (1.0, 0.0, 0.0, 0.0))),
-                scale=(1.0, 1.0, 1.0),
-            )
-            for frame_idx, pos in traj
-        ]
-    return revised
+    if depth is not None and depth.positions_3d_by_instance:
+        for entity in revised.entities:
+            traj = depth.positions_3d_by_instance.get(entity.entity_id)
+            if not traj and entity.split_parent_id:
+                traj = depth.positions_3d_by_instance.get(entity.split_parent_id)
+            if not traj:
+                continue
+            orientations = dict(depth.orientations_3d_by_instance.get(entity.entity_id, []))
+            if not orientations and entity.split_parent_id:
+                orientations = dict(
+                    depth.orientations_3d_by_instance.get(entity.split_parent_id, [])
+                )
+            if len(traj) > 16:
+                picks = sorted({round(i * (len(traj) - 1) / 15) for i in range(16)})
+                traj = [traj[p] for p in picks]
+            entity.keyframes = [
+                KeyframePose(
+                    frame_idx=int(frame_idx),
+                    position=(float(pos[0]), float(pos[1]), float(pos[2])),
+                    quat_wxyz=_unit_orientation(
+                        orientations.get(int(frame_idx), (1.0, 0.0, 0.0, 0.0))
+                    ),
+                    scale=(1.0, 1.0, 1.0),
+                )
+                for frame_idx, pos in traj
+            ]
+    return annotate_ir_support_states(revised, depth)
 
 
 def _preserve_part_geometry(
@@ -427,7 +439,7 @@ def _perception_context(
                 entity.keyframes = [
                     pose for pose in entity.keyframes if pose.frame_idx < visible_frames
                 ]
-            context["motion_telemetry"] = _motion_telemetry(grounded)
+            context["motion_telemetry"] = _motion_telemetry(grounded, depth=depth)
     return json.dumps(context)
 
 
@@ -445,44 +457,295 @@ def _pose_bounds(entity: EntitySpec, pose: KeyframePose) -> tuple[np.ndarray, np
     )
 
 
-def _motion_telemetry(ir: FactorizedSceneIR) -> dict[str, Any]:
-    bounds = {
+def _sorted_unique_poses(entity: EntitySpec) -> list[KeyframePose]:
+    return sorted(
+        {pose.frame_idx: pose for pose in entity.keyframes}.values(),
+        key=lambda pose: pose.frame_idx,
+    )
+
+
+def _scene_pose_bounds(
+    ir: FactorizedSceneIR,
+) -> dict[str, dict[int, tuple[np.ndarray, np.ndarray]]]:
+    return {
         entity.entity_id: {pose.frame_idx: _pose_bounds(entity, pose) for pose in entity.keyframes}
         for entity in ir.entities
     }
-    telemetry = {}
-    for entity in ir.entities:
-        poses = sorted(
-            {pose.frame_idx: pose for pose in entity.keyframes}.values(),
-            key=lambda pose: pose.frame_idx,
-        )
-        acceleration = None
-        if len(poses) >= 3:
-            times = np.asarray([pose.frame_idx / ir.fps for pose in poses])
-            velocities = np.diff([pose.position[2] for pose in poses]) / np.diff(times)
-            acceleration = float(np.median(np.diff(velocities) / ((times[2:] - times[:-2]) * 0.5)))
-        supported = []
-        suspended = []
-        for pose in poses:
-            bottom, top = bounds[entity.entity_id][pose.frame_idx]
-            if bottom[2] <= ir.floor_z_m + 0.028:
+
+
+def _depth_support_evidence(
+    entity: EntitySpec, depth: CameraDepthBundle | None
+) -> SupportEvidence | None:
+    if depth is None:
+        return None
+    evidence = depth.support_evidence_by_instance.get(entity.entity_id)
+    if evidence is None and entity.split_parent_id:
+        evidence = depth.support_evidence_by_instance.get(entity.split_parent_id)
+    return evidence
+
+
+def _vertical_kinematics(
+    poses: list[KeyframePose], fps: float
+) -> tuple[float | None, np.ndarray, np.ndarray]:
+    if len(poses) < 3:
+        empty = np.empty(0, dtype=np.float64)
+        return None, empty, empty
+    times = np.asarray([pose.frame_idx / fps for pose in poses], dtype=np.float64)
+    zs = np.asarray([pose.position[2] for pose in poses], dtype=np.float64)
+    velocities = np.diff(zs) / np.diff(times)
+    accels = np.diff(velocities) / ((times[2:] - times[:-2]) * 0.5)
+    return float(np.median(accels)), velocities, accels
+
+
+def _is_supported_by_other_entity(
+    entity_id: str,
+    frame_idx: int,
+    bottom: np.ndarray,
+    top: np.ndarray,
+    bounds: BoundsByEntity,
+) -> bool:
+    return any(
+        identity != entity_id
+        and other_bottom[2] < bottom[2]
+        and abs(other_top[2] - bottom[2]) <= _SUPPORT_TOLERANCE_M
+        and bool(np.all(other_top[:2] >= bottom[:2]))
+        and bool(np.all(top[:2] >= other_bottom[:2]))
+        for identity, frames in bounds.items()
+        if frame_idx in frames
+        for other_bottom, other_top in [frames[frame_idx]]
+    )
+
+
+def _classify_frame_support(
+    entity: EntitySpec,
+    poses: list[KeyframePose],
+    bounds: BoundsByEntity,
+    *,
+    floor_z_m: float,
+    floor_trusted: bool,
+) -> tuple[list[int], list[int], list[int]]:
+    entity_bounds = bounds.get(entity.entity_id, {})
+    floor_frames: list[int] = []
+    entity_frames: list[int] = []
+    elevated_frames: list[int] = []
+    for pose in poses:
+        frame_bounds = entity_bounds.get(pose.frame_idx)
+        bottom, top = _pose_bounds(entity, pose) if frame_bounds is None else frame_bounds
+        if floor_trusted and float(bottom[2]) <= floor_z_m + _SUPPORT_TOLERANCE_M:
+            floor_frames.append(pose.frame_idx)
+        elif _is_supported_by_other_entity(entity.entity_id, pose.frame_idx, bottom, top, bounds):
+            entity_frames.append(pose.frame_idx)
+        else:
+            elevated_frames.append(pose.frame_idx)
+    return floor_frames, entity_frames, elevated_frames
+
+
+def _sustained_fall_acceleration(
+    poses: list[KeyframePose],
+    elevated_set: set[int],
+    velocities: np.ndarray,
+    accels: np.ndarray,
+) -> float | None:
+    """Return median downward acceleration of a sustained elevated falling run, if any."""
+    if len(poses) < 3 or not elevated_set:
+        return None
+    zs = [pose.position[2] for pose in poses]
+    n = len(poses)
+    idx = 0
+    best_accel: float | None = None
+    while idx < n - 1:
+        if zs[idx + 1] >= zs[idx]:
+            idx += 1
+            continue
+        start = idx
+        while idx < n - 1 and zs[idx + 1] < zs[idx]:
+            idx += 1
+        end = idx
+        elevated_interior = [k for k in range(start + 1, end) if poses[k].frame_idx in elevated_set]
+        if not elevated_interior:
+            continue
+        fall_end = min(end, elevated_interior[-1] + 1)
+        if zs[fall_end] - zs[start] > -_FALL_DROP_MIN_M:
+            continue
+        seg_median = float(np.median([float(accels[k - 1]) for k in elevated_interior]))
+        if seg_median <= _FALL_SEGMENT_ACCEL_THRESHOLD_MPS2 and float(
+            velocities[fall_end - 1]
+        ) < float(velocities[start]):
+            best_accel = seg_median if best_accel is None else min(best_accel, seg_median)
+    return best_accel
+
+
+def _resolve_support_state(
+    *,
+    explicit_depth_state: SupportState | None,
+    pose_count: int,
+    supported_count: int,
+    acceleration: float | None,
+    fall_accel: float | None,
+    z_span_m: float,
+) -> SupportState:
+    if explicit_depth_state is not None:
+        return explicit_depth_state
+    if pose_count == 0:
+        return SupportState.UNKNOWN
+    if fall_accel is not None:
+        return SupportState.DISPROVED
+    if supported_count * 2 >= pose_count:
+        return SupportState.OBSERVED
+    is_free_fall = (
+        acceleration is not None
+        and acceleration <= _FREE_FALL_ACCEL_THRESHOLD_MPS2
+        and z_span_m >= 0.01
+    )
+    return SupportState.DISPROVED if is_free_fall else SupportState.UNKNOWN
+
+
+def _evaluate_entity_support(
+    entity: EntitySpec,
+    ir_or_bounds: FactorizedSceneIR | BoundsByEntity,
+    *,
+    floor_z_m: float,
+    floor_confidence: float = 0.0,
+    depth_evidence: SupportEvidence | None = None,
+    fps: float | None = None,
+) -> tuple[SupportState, float | None, list[int], list[int], list[int], bool]:
+    if isinstance(ir_or_bounds, FactorizedSceneIR):
+        bounds: BoundsByEntity = _scene_pose_bounds(ir_or_bounds)
+        fps_val = ir_or_bounds.fps if fps is None else fps
+    else:
+        bounds = ir_or_bounds
+        fps_val = 10.0 if fps is None else fps
+
+    poses = _sorted_unique_poses(entity)
+    acceleration, velocities, accels = _vertical_kinematics(poses, fps_val)
+    floor_trusted = floor_confidence >= _SUPPORT_CONFIDENCE_THRESHOLD or depth_evidence is None
+    floor_frames, entity_frames, elevated_frames = _classify_frame_support(
+        entity, poses, bounds, floor_z_m=floor_z_m, floor_trusted=floor_trusted
+    )
+    fall_accel = _sustained_fall_acceleration(poses, set(elevated_frames), velocities, accels)
+    free_fall = (acceleration is not None and abs(acceleration + 9.81) < 2.0) or (
+        fall_accel is not None and abs(fall_accel + 9.81) < 2.0
+    )
+    explicit_depth_state = (
+        depth_evidence.state
+        if depth_evidence is not None
+        and depth_evidence.confidence >= _SUPPORT_CONFIDENCE_THRESHOLD
+        and depth_evidence.state in {SupportState.OBSERVED, SupportState.DISPROVED}
+        else None
+    )
+    z_values = [pose.position[2] for pose in poses]
+    z_span_m = (max(z_values) - min(z_values)) if z_values else 0.0
+    support_state = _resolve_support_state(
+        explicit_depth_state=explicit_depth_state,
+        pose_count=len(poses),
+        supported_count=len(floor_frames) + len(entity_frames),
+        acceleration=acceleration,
+        fall_accel=fall_accel,
+        z_span_m=z_span_m,
+    )
+    if support_state == SupportState.DISPROVED or free_fall:
+        unsupported_frames = list(elevated_frames)
+        unknown_support_frames: list[int] = []
+    elif explicit_depth_state == SupportState.OBSERVED:
+        unsupported_frames = []
+        unknown_support_frames = []
+    else:
+        unsupported_frames = []
+        unknown_support_frames = list(elevated_frames)
+    return (
+        support_state,
+        acceleration,
+        entity_frames,
+        unknown_support_frames,
+        unsupported_frames,
+        free_fall,
+    )
+
+
+def infer_entity_support_state(
+    entity: EntitySpec,
+    ir_or_bounds: FactorizedSceneIR | BoundsByEntity,
+    *,
+    floor_z_m: float,
+    floor_confidence: float = 0.0,
+    depth_evidence: SupportEvidence | None = None,
+    fps: float | None = None,
+) -> SupportState:
+    """Infer engine-agnostic tri-state support without modifying entity poses."""
+    state, *_ = _evaluate_entity_support(
+        entity,
+        ir_or_bounds,
+        floor_z_m=floor_z_m,
+        floor_confidence=floor_confidence,
+        depth_evidence=depth_evidence,
+        fps=fps,
+    )
+    return state
+
+
+def annotate_ir_support_states(
+    ir: FactorizedSceneIR,
+    depth: CameraDepthBundle | None = None,
+    *,
+    preserved_states: Mapping[str, SupportState] | None = None,
+) -> FactorizedSceneIR:
+    """Populate each entity's support_state from depth evidence and observed kinematics."""
+    revised = ir.model_copy(deep=True)
+    bounds = _scene_pose_bounds(revised)
+    floor_z = depth.floor_z_m if depth is not None else revised.floor_z_m
+    floor_confidence = depth.floor_confidence if depth is not None else 0.0
+    for entity in revised.entities:
+        evidence = _depth_support_evidence(entity, depth)
+        if evidence is None and preserved_states is not None:
+            prior = preserved_states.get(entity.entity_id)
+            if prior is None and entity.split_parent_id:
+                prior = preserved_states.get(entity.split_parent_id)
+            if prior is not None and prior != SupportState.UNKNOWN:
+                entity.support_state = prior
                 continue
-            support = any(
-                identity != entity.entity_id
-                and other_bottom[2] < bottom[2]
-                and abs(other_top[2] - bottom[2]) <= 0.03
-                and np.all(other_top[:2] >= bottom[:2])
-                and np.all(top[:2] >= other_bottom[:2])
-                for identity, frames in bounds.items()
-                if pose.frame_idx in frames
-                for other_bottom, other_top in [frames[pose.frame_idx]]
-            )
-            (supported if support else suspended).append(pose.frame_idx)
+        entity.support_state = infer_entity_support_state(
+            entity,
+            bounds,
+            floor_z_m=floor_z,
+            floor_confidence=floor_confidence,
+            depth_evidence=evidence,
+            fps=revised.fps,
+        )
+    return revised
+
+
+def _motion_telemetry(
+    ir: FactorizedSceneIR,
+    depth: CameraDepthBundle | None = None,
+) -> dict[str, Any]:
+    bounds = _scene_pose_bounds(ir)
+    floor_z = depth.floor_z_m if depth is not None else ir.floor_z_m
+    floor_confidence = depth.floor_confidence if depth is not None else 0.0
+    telemetry: dict[str, Any] = {}
+    for entity in ir.entities:
+        evidence = _depth_support_evidence(entity, depth)
+        (
+            support_state,
+            acceleration,
+            entity_supported,
+            unknown_support,
+            unsupported,
+            free_fall,
+        ) = _evaluate_entity_support(
+            entity,
+            bounds,
+            floor_z_m=floor_z,
+            floor_confidence=floor_confidence,
+            depth_evidence=evidence,
+            fps=ir.fps,
+        )
         telemetry[entity.entity_id] = {
             "vertical_acceleration_mps2": acceleration,
-            "entity_supported_frames": supported,
-            "unsupported_frames": suspended,
-            "free_fall": acceleration is not None and abs(acceleration + 9.81) < 2.0,
+            "support_state": support_state.value,
+            "entity_supported_frames": entity_supported,
+            "unknown_support_frames": unknown_support,
+            "unsupported_frames": unsupported,
+            "free_fall": free_fall,
         }
     return telemetry
 
@@ -673,16 +936,15 @@ def _compact_ir_for_refiner(ir: FactorizedSceneIR) -> str:
 def _restore_dense_keyframes(
     revised: FactorizedSceneIR, original: FactorizedSceneIR
 ) -> FactorizedSceneIR:
-    """Keep dense metric trajectories from the original IR when refiner returns compact endpoints."""
+    """Keep dense metric trajectories and support states from the original IR."""
     orig_by_id = {ent.entity_id: ent.keyframes for ent in original.entities if ent.keyframes}
-    if not orig_by_id:
-        return revised
+    orig_support = {ent.entity_id: ent.support_state for ent in original.entities}
     updated = revised.model_copy(deep=True)
     for ent in updated.entities:
         orig_kf = orig_by_id.get(ent.entity_id)
         if orig_kf and len(ent.keyframes) < len(orig_kf):
             ent.keyframes = [kf.model_copy(deep=True) for kf in orig_kf]
-    return updated
+    return annotate_ir_support_states(updated, preserved_states=orig_support)
 
 
 @dataclass

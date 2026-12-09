@@ -1,5 +1,6 @@
 """Regression coverage for private MuJoCo lowering and transactional queries."""
 
+import time
 from pathlib import Path
 from typing import Literal
 from xml.etree import ElementTree as ET
@@ -22,10 +23,10 @@ from real2sim_layered.schemas.ir import (
     MechanicsConstraintSpec,
     PartSpec,
 )
-from real2sim_layered.schemas.models import KeyframePose
+from real2sim_layered.schemas.models import KeyframePose, SupportState
 from real2sim_layered.schemas.pipeline import DistanceQuery, DistanceStatus, TimeInterval
 from real2sim_layered.sim.backends.mujoco import MuJoCoBackend, MuJoCoSession
-from real2sim_layered.sim.cavity import carve_container_mesh_walls
+from real2sim_layered.sim.cavity import carve_container_mesh_walls, clear_cavity_cache
 from real2sim_layered.sim.diagnostics import evaluate_mujoco_rollout
 
 
@@ -415,3 +416,224 @@ def test_thin_peel_flexcomp_satisfies_spacing_gt_diameter_and_nullable_hollow_oc
     assert '<size memory="256M"' in session.mjcf_xml
     res = session.advance_to(0.02)
     assert res.stable
+
+
+def _make_high_poly_cup_mesh() -> trimesh.Trimesh:
+    height = 0.12
+    thickness = 0.008
+    z_bot, z_top = -0.5 * height, 0.5 * height
+    z_inner_bot = z_bot + thickness
+    r_base_out, r_open_out = 0.045, 0.070
+    r_base_in, r_open_in = r_base_out - thickness, r_open_out - thickness
+
+    def _lerp(p0: tuple[float, float], p1: tuple[float, float], n: int) -> np.ndarray:
+        t = np.linspace(0.0, 1.0, n + 1, dtype=np.float64)[1:]
+        return np.column_stack((p0[0] + t * (p1[0] - p0[0]), p0[1] + t * (p1[1] - p0[1])))
+
+    profile = np.vstack(
+        (
+            np.array([[0.0, z_bot]], dtype=np.float64),
+            _lerp((0.0, z_bot), (r_base_out, z_bot), 4),
+            _lerp((r_base_out, z_bot), (r_open_out, z_top), 40),
+            _lerp((r_open_out, z_top), (r_open_in, z_top), 2),
+            _lerp((r_open_in, z_top), (r_base_in, z_inner_bot), 40),
+            _lerp((r_base_in, z_inner_bot), (0.0, z_inner_bot), 4),
+        )
+    )
+    return trimesh.creation.revolve(profile, sections=115)
+
+
+def test_high_poly_hollow_cup_bounded_walls_volume_mass_and_fast_recompile(tmp_path: Path) -> None:
+    clear_cavity_cache()
+    cup_mesh = _make_high_poly_cup_mesh()
+    assert 18_000 <= len(cup_mesh.faces) <= 25_000
+    cup_path = tmp_path / "high_poly_cup.obj"
+    cup_mesh.export(cup_path)
+
+    shell = HollowShellSpec(
+        container_part_id="cup",
+        occupant_entity_id="entity_ball",
+        open_face="+z",
+        outer_half_extents_m=(0.075, 0.075, 0.065),
+        wall_thickness_m=0.008,
+    )
+    cup = PartSpec(
+        part_id="cup",
+        label="cup",
+        mesh_path=cup_path,
+        hollow_shell=shell,
+        mass_kg=0.6,
+        size_m=(0.15, 0.15, 0.13),
+    )
+    ball = PartSpec(part_id="ball", label="ball", primitive="sphere", size_m=(0.03, 0.03, 0.03))
+    entities = [_entity(cup, (0.0, 0.0, 0.15)), _entity(ball, (0.0, 0.0, 0.15))]
+
+    t0 = time.perf_counter()
+    session_first = _compile(entities)
+    first_s = time.perf_counter() - t0
+
+    collision = ET.fromstring(session_first.mjcf_xml).findall(
+        ".//body[@name='cup']/geom[@group='3']"
+    )
+    assert 4 <= len(collision) <= 48
+    assert all(geom.attrib["type"] == "mesh" for geom in collision)
+    wall_masses = [float(geom.attrib["mass"]) for geom in collision]
+    assert sum(wall_masses) == pytest.approx(cup.mass_kg, rel=1e-6)
+    assert max(wall_masses) > min(wall_masses)
+
+    cup_body_id = session_first.model.body("cup").id
+    assert float(session_first.model.body_mass[cup_body_id]) == pytest.approx(cup.mass_kg, rel=1e-5)
+    local_com = np.asarray(session_first.model.body_ipos[cup_body_id], dtype=float)
+    assert abs(float(local_com[0])) < 2e-3
+    assert abs(float(local_com[1])) < 2e-3
+    assert session_first.pair_signed_distance("cup", "ball") > 0.01
+
+    t1 = time.perf_counter()
+    session_second = _compile(entities)
+    second_s = time.perf_counter() - t1
+    assert second_s < first_s
+    assert second_s < 0.25
+    assert session_second.mjcf_xml == session_first.mjcf_xml
+
+    # Out-of-envelope mesh must fall back cleanly to the 5 open box walls (never solid/unbounded).
+    bad_mesh = trimesh.creation.annulus(r_min=0.05625, r_max=0.125, height=0.12, sections=12)
+    bad_path = tmp_path / "out_of_envelope_cup.obj"
+    bad_mesh.export(bad_path)
+    bad_shell = HollowShellSpec(
+        container_part_id="bad_cup",
+        occupant_entity_id=None,
+        open_face="-z",
+        outer_half_extents_m=(0.06, 0.06, 0.06),
+        wall_thickness_m=0.008,
+    )
+    bad_cup = PartSpec(
+        part_id="bad_cup",
+        label="bad_cup",
+        mesh_path=bad_path,
+        hollow_shell=bad_shell,
+        mass_kg=0.5,
+        size_m=(0.12, 0.12, 0.12),
+    )
+    fallback_session = _compile([_entity(bad_cup, (0.0, 0.0, 0.1))])
+    fallback_geoms = ET.fromstring(fallback_session.mjcf_xml).findall(
+        ".//body[@name='bad_cup']/geom[@group='3']"
+    )
+    assert len(fallback_geoms) == 5
+    assert all(geom.attrib["type"] == "box" for geom in fallback_geoms)
+
+
+def test_per_entity_diagnostics_isolate_floating_and_penetration_across_entities() -> None:
+    grounded = EntitySpec(
+        entity_id="entity_a",
+        label="grounded_box",
+        support_state=SupportState.OBSERVED,
+        parts=[PartSpec(part_id="box_a", label="box_a", size_m=(0.08, 0.08, 0.08))],
+        keyframes=[KeyframePose(frame_idx=0, position=(0.0, 0.0, 0.04))],
+    )
+    floating = EntitySpec(
+        entity_id="entity_b",
+        label="floating_box",
+        support_state=SupportState.DISPROVED,
+        parts=[PartSpec(part_id="box_b", label="box_b", size_m=(0.08, 0.08, 0.08))],
+        keyframes=[KeyframePose(frame_idx=0, position=(0.4, 0.0, 0.50))],
+    )
+    penetrating = EntitySpec(
+        entity_id="entity_c",
+        label="penetrating_box",
+        support_state=SupportState.UNKNOWN,
+        parts=[PartSpec(part_id="box_c", label="box_c", size_m=(0.08, 0.08, 0.08))],
+        keyframes=[KeyframePose(frame_idx=0, position=(-0.4, 0.0, 0.02))],
+    )
+    session = _compile([grounded, floating, penetrating])
+    initial = session.read_diagnostics(TimeInterval())
+    assert initial.execution_stage == "candidate_rollout"
+    assert initial.fatal_error is False
+    assert initial.per_entity_diagnostics["entity_a"].floating_ratio == 0.0
+    assert initial.per_entity_diagnostics["entity_a"].max_pen_norm == 0.0
+    assert initial.per_entity_diagnostics["entity_a"].support_state == SupportState.OBSERVED
+    assert initial.per_entity_diagnostics["entity_b"].floating_ratio == 1.0
+    assert initial.per_entity_diagnostics["entity_b"].max_pen_norm == 0.0
+    assert initial.per_entity_diagnostics["entity_b"].support_state == SupportState.DISPROVED
+    assert initial.per_entity_diagnostics["entity_c"].max_pen_norm > 0.1
+    assert initial.per_entity_diagnostics["entity_c"].support_state == SupportState.UNKNOWN
+
+    session.advance_to(0.04)
+    rollout = session.read_diagnostics(TimeInterval(start_s=0.0, end_s=0.04))
+    assert rollout.floating_ratio == 0.0
+    assert rollout.per_entity_floating_ratio["entity_a"] == 0.0
+    # Once gravity accelerates entity_b past 0.05 m/s, ballistic free-fall is no longer hovering.
+    assert 0.0 < rollout.per_entity_floating_ratio["entity_b"] < 0.35
+    assert rollout.per_entity_diagnostics["entity_a"].floating_ratio == 0.0
+    assert rollout.per_entity_diagnostics["entity_b"].floating_ratio == pytest.approx(
+        rollout.per_entity_floating_ratio["entity_b"]
+    )
+    assert rollout.per_entity_diagnostics["entity_a"].max_pen_norm < 1e-3
+    assert rollout.per_entity_diagnostics["entity_c"].max_pen_norm > 0.1
+
+    # Rigid and flex penetration stay separated in EntityLocalDiagnostics.
+    mixed = _compile([_rigid("rigid", (-0.2, 0, 0.035)), _entity(_soft(), (0.2, 0, 0.035))])
+    mixed_diag = mixed.read_diagnostics(TimeInterval())
+    assert mixed_diag.per_entity_diagnostics["entity_soft"].max_pen_norm == 0.0
+    assert mixed_diag.per_entity_diagnostics["entity_soft"].flex_max_pen_norm > 0.0
+    assert mixed_diag.per_entity_diagnostics["entity_rigid"].max_pen_norm > 0.0
+    assert mixed_diag.per_entity_diagnostics["entity_rigid"].flex_max_pen_norm == 0.0
+
+
+def test_unobserved_entity_reports_none_errors_never_zero() -> None:
+    unobserved = EntitySpec(
+        entity_id="entity_no_obs",
+        label="no_obs",
+        parts=[PartSpec(part_id="no_obs", label="no_obs", size_m=(0.08, 0.08, 0.08))],
+        keyframes=[KeyframePose(frame_idx=0, position=(0.0, 0.0, 0.04))],
+    )
+    session = _compile([unobserved])
+    session.advance_to(0.05)
+    diag = session.read_diagnostics(TimeInterval(start_s=0.0, end_s=0.05))
+    local = diag.per_entity_diagnostics["entity_no_obs"]
+    assert local.observed_samples == 0
+    assert local.pos_err_norm is None
+    assert local.rot_err_rad is None
+    assert diag.per_entity_obs_samples["entity_no_obs"] == 0
+    assert "entity_no_obs" not in diag.per_entity_traj_err_norm
+    assert "entity_no_obs" not in diag.per_entity_rot_err_rad
+
+
+def test_rotation_error_reports_geodesic_rad_at_same_position() -> None:
+    half_sqrt2 = float(np.sqrt(0.5))
+    rotated_obs = EntitySpec(
+        entity_id="entity_rot",
+        label="rotated_cube",
+        parts=[PartSpec(part_id="rot_cube", label="rot_cube", size_m=(0.08, 0.08, 0.08))],
+        keyframes=[
+            KeyframePose(frame_idx=0, position=(0.0, 0.0, 0.04), quat_wxyz=(1.0, 0.0, 0.0, 0.0)),
+            KeyframePose(frame_idx=1, position=(0.0, 0.0, 0.04), quat_wxyz=(1.0, 0.0, 0.0, 0.0)),
+            KeyframePose(frame_idx=2, position=(0.0, 0.0, 0.04), quat_wxyz=(1.0, 0.0, 0.0, 0.0)),
+            KeyframePose(
+                frame_idx=10,
+                position=(0.0, 0.0, 0.04),
+                quat_wxyz=(half_sqrt2, 0.0, 0.0, half_sqrt2),
+            ),
+        ],
+    )
+    session = _compile([rotated_obs])
+    session.advance_to(0.12)
+
+    # Window around frame 10 (t = 0.10 s) isolates the 90-degree Z rotation discrepancy.
+    at_rot = session.read_diagnostics(TimeInterval(start_s=0.09, end_s=0.11))
+    local_at_rot = at_rot.per_entity_diagnostics["entity_rot"]
+    assert local_at_rot.observed_samples == 1
+    assert local_at_rot.pos_err_norm is not None
+    assert local_at_rot.pos_err_norm < 0.05
+    assert at_rot.per_entity_rot_err_rad["entity_rot"] > 0.5
+    assert at_rot.per_entity_rot_err_rad["entity_rot"] == pytest.approx(np.pi / 2, abs=0.05)
+    assert local_at_rot.rot_err_rad is not None
+    assert local_at_rot.rot_err_rad > 0.5
+    assert local_at_rot.rot_err_rad == pytest.approx(np.pi / 2, abs=0.05)
+
+    # Full interval aggregates all 3 observed keyframes (frames 1, 2, 10).
+    full = session.read_diagnostics(TimeInterval(start_s=0.0, end_s=0.12))
+    local_full = full.per_entity_diagnostics["entity_rot"]
+    assert local_full.observed_samples == 3
+    assert full.per_entity_obs_samples["entity_rot"] == 3
+    assert full.per_entity_rot_err_rad["entity_rot"] > 0.5
+    assert local_full.rot_err_rad == pytest.approx(np.pi / 6, abs=0.05)

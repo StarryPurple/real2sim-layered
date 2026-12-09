@@ -6,12 +6,18 @@ import copy
 import math
 from collections import Counter
 from collections.abc import Iterable, Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any
 
 import numpy as np
 
-from real2sim_layered.schemas import PerturbationMetrics, PhysicsDiagnostics, Vec3
+from real2sim_layered.schemas import (
+    EntityLocalDiagnostics,
+    PerturbationMetrics,
+    PhysicsDiagnostics,
+    SupportState,
+    Vec3,
+)
 from real2sim_layered.sim._mujoco import (
     MjData,
     MjModel,
@@ -31,6 +37,7 @@ from real2sim_layered.sim._mujoco import (
 )
 
 _POSITION_BOUND_M = 20.0
+_ENTITY_FLOATING_CLEARANCE_M = 0.028
 _RESET_WARNINGS = {"mjWARN_BADQPOS", "mjWARN_BADQVEL", "mjWARN_BADQACC"}
 _UNSTABLE_WARNINGS = _RESET_WARNINGS | {"mjWARN_CONTACTFULL"}
 BodyRef = str | int
@@ -141,18 +148,118 @@ def _contact_owner(model: MjModel, contact: Any, side: int) -> str:
     return "__unknown"
 
 
+def _extract_support_state(meta: Any) -> SupportState:
+    if isinstance(meta, SupportState):
+        return meta
+    if isinstance(meta, Mapping):
+        raw = meta.get("support_state", SupportState.UNKNOWN)
+        return raw if isinstance(raw, SupportState) else SupportState(str(raw))
+    raw_attr = getattr(meta, "support_state", None)
+    if isinstance(raw_attr, SupportState):
+        return raw_attr
+    if isinstance(raw_attr, str):
+        return SupportState(raw_attr)
+    return SupportState.UNKNOWN
+
+
+def _geom_bottom_z(model: MjModel, data: MjData, gid: int) -> float:
+    center_z = float(data.geom_xpos[gid][2])
+    gtype = int(model.geom_type[gid])
+    if gtype == int(_mj.mjtGeom.mjGEOM_SPHERE):
+        return center_z - float(model.geom_size[gid][0])
+    rot = np.asarray(data.geom_xmat[gid], dtype=np.float64).reshape(3, 3)
+    if gtype == int(_mj.mjtGeom.mjGEOM_BOX):
+        size = np.asarray(model.geom_size[gid], dtype=np.float64)
+        return center_z - float(np.abs(rot[2]) @ size)
+    if gtype == int(_mj.mjtGeom.mjGEOM_CYLINDER):
+        radius = float(model.geom_size[gid][0])
+        half_len = float(model.geom_size[gid][1])
+        axis_z = abs(float(rot[2, 2]))
+        radial_z = math.sqrt(max(0.0, 1.0 - axis_z * axis_z))
+        return center_z - axis_z * half_len - radial_z * radius
+    if gtype == int(_mj.mjtGeom.mjGEOM_CAPSULE):
+        radius = float(model.geom_size[gid][0])
+        half_len = float(model.geom_size[gid][1])
+        return center_z - abs(float(rot[2, 2])) * half_len - radius
+    if gtype == int(_mj.mjtGeom.mjGEOM_MESH):
+        mid = int(model.geom_dataid[gid])
+        if mid >= 0:
+            v_adr = int(model.mesh_vertadr[mid])
+            v_num = int(model.mesh_vertnum[mid])
+            if v_num > 0:
+                local_v = np.asarray(model.mesh_vert[v_adr : v_adr + v_num], dtype=np.float64)
+                return center_z + float(np.min(local_v @ rot[2]))
+    return center_z - float(model.geom_rbound[gid])
+
+
+def _body_bottom_z(model: MjModel, data: MjData, body_id: int) -> float:
+    start = int(model.body_geomadr[body_id])
+    stop = start + int(model.body_geomnum[body_id])
+    if stop <= start:
+        return float(data.xpos[body_id][2])
+    collision = [
+        gid for gid in range(start, stop) if model.geom_contype[gid] or model.geom_conaffinity[gid]
+    ]
+    geoms = collision or list(range(start, stop))
+    return min(_geom_bottom_z(model, data, gid) for gid in geoms)
+
+
+def _dynamic_entity_bodies(
+    model: MjModel,
+    dynamic: list[int],
+    identities: Mapping[str, tuple[str, float]],
+) -> dict[str, list[int]]:
+    grouped: dict[str, list[int]] = {}
+    for body_id in dynamic:
+        body_name = str(model.body(body_id).name)
+        if identities:
+            if body_name not in identities:
+                continue
+            entity_id = identities[body_name][0]
+        else:
+            entity_id = body_name or str(body_id)
+        grouped.setdefault(entity_id, []).append(body_id)
+    return grouped
+
+
+def _is_entity_floating_step(
+    model: MjModel,
+    data: MjData,
+    bodies: list[int],
+    touching: set[int],
+    floor_z_m: float,
+) -> bool:
+    """Detect anomalous low-speed mid-air hovering (distinct from ballistic free-fall)."""
+    threshold_z = floor_z_m + _ENTITY_FLOATING_CLEARANCE_M
+    return bool(bodies) and all(
+        body not in touching
+        and _body_bottom_z(model, data, body) > threshold_z
+        and float(np.linalg.norm(_body_linear_velocity(model, data, body))) < 0.05
+        for body in bodies
+    )
+
+
 def capture_mujoco_diagnostics(
-    model: MjModel, data: MjData, owners: Mapping[str, tuple[str, float]] | None = None
+    model: MjModel,
+    data: MjData,
+    owners: Mapping[str, tuple[str, float]] | None = None,
+    *,
+    floor_z_m: float = 0.0,
+    entity_meta: Mapping[str, Any] | None = None,
 ) -> PhysicsDiagnostics:
-    """Read one evaluated contact state, separating rigid and deformable penetration."""
+    """Read one evaluated contact state, separating rigid, deformable, and per-entity signals."""
     scale = _scene_scale(model)
     identities = owners or {}
     dynamic = [body for body in range(1, model.nbody) if model.body_dofnum[body] > 0]
     warnings = read_warning_counts(data)
+    issue = _rollout_issue(data, dynamic, warnings)
+    rigid_pen: dict[str, float] = {entity: 0.0 for entity, _ in identities.values()}
+    flex_pen: dict[str, float] = {entity: 0.0 for entity, _ in identities.values()}
     summary = PhysicsDiagnostics(
         backend_id="mujoco",
         num_steps=1,
-        stable=_rollout_issue(data, dynamic, warnings) is None,
+        stable=issue is None,
+        fatal_error=issue is not None,
         warning_flags=warnings,
         interval_start_s=float(data.time),
         interval_end_s=float(data.time),
@@ -171,16 +278,165 @@ def capture_mujoco_diagnostics(
             if name == "__floor":
                 continue
             entity, entity_scale = identities.get(name, (name, scale))
+            norm_pen = penetration / max(entity_scale, 1e-6)
             summary.per_entity_max_pen[entity] = max(
-                summary.per_entity_max_pen.get(entity, 0.0), penetration / max(entity_scale, 1e-6)
+                summary.per_entity_max_pen.get(entity, 0.0), norm_pen
             )
+            if is_flex:
+                flex_pen[entity] = max(flex_pen.get(entity, 0.0), norm_pen)
+            else:
+                rigid_pen[entity] = max(rigid_pen.get(entity, 0.0), norm_pen)
     touching = _contact_metrics(model, data, set())[2]
     summary.floating_ratio = float(_is_floating_step(model, data, dynamic, touching))
+    per_entity_floating: dict[str, float] = {entity: 0.0 for entity, _ in identities.values()}
+    for entity, bodies in _dynamic_entity_bodies(model, dynamic, identities).items():
+        per_entity_floating[entity] = float(
+            _is_entity_floating_step(model, data, bodies, touching, floor_z_m)
+        )
+    summary.per_entity_floating_ratio = per_entity_floating
+    meta_map = entity_meta or {}
+    all_entities = (
+        set(summary.per_entity_max_pen)
+        | set(per_entity_floating)
+        | set(rigid_pen)
+        | set(flex_pen)
+        | set(meta_map)
+    )
+    summary.per_entity_diagnostics = {
+        entity: EntityLocalDiagnostics(
+            max_pen_norm=rigid_pen.get(entity, 0.0),
+            flex_max_pen_norm=flex_pen.get(entity, 0.0),
+            floating_ratio=per_entity_floating.get(entity, 0.0),
+            pos_err_norm=None,
+            rot_err_rad=None,
+            observed_samples=0,
+            support_state=_extract_support_state(meta_map.get(entity)),
+        )
+        for entity in sorted(all_entities)
+    }
     return summary
 
 
+@dataclass
+class _EntitySummaryAccumulator:
+    rigid_pen_max: dict[str, float] = field(default_factory=dict)
+    flex_pen_max: dict[str, float] = field(default_factory=dict)
+    float_sums: dict[str, float] = field(default_factory=dict)
+    float_counts: dict[str, int] = field(default_factory=dict)
+    traj_err_sums: dict[str, float] = field(default_factory=dict)
+    traj_err_counts: dict[str, int] = field(default_factory=dict)
+    rot_err_sums: dict[str, float] = field(default_factory=dict)
+    rot_err_counts: dict[str, int] = field(default_factory=dict)
+    obs_sample_totals: dict[str, int] = field(default_factory=dict)
+    sample_support_states: dict[str, SupportState] = field(default_factory=dict)
+    all_entities: set[str] = field(default_factory=set)
+
+    def add_sample(self, result: PhysicsDiagnostics, sample: PhysicsDiagnostics) -> None:
+        for entity, penetration in sample.per_entity_max_pen.items():
+            self.all_entities.add(entity)
+            result.per_entity_max_pen[entity] = max(
+                result.per_entity_max_pen.get(entity, 0.0), penetration
+            )
+            if entity not in sample.per_entity_diagnostics:
+                self.rigid_pen_max[entity] = max(self.rigid_pen_max.get(entity, 0.0), penetration)
+        for entity, local in sample.per_entity_diagnostics.items():
+            self.all_entities.add(entity)
+            self.rigid_pen_max[entity] = max(
+                self.rigid_pen_max.get(entity, 0.0), local.max_pen_norm
+            )
+            self.flex_pen_max[entity] = max(
+                self.flex_pen_max.get(entity, 0.0), local.flex_max_pen_norm
+            )
+            if local.support_state != SupportState.UNKNOWN:
+                self.sample_support_states[entity] = local.support_state
+        for entity, floating in sample.per_entity_floating_ratio.items():
+            self.all_entities.add(entity)
+            self.float_sums[entity] = self.float_sums.get(entity, 0.0) + floating
+            self.float_counts[entity] = self.float_counts.get(entity, 0) + 1
+        self._add_weighted_errors(
+            sample.per_entity_traj_err_norm,
+            sample.per_entity_obs_samples,
+            self.traj_err_sums,
+            self.traj_err_counts,
+        )
+        self._add_weighted_errors(
+            sample.per_entity_rot_err_rad,
+            sample.per_entity_obs_samples,
+            self.rot_err_sums,
+            self.rot_err_counts,
+        )
+        for entity, obs_count in sample.per_entity_obs_samples.items():
+            self.all_entities.add(entity)
+            self.obs_sample_totals[entity] = self.obs_sample_totals.get(entity, 0) + obs_count
+
+    def _add_weighted_errors(
+        self,
+        values: Mapping[str, float],
+        obs_counts: Mapping[str, int],
+        sums: dict[str, float],
+        counts: dict[str, int],
+    ) -> None:
+        for entity, value in values.items():
+            self.all_entities.add(entity)
+            weight = max(1, obs_counts.get(entity, 1))
+            sums[entity] = sums.get(entity, 0.0) + value * weight
+            counts[entity] = counts.get(entity, 0) + weight
+
+    def finalize(
+        self,
+        result: PhysicsDiagnostics,
+        entity_support_states: Mapping[str, SupportState] | None,
+    ) -> None:
+        support_map = entity_support_states or {}
+        self.all_entities.update(support_map.keys())
+        result.per_entity_floating_ratio = {
+            entity: self.float_sums[entity] / self.float_counts[entity]
+            for entity in self.float_sums
+        }
+        result.per_entity_traj_err_norm = {
+            entity: self.traj_err_sums[entity] / self.traj_err_counts[entity]
+            for entity in self.traj_err_sums
+        }
+        result.per_entity_rot_err_rad = {
+            entity: self.rot_err_sums[entity] / self.rot_err_counts[entity]
+            for entity in self.rot_err_sums
+        }
+        for entity in sorted(self.all_entities):
+            obs_samples = (
+                self.obs_sample_totals[entity]
+                if entity in self.obs_sample_totals
+                else max(self.traj_err_counts.get(entity, 0), self.rot_err_counts.get(entity, 0))
+            )
+            result.per_entity_obs_samples[entity] = obs_samples
+            pos_err = (
+                result.per_entity_traj_err_norm[entity]
+                if obs_samples > 0 and entity in result.per_entity_traj_err_norm
+                else None
+            )
+            rot_err = (
+                result.per_entity_rot_err_rad[entity]
+                if obs_samples > 0 and entity in result.per_entity_rot_err_rad
+                else None
+            )
+            result.per_entity_diagnostics[entity] = EntityLocalDiagnostics(
+                max_pen_norm=self.rigid_pen_max.get(entity, 0.0),
+                flex_max_pen_norm=self.flex_pen_max.get(entity, 0.0),
+                floating_ratio=result.per_entity_floating_ratio.get(entity, 0.0),
+                pos_err_norm=pos_err,
+                rot_err_rad=rot_err,
+                observed_samples=obs_samples,
+                support_state=support_map.get(
+                    entity, self.sample_support_states.get(entity, SupportState.UNKNOWN)
+                ),
+            )
+
+
 def summarize_diagnostics(
-    samples: Iterable[PhysicsDiagnostics], start_s: float, end_s: float
+    samples: Iterable[PhysicsDiagnostics],
+    start_s: float,
+    end_s: float,
+    *,
+    entity_support_states: Mapping[str, SupportState] | None = None,
 ) -> PhysicsDiagnostics:
     """Aggregate recorded samples without evaluating or advancing the simulator."""
     records = list(samples)
@@ -190,36 +446,34 @@ def summarize_diagnostics(
         backend_id=records[0].backend_id,
         num_steps=len(records),
         stable=all(sample.stable for sample in records),
+        execution_stage=records[0].execution_stage,
+        fatal_error=any(sample.fatal_error for sample in records),
         interval_start_s=start_s,
         interval_end_s=end_s,
     )
     warnings: Counter[str] = Counter()
-    traj_err_sums: dict[str, float] = {}
-    traj_err_counts: dict[str, int] = {}
+    acc = _EntitySummaryAccumulator()
     for sample in records:
         warnings |= Counter(sample.warning_flags)
+        result.cavity_conflict_detected = (
+            result.cavity_conflict_detected or sample.cavity_conflict_detected
+        )
         if sample.raw_max_penetration_m > result.raw_max_penetration_m:
             result.raw_max_penetration_m = sample.raw_max_penetration_m
             result.worst_contact_pair = sample.worst_contact_pair
-        for field in (
+        for field_name in (
             "scale_normalized_max_pen",
             "flex_scale_normalized_max_pen",
             "handover_max_vel_jump_mps",
         ):
-            setattr(result, field, max(getattr(result, field), getattr(sample, field)))
-        for entity, penetration in sample.per_entity_max_pen.items():
-            result.per_entity_max_pen[entity] = max(
-                result.per_entity_max_pen.get(entity, 0.0), penetration
+            setattr(
+                result, field_name, max(getattr(result, field_name), getattr(sample, field_name))
             )
-        for entity, traj_err in sample.per_entity_traj_err_norm.items():
-            traj_err_sums[entity] = traj_err_sums.get(entity, 0.0) + traj_err
-            traj_err_counts[entity] = traj_err_counts.get(entity, 0) + 1
+        acc.add_sample(result, sample)
         result.handover_impulse_ns += sample.handover_impulse_ns
     result.warning_flags = dict(warnings)
     result.floating_ratio = sum(sample.floating_ratio for sample in records) / len(records)
-    result.per_entity_traj_err_norm = {
-        entity: traj_err_sums[entity] / traj_err_counts[entity] for entity in traj_err_sums
-    }
+    acc.finalize(result, entity_support_states)
     return result
 
 
@@ -350,8 +604,17 @@ def _rollout_contact_summary(
     )
     summary.flex_scale_normalized_max_pen = contacts.flex_scale_normalized_max_pen
     summary.per_entity_max_pen = contacts.per_entity_max_pen
+    summary.per_entity_floating_ratio = contacts.per_entity_floating_ratio
+    summary.per_entity_diagnostics = contacts.per_entity_diagnostics
+    summary.fatal_error = summary.fatal_error or contacts.fatal_error
     summary.worst_contact_pair = contacts.worst_contact_pair
     summary.interval_end_s = float(data.time)
+
+
+def _mark_rollout_failure(summary: PhysicsDiagnostics, note: str) -> None:
+    summary.stable = False
+    summary.fatal_error = True
+    summary.notes.append(note)
 
 
 def evaluate_mujoco_rollout(
@@ -408,8 +671,7 @@ def evaluate_mujoco_rollout(
             floating_steps += int(_is_floating_step(model, data, dynamic, touching))
             issue = _rollout_issue(data, dynamic, warnings)
             if issue is not None:
-                summary.stable = False
-                summary.notes.append(f"{issue} at step {step}")
+                _mark_rollout_failure(summary, f"{issue} at step {step}")
                 break
             for body, velocity in before.items():
                 jump = float(np.linalg.norm(_body_linear_velocity(model, data, body) - velocity))
@@ -422,8 +684,7 @@ def evaluate_mujoco_rollout(
         warnings |= Counter(final_warnings)
         summary.raw_max_penetration_m = max(summary.raw_max_penetration_m, final_penetration)
         if _UNSTABLE_WARNINGS.intersection(final_warnings):
-            summary.stable = False
-            summary.notes.append("MuJoCo reported an unstable final state")
+            _mark_rollout_failure(summary, "MuJoCo reported an unstable final state")
     summary.warning_flags = dict(warnings)
     summary.floating_ratio = floating_steps / max(1, executed_steps)
     _rollout_contact_summary(model, data, muted, summary, recorded, required)

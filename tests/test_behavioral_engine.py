@@ -27,6 +27,7 @@ from real2sim_layered.agent import (
 from real2sim_layered.schemas.ir import (
     ActivationMode,
     ConstitutiveKind,
+    EntityLocalDiagnostics,
     EntitySpec,
     FactorizedSceneIR,
     ForcingKind,
@@ -46,6 +47,7 @@ from real2sim_layered.schemas.models import (
     KeyframePose,
     MultiGranularityPartGraph,
     MvoikCase,
+    SupportState,
     Vec3,
 )
 from real2sim_layered.schemas.pipeline import (
@@ -506,6 +508,10 @@ def test_worthiness_precedence(scene: FactorizedSceneIR) -> None:
     )
     arguments["physically_consistent"] = True
     assert (
+        evaluate_entity_worthiness(entity, **arguments).committed_mode == ActivationMode.L0_LOW_GAIN
+    )
+    arguments["has_physical_trigger"] = True
+    assert (
         evaluate_entity_worthiness(entity, **arguments).committed_mode
         == ActivationMode.L3_AUTONOMOUS
     )
@@ -703,3 +709,60 @@ def test_future_handover_does_not_unlock_grasp(
     assert result.committed_modes["object"] == ActivationMode.L1_DRIVEN
     assert result.handover_states == []
     assert result.verdicts[0].end_frame == 4
+
+
+def test_n3_and_observation_consistency_hard_gates(scene: FactorizedSceneIR) -> None:
+    entity = scene.entities[0]
+    # N3=False hard gate blocks promotion even with large positive counterfactual gain.
+    blocked_n3 = evaluate_entity_worthiness(
+        entity,
+        n1_reachable=True,
+        has_physical_trigger=False,
+        kinematic_loss=1.50,
+        physics_loss=0.0,
+        obs_consistent=True,
+        support_state=SupportState.UNKNOWN,
+    )
+    assert blocked_n3.committed_mode == ActivationMode.L0_LOW_GAIN
+    assert blocked_n3.obs_consistent is True
+    assert blocked_n3.support_state == SupportState.UNKNOWN
+
+    # Absolute observation consistency hard gate blocks promotion even when delta > threshold.
+    blocked_obs = evaluate_entity_worthiness(
+        entity,
+        n1_reachable=True,
+        has_physical_trigger=True,
+        kinematic_loss=1.50,
+        physics_loss=1.25,
+        obs_consistent=False,
+        support_state=SupportState.UNKNOWN,
+    )
+    assert blocked_obs.delta_phys == pytest.approx(0.25)
+    assert blocked_obs.committed_mode == ActivationMode.L0_LOW_GAIN
+    assert blocked_obs.obs_consistent is False
+
+    # Passing both N3 and obs_consistent allows L3_AUTONOMOUS.
+    allowed = evaluate_entity_worthiness(
+        entity,
+        n1_reachable=True,
+        has_physical_trigger=True,
+        kinematic_loss=1.50,
+        physics_loss=0.25,
+        obs_consistent=True,
+        support_state=SupportState.DISPROVED,
+    )
+    assert allowed.committed_mode == ActivationMode.L3_AUTONOMOUS
+    assert allowed.support_state == SupportState.DISPROVED
+
+
+def test_fatal_error_is_distinguished_from_local_residuals() -> None:
+    fatal_diag = PhysicsDiagnostics(
+        backend_id="memory",
+        num_steps=1,
+        stable=True,
+        fatal_error=True,
+        per_entity_diagnostics={"object": EntityLocalDiagnostics()},
+    )
+    consistent, failures = is_physically_consistent(fatal_diag)
+    assert not consistent
+    assert any("fatal" in msg for msg in failures)

@@ -5,10 +5,13 @@ from __future__ import annotations
 import hashlib
 import importlib
 import importlib.util
+import io
 import json
 import math
+import os
 import re
 import sys
+import tempfile
 import warnings
 from collections.abc import Iterator
 from contextlib import contextmanager
@@ -36,6 +39,7 @@ from real2sim_layered.schemas import (
     MvoikCase,
     PartGeometryNode,
     SlotCapabilitySpec,
+    StageCacheManifest,
 )
 from real2sim_layered.schemas.models import Vec3
 from real2sim_layered.tools.mvoik4d import anonymize_case_token
@@ -52,10 +56,114 @@ def _vertex_colors(mesh: trimesh.Trimesh) -> np.ndarray:
 
 
 _ASSET_CACHE_VERSION = "canonical_zup_v2_lab_despill"
+_RAW_ASSET_CACHE_VERSION = "raw_zup_unit_v1"
 _CANONICAL_AXES_TAG = "z_up_canonical"
 _LAB_RAYLEIGH_MEDIAN = 1.1774100225154747  # sqrt(2 * ln(2))
 _DESPILL_CHROMA_FLOOR = 18.0
 _DESPILL_SIGMA_MULT = 3.0
+
+
+def _atomic_write_text(path: Path, text: str) -> None:
+    """Publish UTF-8 text atomically via a unique same-directory temporary file."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path: Path | None = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            dir=path.parent,
+            prefix=f".{path.name}.",
+            suffix=".tmp",
+            mode="w",
+            encoding="utf-8",
+            delete=False,
+        ) as handle:
+            tmp_path = Path(handle.name)
+            handle.write(text)
+        os.replace(tmp_path, path)
+    except Exception:
+        if tmp_path is not None:
+            tmp_path.unlink(missing_ok=True)
+        raise
+
+
+def _atomic_write_bytes(path: Path, data: bytes) -> None:
+    """Publish binary content atomically via a unique same-directory temporary file."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path: Path | None = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            dir=path.parent,
+            prefix=f".{path.name}.",
+            suffix=".tmp",
+            mode="wb",
+            delete=False,
+        ) as handle:
+            tmp_path = Path(handle.name)
+            handle.write(data)
+        os.replace(tmp_path, path)
+    except Exception:
+        if tmp_path is not None:
+            tmp_path.unlink(missing_ok=True)
+        raise
+
+
+def _raw_generation_digest(
+    clean_crop: np.ndarray,
+    *,
+    model_variant: str,
+    enable_paint: bool,
+    octree_resolution: int,
+    num_inference_steps: int,
+) -> str:
+    """Content-addressed digest for Layer 1 raw 3D generation (strictly excludes target_size_m)."""
+    digest = hashlib.sha256(
+        repr(
+            (
+                _RAW_ASSET_CACHE_VERSION,
+                clean_crop.shape,
+                str(clean_crop.dtype),
+                model_variant,
+                enable_paint,
+                octree_resolution,
+                num_inference_steps,
+            )
+        ).encode("utf-8")
+    )
+    digest.update(np.ascontiguousarray(clean_crop).tobytes())
+    return digest.hexdigest()
+
+
+def _lifting_fingerprint(raw_generation_sha256: str, target_size_m: Vec3) -> str:
+    """Layer 2 canonical export fingerprint combining raw mesh identity with metric target size."""
+    return hashlib.sha256(
+        repr((_ASSET_CACHE_VERSION, raw_generation_sha256, target_size_m)).encode("utf-8")
+    ).hexdigest()
+
+
+def _canonicalize_raw_mesh_zup_unit(mesh: trimesh.Trimesh) -> trimesh.Trimesh:
+    """Convert raw Y-up Hunyuan3D mesh into a centered unit-extent Z-up canonical mesh."""
+    result = mesh.copy()
+    if result.is_empty or not np.isfinite(result.vertices).all():
+        raise ValueError("Raw generated mesh must contain finite vertices and faces")
+    result.vertices = np.asarray(result.vertices, dtype=np.float64)[:, [0, 2, 1]] * [1, -1, 1]
+    extents = np.asarray(result.extents, dtype=np.float64)
+    max_extent = float(np.max(extents))
+    if max_extent <= 0.0 or not np.isfinite(max_extent):
+        raise ValueError("Raw generated mesh extents must be positive and finite")
+    result.apply_translation(-np.asarray(result.bounds, dtype=np.float64).mean(axis=0))
+    result.apply_scale(1.0 / max_extent)
+    return result
+
+
+def _load_raw_mesh(path: Path) -> trimesh.Trimesh | None:
+    if not path.is_file():
+        return None
+    try:
+        loaded = trimesh.load(path, file_type="glb", force="mesh")
+    except Exception:
+        return None
+    if not isinstance(loaded, trimesh.Trimesh) or loaded.is_empty:
+        return None
+    return loaded
 
 
 def _asset_digest(mesh: trimesh.Trimesh, crop: np.ndarray | None, options: tuple) -> str:
@@ -70,12 +178,17 @@ def _asset_digest(mesh: trimesh.Trimesh, crop: np.ndarray | None, options: tuple
 def _cached_asset(path: Path, fingerprint: str) -> LiftedAssetRecord | None:
     if not path.exists():
         return None
-    payload = json.loads(path.read_text())
-    if payload["fingerprint"] != fingerprint:
+    try:
+        payload = json.loads(path.read_text(encoding="utf-8"))
+        if payload.get("fingerprint") != fingerprint:
+            return None
+        record = LiftedAssetRecord.model_validate(payload["asset"])
+    except Exception:
         return None
-    record = LiftedAssetRecord.model_validate(payload["asset"])
-    paths = [record.mesh_path, record.texture_path, *record.collision_mesh_paths]
-    return record if all(path is not None and path.is_file() for path in paths) else None
+    paths: list[Path | None] = [record.mesh_path, record.texture_path, *record.collision_mesh_paths]
+    if record.raw_mesh_path is not None:
+        paths.append(record.raw_mesh_path)
+    return record if all(p is not None and p.is_file() for p in paths) else None
 
 
 def _repair_mesh_watertightness(mesh: trimesh.Trimesh) -> tuple[trimesh.Trimesh, bool]:
@@ -247,13 +360,29 @@ def _vertex_texture(mesh: trimesh.Trimesh) -> tuple[np.ndarray, np.ndarray]:
 
 
 def _write_visual(mesh: trimesh.Trimesh, uv: np.ndarray, path: Path) -> None:
-    with path.open("w") as stream:
-        for vertex in mesh.vertices:
-            stream.write("v " + " ".join(map(str, vertex)) + "\n")
-        for coordinate in uv:
-            stream.write("vt " + " ".join(map(str, coordinate)) + "\n")
-        for face in mesh.faces:
-            stream.write("f " + " ".join(f"{index + 1}/{index + 1}" for index in face) + "\n")
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path: Path | None = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            dir=path.parent,
+            prefix=f".{path.name}.",
+            suffix=".tmp",
+            mode="w",
+            encoding="utf-8",
+            delete=False,
+        ) as stream:
+            for vertex in mesh.vertices:
+                stream.write("v " + " ".join(map(str, vertex)) + "\n")
+            for coordinate in uv:
+                stream.write("vt " + " ".join(map(str, coordinate)) + "\n")
+            for face in mesh.faces:
+                stream.write("f " + " ".join(f"{index + 1}/{index + 1}" for index in face) + "\n")
+            tmp_path = Path(stream.name)
+        os.replace(tmp_path, path)
+    except Exception:
+        if tmp_path is not None:
+            tmp_path.unlink(missing_ok=True)
+        raise
 
 
 def _collision_hulls(mesh: trimesh.Trimesh, threshold: float, limit: int) -> list[trimesh.Trimesh]:
@@ -407,12 +536,14 @@ def decompose_and_export_mesh(
     out_dir.mkdir(parents=True, exist_ok=True)
     texture_path = out_dir / f"{asset_id}_texture.png"
     mesh_path = out_dir / f"{asset_id}_visual.obj"
-    Image.fromarray(texture).save(texture_path)
+    texture_buf = io.BytesIO()
+    Image.fromarray(texture).save(texture_buf, format="PNG")
+    _atomic_write_bytes(texture_path, texture_buf.getvalue())
     _write_visual(mesh, uv, mesh_path)
     hull_paths = []
     for index, hull in enumerate(hulls):
         path = out_dir / f"{asset_id}_hull_{index}.obj"
-        hull.export(str(path))
+        _atomic_write_text(path, cast(str, hull.export(file_type="obj")))
         hull_paths.append(path)
     color = texture.reshape(-1, 3).mean(axis=0) / 255
     record = LiftedAssetRecord(
@@ -426,8 +557,9 @@ def decompose_and_export_mesh(
         canonical_axes_tag=_CANONICAL_AXES_TAG,
         mean_rgba=(float(color[0]), float(color[1]), float(color[2]), 1.0),
     )
-    meta_path.write_text(
-        json.dumps({"fingerprint": fingerprint, "asset": record.model_dump(mode="json")})
+    _atomic_write_text(
+        meta_path,
+        json.dumps({"fingerprint": fingerprint, "asset": record.model_dump(mode="json")}),
     )
     return record
 
@@ -673,6 +805,7 @@ class Hunyuan3DLifter:
 
     repo_dir: Path | None = None
     out_dir: Path | None = None
+    raw_cache_dir: Path | None = None
     device: str | None = None
     model_variant: str = "mini"
     enable_paint: bool = False
@@ -775,40 +908,7 @@ class Hunyuan3DLifter:
                 sys.path.remove(checkout)
         return raw_mesh
 
-    def _lift_crop(
-        self,
-        crop: np.ndarray,
-        directory: Path,
-        entity_id: str,
-        *,
-        target_size_m: Vec3 = (0.12, 0.12, 0.12),
-        obs_points_world: np.ndarray | None = None,
-    ) -> LiftedAssetRecord:
-        # Canonical asset geometry never bakes observation-frame rotations; world 6-DoF pose
-        # is owned exclusively by PoseTrack / Stage 2.5.
-        _ = obs_points_world
-        clean_crop = _despill_crop_border(crop)
-        signature = hashlib.sha256(
-            clean_crop.tobytes()
-            + repr(
-                (
-                    _ASSET_CACHE_VERSION,
-                    clean_crop.shape,
-                    self.model_variant,
-                    self.enable_paint,
-                    self.octree_resolution,
-                    self.num_inference_steps,
-                    target_size_m,
-                )
-            ).encode()
-        ).hexdigest()
-        meta_path = directory / f"{entity_id}_meta.json"
-        if meta_path.is_file():
-            payload = json.loads(meta_path.read_text())
-            if payload.get("lifting_fingerprint") == signature:
-                cached = _cached_asset(meta_path, payload["fingerprint"])
-                if cached is not None:
-                    return cached
+    def _run_shape_pipeline(self, clean_crop: np.ndarray) -> tuple[trimesh.Trimesh, bool]:
         pipeline = self._load_pipeline()
         meshes: list[Any] = []
         last_error: RuntimeError | None = None
@@ -831,28 +931,123 @@ class Hunyuan3DLifter:
             if meshes and isinstance(meshes[0], trimesh.Trimesh):
                 break
         if not meshes or not isinstance(meshes[0], trimesh.Trimesh):
-            raw_mesh = trimesh.creation.box(extents=(0.08, 0.08, 0.08))
             if last_error is None:
                 raise RuntimeError("Hunyuan3D did not return a triangle mesh")
-        else:
-            raw_mesh = meshes[0]
-            if len(raw_mesh.faces) > 12000:
-                try:
-                    raw_mesh = raw_mesh.simplify_quadric_decimation(face_count=8000)
-                except Exception as exc:
-                    warnings.warn(f"Mesh decimation skipped ({exc})", RuntimeWarning, stacklevel=2)
-            raw_mesh = self._try_paint_mesh(raw_mesh, used_pil)
+            return trimesh.creation.box(extents=(0.08, 0.08, 0.08)), True
+        raw_mesh = meshes[0]
+        if len(raw_mesh.faces) > 12000:
+            try:
+                raw_mesh = raw_mesh.simplify_quadric_decimation(face_count=8000)
+            except Exception as exc:
+                warnings.warn(f"Mesh decimation skipped ({exc})", RuntimeWarning, stacklevel=2)
+        return self._try_paint_mesh(raw_mesh, used_pil), False
+
+    def _load_or_generate_raw_mesh(
+        self,
+        clean_crop: np.ndarray,
+        directory: Path,
+        raw_sha: str,
+    ) -> tuple[trimesh.Trimesh, Path | None]:
+        """Layer 1 content-addressed raw Z-up unit mesh cache (independent of target_size_m)."""
+        raw_root = (self.raw_cache_dir or (directory / "raw_generation")).resolve()
+        raw_dir = raw_root / raw_sha[:16]
+        raw_mesh_path = raw_dir / "raw_mesh.glb"
+        raw_meta_path = raw_dir / "raw_meta.json"
+        if raw_meta_path.is_file() and raw_mesh_path.is_file():
+            try:
+                manifest = StageCacheManifest.model_validate_json(
+                    raw_meta_path.read_text(encoding="utf-8")
+                )
+                if manifest.stage == "raw_generation" and manifest.input_digest == raw_sha:
+                    cached_mesh = _load_raw_mesh(raw_mesh_path)
+                    if cached_mesh is not None:
+                        return cached_mesh, raw_mesh_path
+            except (OSError, ValueError, KeyError) as exc:
+                warnings.warn(
+                    f"Ignoring unreadable raw generation cache at {raw_meta_path}: {exc}",
+                    RuntimeWarning,
+                    stacklevel=2,
+                )
+
+        raw_mesh, is_fallback = self._run_shape_pipeline(clean_crop)
+        canonical_unit = _canonicalize_raw_mesh_zup_unit(raw_mesh)
+        if is_fallback:
+            # Never overwrite the shared content-addressed raw cache slot with a fallback proxy.
+            return canonical_unit, None
+        glb_bytes = cast(bytes, canonical_unit.export(file_type="glb"))
+        _atomic_write_bytes(raw_mesh_path, glb_bytes)
+        manifest = StageCacheManifest(
+            stage="raw_generation",
+            input_digest=raw_sha,
+            algo_version=(
+                f"{_RAW_ASSET_CACHE_VERSION}:{self.model_variant}"
+                f":paint={int(self.enable_paint)}"
+                f":oct={self.octree_resolution}"
+                f":steps={self.num_inference_steps}"
+            ),
+            artifacts={"raw_mesh": str(raw_mesh_path)},
+        )
+        _atomic_write_text(raw_meta_path, manifest.model_dump_json(indent=2))
+        reloaded = _load_raw_mesh(raw_mesh_path)
+        return (reloaded if reloaded is not None else canonical_unit), raw_mesh_path
+
+    def _lift_crop(
+        self,
+        crop: np.ndarray,
+        directory: Path,
+        entity_id: str,
+        *,
+        target_size_m: Vec3 = (0.12, 0.12, 0.12),
+        obs_points_world: np.ndarray | None = None,
+    ) -> LiftedAssetRecord:
+        # Canonical asset geometry never bakes observation-frame rotations; world 6-DoF pose
+        # is owned exclusively by PoseTrack / Stage 2.5.
+        _ = obs_points_world
+        clean_crop = _despill_crop_border(crop)
+        raw_sha = _raw_generation_digest(
+            clean_crop,
+            model_variant=self.model_variant,
+            enable_paint=self.enable_paint,
+            octree_resolution=self.octree_resolution,
+            num_inference_steps=self.num_inference_steps,
+        )
+        signature = _lifting_fingerprint(raw_sha, target_size_m)
+        directory = directory.resolve()
+        meta_path = directory / f"{entity_id}_meta.json"
+        if meta_path.is_file():
+            try:
+                payload = json.loads(meta_path.read_text(encoding="utf-8"))
+                if payload.get("lifting_fingerprint") == signature:
+                    cached = _cached_asset(meta_path, payload["fingerprint"])
+                    if cached is not None and cached.raw_generation_sha256 == raw_sha:
+                        return cached
+            except (OSError, ValueError, KeyError) as exc:
+                warnings.warn(
+                    f"Ignoring unreadable canonical asset metadata at {meta_path}: {exc}",
+                    RuntimeWarning,
+                    stacklevel=2,
+                )
+        unit_mesh, raw_mesh_path = self._load_or_generate_raw_mesh(clean_crop, directory, raw_sha)
         asset = decompose_and_export_mesh(
-            raw_mesh,
+            unit_mesh,
             target_size_m,
             directory,
             entity_id,
-            align_yup_to_zup=True,
+            align_yup_to_zup=False,
             source_rgba_crop=clean_crop,
         )
-        payload = json.loads(meta_path.read_text())
-        payload["lifting_fingerprint"] = signature
-        meta_path.write_text(json.dumps(payload))
+        asset = asset.model_copy(
+            update={
+                "raw_mesh_path": raw_mesh_path,
+                "raw_generation_sha256": raw_sha if raw_mesh_path is not None else None,
+            }
+        )
+        if raw_mesh_path is not None:
+            payload = json.loads(meta_path.read_text(encoding="utf-8"))
+            payload["lifting_fingerprint"] = signature
+            payload["raw_generation_sha256"] = raw_sha
+            payload["asset"] = asset.model_dump(mode="json")
+            _atomic_write_text(meta_path, json.dumps(payload))
         return asset
 
     @property

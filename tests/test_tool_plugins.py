@@ -385,3 +385,313 @@ def test_ray_contact_invariant_non_circular_and_non_penetrating() -> None:
     assert float(np.linalg.norm(np.cross(new_miss - cam_pos, old_miss - cam_pos))) < 1e-8
     assert miss_res.residual_diagnostics
     assert "ray_contact_residual" in miss_res.residual_diagnostics[0]
+
+
+def test_infer_support_state_distinguishes_unknown_disproved_and_observed() -> None:
+    from real2sim_layered.schemas import (
+        CameraDepthBundle,
+        EntitySpec,
+        FactorizedSceneIR,
+        KeyframePose,
+        PartSpec,
+        SupportEvidence,
+        SupportState,
+    )
+    from real2sim_layered.tools.vlm import _motion_telemetry, infer_entity_support_state
+
+    # 1. Stationary object on a raised platform (z=0.14m, floor_z=0.0) with legacy v2 depth cache.
+    pedestal_obj = EntitySpec(
+        entity_id="gingerbread",
+        label="gingerbread",
+        parts=[PartSpec(part_id="gingerbread_body", label="body", size_m=(0.08, 0.08, 0.08))],
+        keyframes=[KeyframePose(frame_idx=f, position=(0.0, 0.0, 0.14)) for f in range(4)],
+    )
+    pedestal_ir = FactorizedSceneIR(
+        case_token="clip_0017",
+        num_frames=4,
+        fps=10.0,
+        floor_z_m=0.0,
+        entities=[pedestal_obj],
+    )
+    legacy_depth = CameraDepthBundle.model_validate(
+        {"estimator_id": "moge2_metric", "floor_z_m": 0.0}
+    )
+    assert legacy_depth.support_evidence_by_instance == {}
+    assert (
+        infer_entity_support_state(pedestal_obj, pedestal_ir, floor_z_m=0.0) == SupportState.UNKNOWN
+    )
+    pedestal_tel = _motion_telemetry(pedestal_ir, depth=legacy_depth)["gingerbread"]
+    assert pedestal_tel["support_state"] == SupportState.UNKNOWN.value
+    assert pedestal_tel["free_fall"] is False
+    assert pedestal_tel["unsupported_frames"] == []
+    assert pedestal_tel["unknown_support_frames"] == [0, 1, 2, 3]
+
+    # 2. True free-fall trajectory z(t) = 0.25 - 0.5 * 9.81 * t^2 -> DISPROVED + free_fall=True.
+    fps = 20.0
+    falling_obj = EntitySpec(
+        entity_id="brick",
+        label="brick",
+        parts=[PartSpec(part_id="brick_body", label="body", size_m=(0.06, 0.06, 0.06))],
+        keyframes=[
+            KeyframePose(
+                frame_idx=f,
+                position=(0.0, 0.0, 0.25 - 0.5 * 9.81 * (f / fps) ** 2),
+            )
+            for f in range(5)
+        ],
+    )
+    falling_ir = FactorizedSceneIR(
+        case_token="clip_fall",
+        num_frames=5,
+        fps=fps,
+        floor_z_m=0.0,
+        entities=[falling_obj],
+    )
+    assert (
+        infer_entity_support_state(falling_obj, falling_ir, floor_z_m=0.0) == SupportState.DISPROVED
+    )
+    falling_tel = _motion_telemetry(falling_ir)["brick"]
+    assert falling_tel["support_state"] == SupportState.DISPROVED.value
+    assert falling_tel["free_fall"] is True
+    assert falling_tel["unsupported_frames"] == [0, 1, 2, 3]
+    assert falling_tel["unknown_support_frames"] == []
+
+    # 3. Resting on floor or stacked on another tracked entity -> OBSERVED.
+    base = EntitySpec(
+        entity_id="base_box",
+        label="base",
+        parts=[PartSpec(part_id="base_body", label="base", size_m=(0.12, 0.12, 0.08))],
+        keyframes=[KeyframePose(frame_idx=f, position=(0.0, 0.0, 0.04)) for f in range(3)],
+    )
+    stacked = EntitySpec(
+        entity_id="top_box",
+        label="top",
+        parts=[PartSpec(part_id="top_body", label="top", size_m=(0.06, 0.06, 0.06))],
+        keyframes=[KeyframePose(frame_idx=f, position=(0.0, 0.0, 0.11)) for f in range(3)],
+    )
+    stacked_ir = FactorizedSceneIR(
+        case_token="clip_stack",
+        num_frames=3,
+        fps=10.0,
+        floor_z_m=0.0,
+        entities=[base, stacked],
+    )
+    assert infer_entity_support_state(base, stacked_ir, floor_z_m=0.0) == SupportState.OBSERVED
+    assert infer_entity_support_state(stacked, stacked_ir, floor_z_m=0.0) == SupportState.OBSERVED
+    stacked_tel = _motion_telemetry(stacked_ir)
+    assert stacked_tel["base_box"]["support_state"] == SupportState.OBSERVED.value
+    assert stacked_tel["top_box"]["support_state"] == SupportState.OBSERVED.value
+    assert stacked_tel["top_box"]["entity_supported_frames"] == [0, 1, 2]
+    assert stacked_tel["top_box"]["unsupported_frames"] == []
+    assert stacked_tel["top_box"]["unknown_support_frames"] == []
+
+    # 4. Detached from tracked support followed by sustained downward fall -> DISPROVED.
+    sliding_base = EntitySpec(
+        entity_id="shelf",
+        label="shelf",
+        parts=[PartSpec(part_id="shelf_body", label="shelf", size_m=(0.12, 0.12, 0.20))],
+        keyframes=[KeyframePose(frame_idx=f, position=(0.0, 0.0, 0.10)) for f in range(6)],
+    )
+    detaching_obj = EntitySpec(
+        entity_id="cup",
+        label="cup",
+        parts=[PartSpec(part_id="cup_body", label="cup", size_m=(0.06, 0.06, 0.06))],
+        keyframes=[
+            KeyframePose(frame_idx=0, position=(0.0, 0.0, 0.23)),
+            KeyframePose(frame_idx=1, position=(0.0, 0.0, 0.23)),
+            KeyframePose(frame_idx=2, position=(0.0, 0.0, 0.23)),
+            KeyframePose(frame_idx=3, position=(0.15, 0.0, 0.22)),
+            KeyframePose(frame_idx=4, position=(0.16, 0.0, 0.18)),
+            KeyframePose(frame_idx=5, position=(0.17, 0.0, 0.09)),
+        ],
+    )
+    detach_ir = FactorizedSceneIR(
+        case_token="clip_detach",
+        num_frames=6,
+        fps=10.0,
+        floor_z_m=0.0,
+        entities=[sliding_base, detaching_obj],
+    )
+    assert (
+        infer_entity_support_state(detaching_obj, detach_ir, floor_z_m=0.0)
+        == SupportState.DISPROVED
+    )
+
+    # 5. Explicit depth_evidence (confidence >= 0.4) takes precedence; low confidence falls back.
+    observed_ev = SupportEvidence(state=SupportState.OBSERVED, source="depth_plane", confidence=0.8)
+    disproved_ev = SupportEvidence(state=SupportState.DISPROVED, source="air_gap", confidence=0.7)
+    low_conf_ev = SupportEvidence(state=SupportState.DISPROVED, source="noisy", confidence=0.2)
+    assert (
+        infer_entity_support_state(
+            pedestal_obj, pedestal_ir, floor_z_m=0.0, depth_evidence=observed_ev
+        )
+        == SupportState.OBSERVED
+    )
+    assert (
+        infer_entity_support_state(
+            pedestal_obj, pedestal_ir, floor_z_m=0.0, depth_evidence=disproved_ev
+        )
+        == SupportState.DISPROVED
+    )
+    assert (
+        infer_entity_support_state(
+            pedestal_obj, pedestal_ir, floor_z_m=0.0, depth_evidence=low_conf_ev
+        )
+        == SupportState.UNKNOWN
+    )
+
+
+def test_reasoners_preserve_support_state_without_modifying_keyframe_coords(
+    tmp_path: Path,
+) -> None:
+    from real2sim_layered.schemas import (
+        CameraDepthBundle,
+        EntitySpec,
+        FactorizedSceneIR,
+        InstanceTrackBundle,
+        KeyframePose,
+        MultiGranularityPartGraph,
+        PartGeometryNode,
+        PartSpec,
+        SupportEvidence,
+        SupportState,
+    )
+
+    frames = [
+        _write_rgba_png(tmp_path / "ped" / f"{f:04d}.png", [(20, 20, 44, 44)]) for f in range(4)
+    ]
+    case = MvoikCase(
+        case_id="0017_pedestal_probe",
+        regime=PhysicalRegime.RIGID,
+        input_dir=tmp_path / "ped",
+        eval_gt_dir=tmp_path / "gt",
+        input_frames=frames,
+        eval_views={},
+        num_frames=len(frames),
+        width=64,
+        height=64,
+        fps=10.0,
+    )
+    tracks = InstanceTrackBundle(
+        cutoff_frame=4,
+        frame_indices=[0, 1, 2, 3],
+        instance_ids=["entity_0"],
+        centroids_px_by_instance={"entity_0": [(32.0, 32.0)] * 4},
+    )
+    parts = MultiGranularityPartGraph(
+        decomposer_id="passthrough",
+        parts_by_entity={
+            "entity_0": [
+                PartGeometryNode(
+                    part_id="entity_0_body",
+                    entity_id="entity_0",
+                    label="gingerbread",
+                    size_m=(0.08, 0.08, 0.08),
+                )
+            ]
+        },
+    )
+    expected_positions = [(0.02, -0.01, 0.14)] * 4
+    traj = [(f, pos) for f, pos in enumerate(expected_positions)]
+
+    legacy_depth = CameraDepthBundle(
+        estimator_id="moge2_metric",
+        floor_z_m=0.0,
+        positions_3d_by_instance={"entity_0": traj},
+    )
+    explicit_obs_depth = legacy_depth.model_copy(
+        update={
+            "floor_confidence": 0.9,
+            "support_evidence_by_instance": {
+                "entity_0": SupportEvidence(
+                    state=SupportState.OBSERVED, source="raised_platform", confidence=0.85
+                )
+            },
+        }
+    )
+    explicit_disp_depth = legacy_depth.model_copy(
+        update={
+            "floor_confidence": 0.9,
+            "support_evidence_by_instance": {
+                "entity_0": SupportEvidence(
+                    state=SupportState.DISPROVED, source="air_gap", confidence=0.85
+                )
+            },
+        }
+    )
+
+    heuristic = HeuristicFactorizedReasoner()
+    heur_unknown = heuristic.propose(case, tracks, parts, depth=legacy_depth)
+    assert heur_unknown.entities[0].support_state == SupportState.UNKNOWN
+    assert [kf.position for kf in heur_unknown.entities[0].keyframes] == expected_positions
+
+    heur_obs = heuristic.propose(case, tracks, parts, depth=explicit_obs_depth)
+    assert heur_obs.entities[0].support_state == SupportState.OBSERVED
+    assert [kf.position for kf in heur_obs.entities[0].keyframes] == expected_positions
+
+    heur_disp = heuristic.propose(case, tracks, parts, depth=explicit_disp_depth)
+    assert heur_disp.entities[0].support_state == SupportState.DISPROVED
+    assert [kf.position for kf in heur_disp.entities[0].keyframes] == expected_positions
+
+    diag = PhysicsDiagnostics(backend_id="mujoco", num_steps=10, stable=True)
+    heur_refined, _ = heuristic.refine(heur_obs, diag, round_idx=1)
+    assert heur_refined.entities[0].support_state == SupportState.OBSERVED
+    assert [kf.position for kf in heur_refined.entities[0].keyframes] == expected_positions
+
+    # Fake VLM returns only 2 compact endpoint keyframes and omits support_state.
+    compact_vlm_ir = FactorizedSceneIR(
+        case_token="clip_0017",
+        num_frames=4,
+        fps=10.0,
+        floor_z_m=0.0,
+        entities=[
+            EntitySpec(
+                entity_id="entity_0",
+                label="gingerbread",
+                parts=[
+                    PartSpec(part_id="entity_0_body", label="body", size_m=(0.08, 0.08, 0.08)),
+                ],
+                keyframes=[
+                    KeyframePose(frame_idx=0, position=(0.0, 0.0, 0.14)),
+                    KeyframePose(frame_idx=3, position=(0.0, 0.0, 0.14)),
+                ],
+            )
+        ],
+    )
+    compact_payload = compact_vlm_ir.model_dump(mode="json")
+    compact_payload["entities"][0].pop("support_state", None)
+
+    class _FakeChoice:
+        def __init__(self, text: str) -> None:
+            self.message = type("Msg", (), {"content": text})()
+
+    class _FakeResp:
+        def __init__(self, text: str) -> None:
+            self.choices = [_FakeChoice(text)]
+            self.usage = type("Usage", (), {"total_tokens": 64})()
+
+    class _FakeClient:
+        def __init__(self, payload: str) -> None:
+            self.payload = payload
+            self.chat = self
+            self.completions = self
+
+        def create(self, **_: Any) -> _FakeResp:
+            return _FakeResp(self.payload)
+
+    import json
+
+    vlm_reasoner = VlmFactorizedReasoner(
+        OpenAICompatVlmClient(VlmConfig(), client=_FakeClient(json.dumps(compact_payload)))
+    )
+    vlm_unknown = vlm_reasoner.propose(case, tracks, parts, depth=legacy_depth)
+    assert vlm_unknown.entities[0].support_state == SupportState.UNKNOWN
+    assert [kf.position for kf in vlm_unknown.entities[0].keyframes] == expected_positions
+
+    vlm_obs = vlm_reasoner.propose(case, tracks, parts, depth=explicit_obs_depth)
+    assert vlm_obs.entities[0].support_state == SupportState.OBSERVED
+    assert [kf.position for kf in vlm_obs.entities[0].keyframes] == expected_positions
+
+    vlm_refined, _ = vlm_reasoner.refine(vlm_obs, diag, round_idx=1)
+    assert vlm_refined.entities[0].support_state == SupportState.OBSERVED
+    assert [kf.position for kf in vlm_refined.entities[0].keyframes] == expected_positions

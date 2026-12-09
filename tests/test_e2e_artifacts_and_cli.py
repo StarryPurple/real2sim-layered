@@ -456,3 +456,234 @@ def test_baseline_modes_and_calibrated_input_iou(dataset: Path, tmp_path: Path) 
     )
     assert run_l1.report.method_tag.endswith("__always_l1")
     assert set(run_l1.report.committed_modes.values()) == {ActivationMode.L1_DRIVEN}
+
+
+def test_atomic_write_text_concurrent_writers_leave_no_tmp_files(tmp_path: Path) -> None:
+    from concurrent.futures import ThreadPoolExecutor
+
+    from real2sim_layered.cli import _atomic_write_text
+
+    target = tmp_path / "nested" / "concurrent.json"
+
+    def _writer(idx: int) -> None:
+        for step in range(8):
+            _atomic_write_text(target, json.dumps({"worker": idx, "step": step}))
+
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        futures = [pool.submit(_writer, idx) for idx in range(8)]
+        for fut in futures:
+            fut.result()
+
+    parsed = json.loads(target.read_text(encoding="utf-8"))
+    assert "worker" in parsed
+    assert "step" in parsed
+    assert not list(tmp_path.rglob("*.tmp"))
+
+
+def test_cache_only_fails_closed_on_empty_cache_and_reads_warm_v2_without_writes(
+    dataset: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from real2sim_layered import cli as cli_mod
+    from real2sim_layered.agent import load_pipeline_profile
+    from real2sim_layered.cli import ReconstructionOptions, reconstruct_case_pipeline
+    from real2sim_layered.schemas import StageCacheManifest
+    from real2sim_layered.tools import load_case
+
+    profile = load_pipeline_profile(PROFILE)
+    case = load_case(dataset, CASE_ID)
+    cache_dir = tmp_path / "warm_cache"
+
+    # 1. Cold run populates cache with stage_manifests.json + bundle_ready.json.
+    warm_opts = ReconstructionOptions(
+        num_steps=8,
+        max_frames=3,
+        no_render=True,
+        skip_track_b=True,
+        asset_cache_dir=cache_dir,
+    )
+    reconstruct_case_pipeline(case, profile, tmp_path / "warm_build", options=warm_opts)
+    slot_dirs = [p for p in cache_dir.iterdir() if p.is_dir()]
+    assert len(slot_dirs) == 1
+    slot_dir = slot_dirs[0]
+    assert (slot_dir / "bundle_ready.json").is_file()
+    stage_manifests_raw = json.loads(
+        (slot_dir / "stage_manifests.json").read_text(encoding="utf-8")
+    )
+    for stage in ("tracks", "depth", "raw_generation", "canonical_assets", "pose"):
+        parsed = StageCacheManifest.model_validate(stage_manifests_raw[stage])
+        assert parsed.stage == stage
+
+    # 2. Simulate legacy warm v2 cache: remove bundle_ready.json & stage_manifests.json and strip
+    #    new optional raw_* fields from assets_manifest.json.
+    (slot_dir / "bundle_ready.json").unlink()
+    (slot_dir / "stage_manifests.json").unlink()
+    assets_p = slot_dir / "02_assets_3d" / "assets_manifest.json"
+    assets_payload = json.loads(assets_p.read_text(encoding="utf-8"))
+    for rec in assets_payload["assets"].values():
+        rec.pop("raw_mesh_path", None)
+        rec.pop("raw_generation_sha256", None)
+    assets_p.write_text(json.dumps(assets_payload, indent=2), encoding="utf-8")
+
+    # Record exact cache snapshot before read-only cache_only run.
+    before_snapshot = {
+        p.relative_to(cache_dir): p.stat().st_mtime_ns for p in cache_dir.rglob("*") if p.is_file()
+    }
+
+    # Patch all perception/lifting factories to fail loudly if invoked.
+    model_calls = 0
+
+    def _forbid(*_args: object, **_kwargs: object) -> object:
+        nonlocal model_calls
+        model_calls += 1
+        raise AssertionError("cache_only=True must never invoke perception/lifting models")
+
+    monkeypatch.setattr(cli_mod, "_make_tracker", _forbid)
+    monkeypatch.setattr(cli_mod, "_make_depth_estimator", _forbid)
+    monkeypatch.setattr(cli_mod, "_make_lifter", _forbid)
+    monkeypatch.setattr(cli_mod, "_make_pose_tracker", _forbid)
+
+    # 3. cache_only=True on empty cache dir -> immediate RuntimeError, zero model calls.
+    empty_opts = ReconstructionOptions(
+        num_steps=8,
+        max_frames=3,
+        no_render=True,
+        skip_track_b=True,
+        asset_cache_dir=tmp_path / "empty_cache",
+        cache_only=True,
+    )
+    with pytest.raises(RuntimeError, match="cache_only=True"):
+        reconstruct_case_pipeline(case, profile, tmp_path / "fail_empty", options=empty_opts)
+    assert model_calls == 0
+
+    # 4. cache_only=True without asset_cache_dir -> immediate RuntimeError, zero model calls.
+    no_dir_opts = ReconstructionOptions(
+        num_steps=8,
+        max_frames=3,
+        no_render=True,
+        skip_track_b=True,
+        asset_cache_dir=None,
+        cache_only=True,
+    )
+    with pytest.raises(RuntimeError, match="cache_only=True"):
+        reconstruct_case_pipeline(case, profile, tmp_path / "fail_nodir", options=no_dir_opts)
+    assert model_calls == 0
+
+    # 5. cache_only=True on legacy warm v2 cache -> succeeds with zero model calls & zero cache writes.
+    readonly_opts = ReconstructionOptions(
+        num_steps=8,
+        max_frames=3,
+        no_render=True,
+        skip_track_b=True,
+        asset_cache_dir=cache_dir,
+        cache_only=True,
+    )
+    run = reconstruct_case_pipeline(case, profile, tmp_path / "warm_v2_hit", options=readonly_opts)
+    assert run.report.case_id == CASE_ID
+    assert model_calls == 0
+    after_snapshot = {
+        p.relative_to(cache_dir): p.stat().st_mtime_ns for p in cache_dir.rglob("*") if p.is_file()
+    }
+    assert after_snapshot == before_snapshot
+    assert not (slot_dir / "bundle_ready.json").exists()
+    assert not (slot_dir / "stage_manifests.json").exists()
+
+
+def test_p0_nine_case_manifest_and_cli_cases_file_and_cache_only_flag(
+    dataset: Path, tmp_path: Path
+) -> None:
+    from real2sim_layered.cli import load_case_ids_from_yaml
+
+    manifest_path = REPO_ROOT / "configs" / "experiments" / "p0_nine_case.yaml"
+    assert manifest_path.is_file()
+    expected = [
+        "0005_brick_fall_2",
+        "0010_peel_pear_1",
+        "0014_press_ball_1",
+        "0016_press_toy_1",
+        "0017_press_toy_2",
+        "0019_press_plastic_bag_1",
+        "0023_shuffle_5",
+        "0029_cups_uncover_object",
+        "0031_cups_change_position",
+    ]
+    loaded = load_case_ids_from_yaml(manifest_path)
+    assert loaded == expected
+    assert len(loaded) == 9
+    raw_manifest = yaml.safe_load(manifest_path.read_text(encoding="utf-8"))
+    assert (REPO_ROOT / raw_manifest["profile"]).is_file()
+
+    # Exercise --cases-file and --cache-only CLI flags end-to-end.
+    single_cases_yaml = tmp_path / "one_case.yaml"
+    single_cases_yaml.write_text(yaml.safe_dump({"cases": [CASE_ID]}), encoding="utf-8")
+    empty_cache = tmp_path / "cli_empty_cache"
+    failed = _run_cli(
+        [
+            "eval-dual-track",
+            "--profile",
+            str(PROFILE),
+            "--cases-file",
+            str(single_cases_yaml),
+            "--dataset-root",
+            str(dataset),
+            "--out-dir",
+            str(tmp_path / "cli_out_fail"),
+            "--asset-cache-dir",
+            str(empty_cache),
+            "--cache-only",
+            "--num-steps",
+            "3",
+            "--max-frames",
+            "2",
+            "--no-render",
+            "--skip-track-b",
+        ]
+    )
+    assert failed.returncode == 1
+    assert "cache_only=True" in failed.stdout
+
+    # Populate cache via --cases-file, then re-run with --cache-only and succeed.
+    warmed = _run_cli(
+        [
+            "eval-dual-track",
+            "--profile",
+            str(PROFILE),
+            "--cases-file",
+            str(single_cases_yaml),
+            "--dataset-root",
+            str(dataset),
+            "--out-dir",
+            str(tmp_path / "cli_out_warm"),
+            "--asset-cache-dir",
+            str(empty_cache),
+            "--num-steps",
+            "3",
+            "--max-frames",
+            "2",
+            "--no-render",
+            "--skip-track-b",
+        ]
+    )
+    assert warmed.returncode == 0, warmed.stdout + warmed.stderr
+    cached_ok = _run_cli(
+        [
+            "eval-dual-track",
+            "--profile",
+            str(PROFILE),
+            "--cases-file",
+            str(single_cases_yaml),
+            "--dataset-root",
+            str(dataset),
+            "--out-dir",
+            str(tmp_path / "cli_out_hit"),
+            "--asset-cache-dir",
+            str(empty_cache),
+            "--cache-only",
+            "--num-steps",
+            "3",
+            "--max-frames",
+            "2",
+            "--no-render",
+            "--skip-track-b",
+        ]
+    )
+    assert cached_ok.returncode == 0, cached_ok.stdout + cached_ok.stderr

@@ -3,9 +3,12 @@
 from __future__ import annotations
 
 import argparse
+import hashlib
 import inspect
 import json
 import math
+import os
+import tempfile
 import time
 from contextlib import nullcontext
 from dataclasses import dataclass
@@ -18,8 +21,10 @@ import yaml
 
 from real2sim_layered.agent import (
     SceneExecutionResult,
+    build_committed_execution_ir,
     execute_factorized_scene,
     load_pipeline_profile,
+    recheck_committed_execution,
     resolve_ray_consistent_contacts,
     run_preflight_checks,
 )
@@ -54,8 +59,8 @@ from real2sim_layered.schemas import (
     InstanceTrackBundle,
     InterfaceKind,
     LiftedAssetBundle,
-    MechanicsConstraintKind,
     MvoikCase,
+    ObservationScope,
     PhysicalRegime,
     PipelineProfile,
     PoseTrackerProtocol,
@@ -65,6 +70,7 @@ from real2sim_layered.schemas import (
     RenderPassBundle,
     RuntimeConfig,
     SlotCapabilitySpec,
+    StageCacheManifest,
     TopologyKind,
     resolve_hunyuan3d_dir,
 )
@@ -110,6 +116,7 @@ class ReconstructionOptions:
     prefix_only: bool = False
     skip_track_b: bool = False
     asset_cache_dir: Path | None = None
+    cache_only: bool = False
     baseline_mode: str = "none"
 
 
@@ -225,6 +232,17 @@ def _make_lifter(
 ) -> AssetLifterProtocol:
     if profile.asset_lifter == "procedural_proxy":
         return ProceduralProxyLifter()
+    raw_cache_dir = (
+        options.asset_cache_dir / "_raw_generation" if options.asset_cache_dir is not None else None
+    )
+    lifter_kwargs = _optional_kwargs(
+        Hunyuan3DLifter,
+        {
+            "out_dir": out_dir / "02_assets_3d",
+            "raw_cache_dir": raw_cache_dir,
+            "device": options.device,
+        },
+    )
     if profile.asset_lifter == "hunyuan3d_2_full":
         return Hunyuan3DLifter(
             repo_dir=resolve_hunyuan3d_dir(),
@@ -232,15 +250,11 @@ def _make_lifter(
             enable_paint=True,
             octree_resolution=256,
             num_inference_steps=30,
-            **_optional_kwargs(
-                Hunyuan3DLifter, {"out_dir": out_dir / "02_assets_3d", "device": options.device}
-            ),
+            **lifter_kwargs,
         )
     return Hunyuan3DLifter(
         repo_dir=resolve_hunyuan3d_dir(),
-        **_optional_kwargs(
-            Hunyuan3DLifter, {"out_dir": out_dir / "02_assets_3d", "device": options.device}
-        ),
+        **lifter_kwargs,
     )
 
 
@@ -259,10 +273,29 @@ def _make_reasoner(
 
 
 def _atomic_write_text(path: Path, text: str) -> None:
+    """Atomically publish UTF-8 text via a unique same-directory temporary file."""
     path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_name(f"{path.name}.tmp")
-    tmp.write_text(text, encoding="utf-8")
-    tmp.replace(path)
+    tmp_path: Path | None = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            dir=path.parent,
+            prefix=f".{path.name}.",
+            suffix=".tmp",
+            mode="w",
+            encoding="utf-8",
+            delete=False,
+        ) as handle:
+            tmp_path = Path(handle.name)
+            handle.write(text)
+        os.replace(tmp_path, path)
+    except Exception:
+        if tmp_path is not None:
+            tmp_path.unlink(missing_ok=True)
+        raise
+
+
+def _sha256_text(text: str) -> str:
+    return hashlib.sha256(text.encode("utf-8")).hexdigest()
 
 
 def _cached_paths_exist(
@@ -281,9 +314,134 @@ def _cached_paths_exist(
             paths.append(rec.mesh_path)
         if rec.texture_path is not None:
             paths.append(rec.texture_path)
+        if rec.raw_mesh_path is not None:
+            paths.append(rec.raw_mesh_path)
         paths.extend(rec.collision_mesh_paths)
         paths.extend(rec.pre_segmented_part_paths.values())
     return all(p.is_file() for p in paths)
+
+
+def _try_load_cached_perception_bundle(
+    work_dir: Path,
+) -> tuple[InstanceTrackBundle, CameraDepthBundle, LiftedAssetBundle] | None:
+    """Read-only load of a cached perception/asset slot (compatible with warm v2 and layered v3)."""
+    tracks_p = work_dir / "01_perception" / "tracks.json"
+    depth_p = work_dir / "01_perception" / "depth.json"
+    assets_p = work_dir / "02_assets_3d" / "assets_manifest.json"
+    if not (tracks_p.is_file() and depth_p.is_file() and assets_p.is_file()):
+        return None
+    try:
+        tracks = InstanceTrackBundle.model_validate_json(tracks_p.read_text(encoding="utf-8"))
+        depth = CameraDepthBundle.model_validate_json(depth_p.read_text(encoding="utf-8"))
+        assets = LiftedAssetBundle.model_validate_json(assets_p.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    if not _cached_paths_exist(tracks, depth, assets):
+        return None
+    return tracks, depth, assets
+
+
+def _publish_perception_cache_bundle(
+    work_dir: Path,
+    slot_name: str,
+    scope: ObservationScope,
+    profile: PipelineProfile,
+    tracks: InstanceTrackBundle,
+    depth: CameraDepthBundle,
+    assets: LiftedAssetBundle,
+) -> None:
+    """Atomically publish perception/asset manifests, StageCacheManifests, and bundle_ready marker."""
+    tracks_p = work_dir / "01_perception" / "tracks.json"
+    depth_p = work_dir / "01_perception" / "depth.json"
+    assets_p = work_dir / "02_assets_3d" / "assets_manifest.json"
+    stage_manifests_p = work_dir / "stage_manifests.json"
+    bundle_ready_p = work_dir / "bundle_ready.json"
+
+    tracks_json = tracks.model_dump_json(indent=2)
+    depth_json = depth.model_dump_json(indent=2)
+    assets_json = assets.model_dump_json(indent=2)
+
+    tracks_digest = _sha256_text(tracks_json)
+    depth_digest = _sha256_text(depth_json)
+    raw_digests = {
+        eid: rec.raw_generation_sha256
+        for eid, rec in sorted(assets.assets.items())
+        if rec.raw_generation_sha256 is not None
+    }
+    raw_artifacts = {
+        eid: str(rec.raw_mesh_path)
+        for eid, rec in sorted(assets.assets.items())
+        if rec.raw_mesh_path is not None
+    }
+    raw_gen_digest = _sha256_text(json.dumps(raw_digests, sort_keys=True))
+    canonical_digest = _sha256_text(assets_json)
+
+    manifests: dict[str, StageCacheManifest] = {
+        "tracks": StageCacheManifest(
+            stage="tracks",
+            input_digest=scope.prefix_sha256,
+            algo_version=profile.mask_tracker,
+            upstream_digests={"observation_prefix": scope.prefix_sha256},
+            artifacts={"tracks_json": str(tracks_p)},
+        ),
+        "depth": StageCacheManifest(
+            stage="depth",
+            input_digest=tracks_digest,
+            algo_version=profile.depth_camera or "none",
+            upstream_digests={"tracks": tracks_digest},
+            artifacts={"depth_json": str(depth_p)},
+        ),
+        "raw_generation": StageCacheManifest(
+            stage="raw_generation",
+            input_digest=raw_gen_digest,
+            algo_version=profile.asset_lifter,
+            upstream_digests={"tracks": tracks_digest},
+            artifacts=raw_artifacts,
+        ),
+        "canonical_assets": StageCacheManifest(
+            stage="canonical_assets",
+            input_digest=canonical_digest,
+            algo_version=profile.asset_lifter,
+            upstream_digests={"raw_generation": raw_gen_digest, "depth": depth_digest},
+            artifacts={"assets_manifest_json": str(assets_p)},
+        ),
+        "pose": StageCacheManifest(
+            stage="pose",
+            input_digest=depth_digest,
+            algo_version=profile.pose_tracker,
+            upstream_digests={"tracks": tracks_digest, "canonical_assets": canonical_digest},
+            artifacts={"depth_json": str(depth_p)},
+        ),
+    }
+
+    _atomic_write_text(tracks_p, tracks_json)
+    _atomic_write_text(depth_p, depth_json)
+    _atomic_write_text(assets_p, assets_json)
+    _atomic_write_text(
+        stage_manifests_p,
+        json.dumps(
+            {name: manifest.model_dump(mode="json") for name, manifest in manifests.items()},
+            indent=2,
+        ),
+    )
+    _atomic_write_text(
+        bundle_ready_p,
+        json.dumps(
+            {
+                "ready": True,
+                "runtime_contract_version": RUNTIME_CONTRACT_VERSION,
+                "slot_name": slot_name,
+                "prefix_sha256": scope.prefix_sha256,
+                "manifests": {
+                    "tracks": "01_perception/tracks.json",
+                    "depth": "01_perception/depth.json",
+                    "assets_manifest": "02_assets_3d/assets_manifest.json",
+                    "stage_manifests": "stage_manifests.json",
+                },
+            },
+            indent=2,
+        ),
+    )
 
 
 def _load_or_build_perception_assets(
@@ -294,6 +452,7 @@ def _load_or_build_perception_assets(
 ) -> tuple[InstanceTrackBundle, CameraDepthBundle, LiftedAssetBundle]:
     """Run or load leak-free content-addressed perception, metric depth, 3D assets, and 6-DoF poses."""
     scope = build_observation_scope(case)
+    slot_name: str | None = None
     if options.asset_cache_dir is not None:
         slot_name = (
             f"{_safe_component(scope.case_token)}__v{RUNTIME_CONTRACT_VERSION}"
@@ -305,16 +464,19 @@ def _load_or_build_perception_assets(
             f"__{_safe_component(profile.pose_tracker)}"
         )
         work_dir = options.asset_cache_dir / slot_name
-        tracks_p = work_dir / "01_perception" / "tracks.json"
-        depth_p = work_dir / "01_perception" / "depth.json"
-        assets_p = work_dir / "02_assets_3d" / "assets_manifest.json"
-        if tracks_p.is_file() and depth_p.is_file() and assets_p.is_file():
-            tracks = InstanceTrackBundle.model_validate_json(tracks_p.read_text(encoding="utf-8"))
-            depth = CameraDepthBundle.model_validate_json(depth_p.read_text(encoding="utf-8"))
-            assets = LiftedAssetBundle.model_validate_json(assets_p.read_text(encoding="utf-8"))
-            if _cached_paths_exist(tracks, depth, assets):
-                return tracks, depth, assets
+        cached = _try_load_cached_perception_bundle(work_dir)
+        if cached is not None:
+            return cached
+        if options.cache_only:
+            raise RuntimeError(
+                f"cache_only=True: missing or incomplete perception/asset cache at {work_dir}"
+            )
     else:
+        if options.cache_only:
+            raise RuntimeError(
+                "cache_only=True: missing or incomplete perception/asset cache "
+                "(asset_cache_dir is not set)"
+            )
         work_dir = out_dir
 
     work_dir.mkdir(parents=True, exist_ok=True)
@@ -328,16 +490,8 @@ def _load_or_build_perception_assets(
     )
     assets = _make_lifter(profile, options, work_dir).lift(case, tracks, depth)
     depth = _make_pose_tracker(profile).track_poses(case, tracks, depth, assets)
-    if options.asset_cache_dir is not None:
-        _atomic_write_text(
-            work_dir / "01_perception" / "tracks.json", tracks.model_dump_json(indent=2)
-        )
-        _atomic_write_text(
-            work_dir / "01_perception" / "depth.json", depth.model_dump_json(indent=2)
-        )
-        _atomic_write_text(
-            work_dir / "02_assets_3d" / "assets_manifest.json", assets.model_dump_json(indent=2)
-        )
+    if options.asset_cache_dir is not None and slot_name is not None:
+        _publish_perception_cache_bundle(work_dir, slot_name, scope, profile, tracks, depth, assets)
     return tracks, depth, assets
 
 
@@ -447,6 +601,27 @@ def _execute_stages(
         result.committed_modes = {
             ent.entity_id: ActivationMode.L1_DRIVEN for ent in result.ir.entities
         }
+    elif result.committed_modes:
+        recheck = recheck_committed_execution(
+            result.ir,
+            result.committed_modes,
+            selected_backend,
+            num_steps=options.num_steps,
+            handover_states=result.handover_states,
+        )
+        final_modes = dict(recheck.committed_modes)
+        if not recheck.consistent:
+            for eid, mode in list(final_modes.items()):
+                if mode == ActivationMode.L3_AUTONOMOUS:
+                    final_modes[eid] = ActivationMode.L0_LOW_GAIN
+            result.preflight.warnings.append(
+                "Committed mixed-mode recheck remained inconsistent; downgraded remaining L3_AUTONOMOUS entities to L0_LOW_GAIN."
+            )
+        result.committed_modes = final_modes
+        if recheck.diagnostics is not None:
+            result.diagnostics = recheck.diagnostics
+        if recheck.notes:
+            result.preflight.warnings.extend(recheck.notes)
     if ray_res.residual_diagnostics:
         result.preflight.warnings.extend(ray_res.residual_diagnostics)
     return CaseStageArtifacts(
@@ -587,57 +762,8 @@ def _canonical_cameras(case: MvoikCase, stages: CaseStageArtifacts) -> list[Came
 
 
 def _committed_render_ir(result: SceneExecutionResult) -> FactorizedSceneIR | None:
-    """Build the executable rendering IR honoring committed L0/L1/L3 modes and bilateral welds."""
-    part_owner = {part_id: ent.entity_id for part_id, (ent, _) in result.ir.part_map().items()}
-    kept_ids = {
-        entity.entity_id
-        for entity in result.ir.entities
-        if result.committed_modes.get(entity.entity_id) != ActivationMode.L0_OOD
-    }
-    welded_targets = {
-        part_owner[c.part_b]
-        for c in result.ir.constraints
-        if c.kind
-        in {
-            MechanicsConstraintKind.BILATERAL_COUPLING,
-            MechanicsConstraintKind.COHESIVE_INTERFACE,
-        }
-        and c.part_a in part_owner
-        and c.part_b in part_owner
-        and part_owner[c.part_a] in kept_ids
-        and part_owner[c.part_b] in kept_ids
-    }
-    kept = []
-    for entity in result.ir.entities:
-        mode = result.committed_modes.get(entity.entity_id)
-        if mode == ActivationMode.L0_OOD:
-            continue
-        # Preserve dynamic freejoint on welded targets so MuJoCo compiles a real bilateral weld.
-        is_welded_child = (not entity.is_kinematic_carrier) and (entity.entity_id in welded_targets)
-        kinematic = entity.is_kinematic_carrier or (
-            not is_welded_child
-            and mode
-            in {
-                ActivationMode.L1_DRIVEN,
-                ActivationMode.L0_LOW_GAIN,
-                ActivationMode.L0_INFEASIBLE,
-            }
-        )
-        kept.append(entity.model_copy(update={"is_kinematic_carrier": kinematic}, deep=True))
-    if not kept:
-        return None
-    kept_parts = {part.part_id for entity in kept for part in entity.parts}
-    return result.ir.model_copy(
-        update={
-            "entities": kept,
-            "constraints": [
-                c
-                for c in result.ir.constraints
-                if c.part_a in kept_parts and c.part_b in kept_parts
-            ],
-        },
-        deep=True,
-    )
+    """Build the executable rendering IR via the single canonical orchestrator helper."""
+    return build_committed_execution_ir(result.ir, result.committed_modes)
 
 
 def _scheduled_handovers(result: SceneExecutionResult) -> list[tuple[int, HandoverState]]:
@@ -1024,6 +1150,25 @@ def _safe_component(value: str) -> str:
     return value
 
 
+def load_case_ids_from_yaml(path: Path) -> list[str]:
+    """Load an explicit ordered list of MVOIK-4D case IDs from a YAML experiment manifest."""
+    raw = yaml.safe_load(path.read_text(encoding="utf-8"))
+    entries = raw.get("cases") if isinstance(raw, dict) else raw
+    if not isinstance(entries, list) or not entries:
+        raise ValueError(f"Expected a non-empty 'cases' list in {path}")
+    case_ids: list[str] = []
+    seen: set[str] = set()
+    for item in entries:
+        cid = item.get("case_id") if isinstance(item, dict) else item
+        if not isinstance(cid, str):
+            raise ValueError(f"Invalid case entry {item!r} in {path}")
+        clean_id = _safe_component(cid.strip())
+        if clean_id not in seen:
+            seen.add(clean_id)
+            case_ids.append(clean_id)
+    return case_ids
+
+
 def _cmd_reconstruct(args: argparse.Namespace, profile: PipelineProfile) -> None:
     _require_profile(profile)
     dataset_root = args.dataset_root if args.dataset_root is not None else resolve_mvoik4d_root()
@@ -1036,6 +1181,8 @@ def _cmd_reconstruct(args: argparse.Namespace, profile: PipelineProfile) -> None
         case_ids = [args.case]
     elif getattr(args, "cases", None):
         case_ids = [cid.strip() for cid in args.cases.split(",") if cid.strip()]
+    elif getattr(args, "cases_file", None):
+        case_ids = load_case_ids_from_yaml(args.cases_file)
     elif args.probe:
         case_ids = [spec.case_id for spec in DEFAULT_PROBE_MANIFEST.cases]
     else:
@@ -1053,6 +1200,7 @@ def _cmd_reconstruct(args: argparse.Namespace, profile: PipelineProfile) -> None
         prefix_only=args.prefix_only,
         skip_track_b=args.skip_track_b,
         asset_cache_dir=args.asset_cache_dir,
+        cache_only=args.cache_only,
         baseline_mode=args.baseline_mode,
     )
     reports = []
@@ -1100,6 +1248,11 @@ def _add_execution_arguments(parser: argparse.ArgumentParser) -> None:
         help="Optional leak-free cache dir for perception, depth, and lifted 3D assets.",
     )
     parser.add_argument(
+        "--cache-only",
+        action="store_true",
+        help="Require a complete pre-built perception/asset cache; fail closed instead of running perception or 3D lifting models.",
+    )
+    parser.add_argument(
         "--baseline-mode",
         choices=_BASELINE_MODES,
         default="none",
@@ -1125,6 +1278,11 @@ def _build_parser() -> argparse.ArgumentParser:
     selection = evaluation.add_mutually_exclusive_group(required=True)
     selection.add_argument("--case")
     selection.add_argument("--cases", help="Comma-separated list of explicit MVOIK-4D case IDs.")
+    selection.add_argument(
+        "--cases-file",
+        type=Path,
+        help="YAML experiment manifest listing explicit MVOIK-4D case IDs.",
+    )
     selection.add_argument("--probe", action="store_true")
     selection.add_argument("--all-cases", action="store_true")
     return parser
