@@ -16,6 +16,9 @@ from real2sim_layered.tools.geometry import (
 from real2sim_layered.tools.mvoik4d import (
     DEFAULT_PROBE_MANIFEST,
     anonymize_case_token,
+    build_evaluation_bundle,
+    build_observation_scope,
+    compute_prefix_content_sha256,
     infer_regime_from_case_id,
     list_cases,
     load_case,
@@ -24,6 +27,7 @@ from real2sim_layered.tools.mvoik4d import (
     sample_frame_indices,
     truncate_case_prefix,
 )
+from real2sim_layered.tools.pose_6dof import IdentityPoseTracker, NativeSo3PoseTracker
 from real2sim_layered.tools.reasoners import (
     HeuristicFactorizedReasoner,
     VlmFactorizedReasoner,
@@ -51,8 +55,10 @@ __all__ = [
     "GroundedSam2Tracker",
     "HeuristicFactorizedReasoner",
     "Hunyuan3DLifter",
+    "IdentityPoseTracker",
     "MoGe2DepthEstimator",
     "MoGeMetricDepthEstimator",
+    "NativeSo3PoseTracker",
     "OpenAICompatVlmClient",
     "PartFieldDecomposer",
     "PassthroughPartDecomposer",
@@ -62,7 +68,10 @@ __all__ = [
     "VlmFactorizedReasoner",
     "align_mesh_orientation_to_pointcloud",
     "anonymize_case_token",
+    "build_evaluation_bundle",
+    "build_observation_scope",
     "build_slot_capabilities",
+    "compute_prefix_content_sha256",
     "compute_union_alpha_bbox",
     "factorized_prompt_digest",
     "infer_regime_from_case_id",

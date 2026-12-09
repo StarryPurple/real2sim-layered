@@ -3,6 +3,7 @@ mask_tracker: grounded_sam2
 depth_camera: moge2_metric
 asset_lifter: hunyuan3d_2_full
 part_decomposer: passthrough
+pose_tracker: native_so3
 reasoner:
   plugin_id: vlm_factorized
   model_id: Qwen/Qwen3.5-27B

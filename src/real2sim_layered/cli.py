@@ -26,15 +26,20 @@ from real2sim_layered.eval import (
     CaseStageArtifacts,
     DualTrackRunMeta,
     ExtraMediaInputs,
+    align_eval_camera_frame0,
     assemble_dual_track_report,
+    compute_frame0_and_dynamic_iou,
     estimate_clean_static_background,
+    evaluate_3d_sequence,
     evaluate_prefix_tail_forecast,
     export_case_artifacts,
     format_dual_track_markdown,
 )
 from real2sim_layered.schemas import (
+    RUNTIME_CONTRACT_VERSION,
     ActivationMode,
     AssetLifterProtocol,
+    BackendArtifact,
     CameraDepthBundle,
     CameraSpec,
     ConstitutiveKind,
@@ -42,6 +47,7 @@ from real2sim_layered.schemas import (
     FactorizedReasonerProtocol,
     FactorizedSceneIR,
     ForcingKind,
+    Geometry3DMetrics,
     HandoverState,
     InstanceTrackBundle,
     InterfaceKind,
@@ -50,15 +56,17 @@ from real2sim_layered.schemas import (
     MvoikCase,
     PhysicalRegime,
     PipelineProfile,
+    PoseTrackerProtocol,
     PrefixForecastMetrics,
     PreflightOutcome,
     PreflightReport,
+    RenderPassBundle,
     RuntimeConfig,
     SlotCapabilitySpec,
     TopologyKind,
     resolve_hunyuan3d_dir,
 )
-from real2sim_layered.sim import MuJoCoBackend, build_backend_registry
+from real2sim_layered.sim import build_backend_registry
 from real2sim_layered.tools import (
     DEFAULT_PROBE_MANIFEST,
     AlphaConnectedComponentTracker,
@@ -66,11 +74,15 @@ from real2sim_layered.tools import (
     GroundedSam2Tracker,
     HeuristicFactorizedReasoner,
     Hunyuan3DLifter,
+    IdentityPoseTracker,
     MoGe2DepthEstimator,
+    NativeSo3PoseTracker,
     OpenAICompatVlmClient,
     PassthroughPartDecomposer,
     ProceduralProxyLifter,
     VlmFactorizedReasoner,
+    build_evaluation_bundle,
+    build_observation_scope,
     build_slot_capabilities,
     list_cases,
     load_case,
@@ -129,6 +141,7 @@ def _profile_preflight(
         "depth_camera",
         "asset_lifter",
         "part_decomposer",
+        "pose_tracker",
         "reasoner",
         "visual_renderer",
     ):
@@ -155,6 +168,7 @@ def _require_profile(profile: PipelineProfile) -> dict[str, SlotCapabilitySpec]:
         "depth_camera": {"canonical_floor", "moge2_metric"},
         "asset_lifter": {"procedural_proxy", "hunyuan3d_2", "hunyuan3d_2_full"},
         "part_decomposer": {"passthrough"},
+        "pose_tracker": {"identity", "native_so3"},
         "reasoner": {"heuristic_factorized", "vlm_factorized"},
         "visual_renderer": {"mujoco_egl"},
     }
@@ -228,6 +242,12 @@ def _make_lifter(
     )
 
 
+def _make_pose_tracker(profile: PipelineProfile) -> PoseTrackerProtocol:
+    if profile.pose_tracker == "native_so3":
+        return NativeSo3PoseTracker()
+    return IdentityPoseTracker()
+
+
 def _make_reasoner(
     profile: PipelineProfile, options: ReconstructionOptions
 ) -> FactorizedReasonerProtocol:
@@ -251,6 +271,8 @@ def _cached_paths_exist(
         *tracks.cropped_rgba_paths.values(),
         *(p for per_f in tracks.mask_paths_by_instance.values() for p in per_f.values()),
         *depth.pointcloud_paths_by_instance.values(),
+        *depth.depth_map_paths_by_frame.values(),
+        *depth.normal_map_paths_by_frame.values(),
     ]
     for rec in assets.assets.values():
         if rec.mesh_path is not None:
@@ -268,13 +290,17 @@ def _load_or_build_perception_assets(
     options: ReconstructionOptions,
     out_dir: Path,
 ) -> tuple[InstanceTrackBundle, CameraDepthBundle, LiftedAssetBundle]:
-    """Run or load leak-free cached perception, metric depth, and 3D lifted assets."""
+    """Run or load leak-free content-addressed perception, metric depth, 3D assets, and 6-DoF poses."""
+    scope = build_observation_scope(case)
     if options.asset_cache_dir is not None:
         slot_name = (
-            f"{_safe_component(case.case_id)}__f{case.num_frames}__m{options.max_frames}"
+            f"{_safe_component(scope.case_token)}__v{RUNTIME_CONTRACT_VERSION}"
+            f"__f{scope.visible_frame_count}__m{options.max_frames}"
+            f"__{scope.prefix_sha256[:16]}"
             f"__{_safe_component(profile.mask_tracker)}"
             f"__{_safe_component(profile.depth_camera or 'none')}"
             f"__{_safe_component(profile.asset_lifter)}"
+            f"__{_safe_component(profile.pose_tracker)}"
         )
         work_dir = options.asset_cache_dir / slot_name
         tracks_p = work_dir / "01_perception" / "tracks.json"
@@ -299,6 +325,7 @@ def _load_or_build_perception_assets(
         else depth_est.estimate(case)
     )
     assets = _make_lifter(profile, options, work_dir).lift(case, tracks, depth)
+    depth = _make_pose_tracker(profile).track_poses(case, tracks, depth, assets)
     if options.asset_cache_dir is not None:
         _atomic_write_text(
             work_dir / "01_perception" / "tracks.json", tracks.model_dump_json(indent=2)
@@ -398,12 +425,14 @@ def _execute_stages(
     reasoner = _make_reasoner(profile, options)
     initial = reasoner.propose(case, tracks, parts, depth=depth)
     initial, effective_profile = _apply_baseline_mode(initial, profile, options.baseline_mode)
-    ray_res = resolve_ray_consistent_contacts(initial, depth)
+    registry = build_backend_registry()
+    selected_backend = registry.get(effective_profile.physics_backend)
+    ray_res = resolve_ray_consistent_contacts(initial, depth, backend=selected_backend)
     initial = ray_res.ir
     result = execute_factorized_scene(
         initial,
         effective_profile,
-        build_backend_registry(),
+        registry,
         slot_caps=active,
         reasoner=reasoner,
         num_steps=options.num_steps,
@@ -617,8 +646,71 @@ def _scheduled_handovers(result: SceneExecutionResult) -> list[tuple[int, Handov
     return [
         (window_start.get(state.entity_id, 0), state)
         for state in result.handover_states
-        if result.committed_modes.get(state.entity_id) == ActivationMode.L3_AUTONOMOUS
+        if result.committed_modes.get(state.entity_id)
+        in {ActivationMode.L2_BRIDGE, ActivationMode.L3_AUTONOMOUS}
     ]
+
+
+@dataclass(frozen=True)
+class _RenderExecutionResult:
+    views: dict[str, list[np.ndarray]]
+    shadow_transmittance: dict[str, list[np.ndarray]] | None
+    backend_artifacts: tuple[BackendArtifact, ...]
+    debug_passes: dict[str, list[np.ndarray]] | None
+    debug_telemetry: list[dict[str, float | int]] | None
+    eval_camera_mode: str = "fixed_heuristic"
+    eval_frame0_align_iou: float | None = None
+    eval_dynamic_iou: float | None = None
+    geometry_3d: Geometry3DMetrics | None = None
+
+
+def _session_render_passes(
+    session: Any,
+    cameras: list[CameraSpec],
+    indices: list[int],
+    handovers: list[tuple[int, HandoverState]],
+    *,
+    include_shadows: bool,
+) -> RenderPassBundle:
+    if hasattr(session, "render_views_with_passes"):
+        return session.render_views_with_passes(
+            cameras, indices, scheduled_handovers=handovers, include_shadows=include_shadows
+        )
+    params = inspect.signature(session.render_views).parameters
+    views = (
+        session.render_views(cameras, indices, scheduled_handovers=handovers)
+        if "scheduled_handovers" in params
+        else session.render_views(cameras, indices)
+    )
+    return RenderPassBundle(foreground_rgba=views, shadow_transmittance={})
+
+
+def _post_inference_align_eval_cameras(
+    session: Any,
+    cameras: list[CameraSpec],
+    gt_eval_views: dict[str, list[np.ndarray]],
+    handovers: list[tuple[int, HandoverState]],
+) -> tuple[list[CameraSpec], float | None]:
+    """Post-inference frame-0-only held-out camera alignment (never touches frames t>=1)."""
+    aligned_cameras: list[CameraSpec] = []
+    f0_ious: list[float] = []
+    for cam in cameras:
+        gt_frames = gt_eval_views.get(cam.name)
+        if cam.name == "input" or not gt_frames:
+            aligned_cameras.append(cam)
+            continue
+        gt_f0 = gt_frames[0]
+
+        def _render_f0(candidate: CameraSpec) -> np.ndarray:
+            bundle = _session_render_passes(
+                session, [candidate], [0], handovers, include_shadows=False
+            )
+            return bundle.foreground_rgba[candidate.name][0]
+
+        aligned_cam, f0_iou = align_eval_camera_frame0(gt_f0, _render_f0, cam)
+        aligned_cameras.append(aligned_cam)
+        f0_ious.append(f0_iou)
+    return aligned_cameras, (float(np.mean(f0_ious)) if f0_ious else None)
 
 
 def _render_execution(
@@ -629,25 +721,66 @@ def _render_execution(
     *,
     no_render: bool,
     include_debug: bool = False,
-) -> tuple[
-    dict[str, list[np.ndarray]],
-    str | None,
-    dict[str, list[np.ndarray]] | None,
-    list[dict[str, float | int]] | None,
-]:
-    backend = MuJoCoBackend()
+    gt_eval_views: dict[str, list[np.ndarray]] | None = None,
+) -> _RenderExecutionResult:
+    registry = build_backend_registry()
+    backend = registry.get(result.backend_id)
     render_ir = _committed_render_ir(result)
     if render_ir is None or any(backend.capability.missing_for(render_ir)):
-        return {}, None, None, None
-    session = backend.compile(render_ir)
+        return _RenderExecutionResult({}, None, (), None, None)
+    session: Any = backend.compile(render_ir)
+    artifacts = session.export_artifacts()
     if no_render:
-        return {}, session.mjcf_xml, None, None
+        return _RenderExecutionResult({}, None, artifacts, None, None)
     cameras = _canonical_cameras(case, stages)
     handovers = _scheduled_handovers(result)
-    views = session.render_views(cameras, indices, scheduled_handovers=handovers)
+    eval_camera_mode = "fixed_heuristic"
+    eval_f0_iou: float | None = None
+    eval_dyn_iou: float | None = None
+    if (
+        gt_eval_views
+        and stages.depth.estimator_id == "moge2_metric"
+        and any(k != "input" for k in gt_eval_views)
+    ):
+        cameras, eval_f0_iou = _post_inference_align_eval_cameras(
+            session, cameras, gt_eval_views, handovers
+        )
+        eval_camera_mode = "frame0_aligned"
+
+    include_shadows = bool(backend.capability.supports_shadow_pass)
+    passes = _session_render_passes(
+        session, cameras, indices, handovers, include_shadows=include_shadows
+    )
+    views = passes.foreground_rgba
+    shadows = passes.shadow_transmittance or None
+    if gt_eval_views and eval_camera_mode == "frame0_aligned":
+        dyn_scores: list[float] = []
+        for name, gt_frames in gt_eval_views.items():
+            if name != "input" and name in views and len(views[name]) == len(gt_frames):
+                _, dyn_iou = compute_frame0_and_dynamic_iou(views[name], gt_frames)
+                if dyn_iou is not None:
+                    dyn_scores.append(dyn_iou)
+        eval_dyn_iou = float(np.mean(dyn_scores)) if dyn_scores else None
+
+    geometry_3d: Geometry3DMetrics | None = None
+    eval_bundle = build_evaluation_bundle(case)
+    if (
+        eval_bundle.gt_ply_frames
+        and len(eval_bundle.gt_ply_frames) == case.num_frames
+        and hasattr(session, "sample_world_points")
+    ):
+        pred_pts = session.sample_world_points(indices, scheduled_handovers=handovers)
+        gt_plys = [eval_bundle.gt_ply_frames[idx] for idx in indices]
+        geometry_3d = evaluate_3d_sequence(pred_pts, gt_plys)
+
     debug_passes: dict[str, list[np.ndarray]] | None = None
     debug_telemetry: list[dict[str, float | int]] | None = None
-    if include_debug and cameras:
+    if (
+        include_debug
+        and cameras
+        and backend.capability.supports_debug_passes
+        and hasattr(session, "render_debug_orthogonal_views")
+    ):
         base_cam = cameras[0]
         tile_w = min(480, base_cam.width)
         tile_h = max(32, round(base_cam.height * (tile_w / max(1, base_cam.width))))
@@ -658,7 +791,17 @@ def _render_execution(
             committed_modes=result.committed_modes,
             scheduled_handovers=handovers,
         )
-    return views, session.mjcf_xml, debug_passes, debug_telemetry
+    return _RenderExecutionResult(
+        views=views,
+        shadow_transmittance=shadows,
+        backend_artifacts=artifacts,
+        debug_passes=debug_passes,
+        debug_telemetry=debug_telemetry,
+        eval_camera_mode=eval_camera_mode,
+        eval_frame0_align_iou=eval_f0_iou,
+        eval_dynamic_iou=eval_dyn_iou,
+        geometry_3d=geometry_3d,
+    )
 
 
 def _load_gt(
@@ -695,8 +838,8 @@ def reconstruct_prefix_forecast(
     prefix, cutoff = truncate_case_prefix(case, 0.8)
     stages, result = _execute_stages(prefix, profile, options, out_dir)
     tail = _tail_indices(case.num_frames, cutoff, options.max_frames)
-    views, _, _, _ = _render_execution(prefix, stages, result, tail, no_render=options.no_render)
-    return stages, views
+    render_out = _render_execution(prefix, stages, result, tail, no_render=options.no_render)
+    return stages, render_out.views
 
 
 def _split_lineage_slots(ir: FactorizedSceneIR) -> list[str]:
@@ -759,15 +902,19 @@ def reconstruct_case_pipeline(
         else (options.render_frames if options.render_frames is not None else options.max_frames)
     )
     indices = sample_frame_indices(visible.num_frames, max_frames=max(1, render_cap))
-    predicted, xml, debug_passes, debug_telemetry = _render_execution(
+    gt = _load_gt(visible, indices, include_input=True) if not options.no_render else {}
+    render_out = _render_execution(
         visible,
         stages,
         result,
         indices,
         no_render=options.no_render,
         include_debug=not options.no_render,
+        gt_eval_views=gt if gt else None,
     )
-    gt = _load_gt(visible, indices, include_input=True) if predicted else {}
+    predicted = render_out.views
+    if not predicted:
+        gt = {}
     static_bg = (
         estimate_clean_static_background(visible.input_frames, _render_dimensions(visible))
         if predicted
@@ -779,13 +926,13 @@ def reconstruct_case_pipeline(
         else _forecast_metrics(case, profile, options, out_dir)
     )
     warnings = list(result.preflight.warnings)
-    if xml is None:
+    if not render_out.backend_artifacts:
         warnings.append(
-            "MJCF and renders unavailable: final IR requires unsupported backend mechanics."
+            "Backend artifacts and renders unavailable: final IR requires unsupported backend mechanics."
         )
     if not options.prefix_only and not options.no_render and case.eval_views and forecast is None:
         warnings.append("Track B unavailable: insufficient frames or unsupported prefix mechanics.")
-    if predicted:
+    if predicted and render_out.eval_camera_mode != "frame0_aligned":
         warnings.append("Canonical cameras are uncalibrated.")
     method_tag = (
         profile.profile_name
@@ -806,6 +953,10 @@ def reconstruct_case_pipeline(
             reasoner_tokens_used=result.ir.reasoner_tokens_used,
             refinement_rounds=len(result.revisions),
             plugin_shift_warnings=tuple(warnings),
+            eval_camera_mode=render_out.eval_camera_mode,
+            eval_frame0_align_iou=render_out.eval_frame0_align_iou,
+            eval_dynamic_iou=render_out.eval_dynamic_iou,
+            geometry_3d=render_out.geometry_3d,
         ),
     )
     fps = stages.ir_final.fps
@@ -817,12 +968,13 @@ def reconstruct_case_pipeline(
         report=report,
         gt_views=gt,
         pred_views=predicted,
-        mjcf_xml=xml,
         fps=fps,
         extra_media=ExtraMediaInputs(
-            debug_passes=debug_passes,
-            debug_telemetry=debug_telemetry,
+            debug_passes=render_out.debug_passes,
+            debug_telemetry=render_out.debug_telemetry,
             static_bg_rgb=static_bg,
+            shadow_transmittance=render_out.shadow_transmittance,
+            backend_artifacts=render_out.backend_artifacts,
         ),
     )
     return ReconstructionRun(report=report, artifacts=paths, stages=stages)

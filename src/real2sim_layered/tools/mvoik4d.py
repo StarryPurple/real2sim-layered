@@ -5,12 +5,20 @@ from __future__ import annotations
 import hashlib
 import math
 import re
+from collections.abc import Sequence
 from pathlib import Path
 
 import numpy as np
 from PIL import Image
 
-from real2sim_layered.schemas import MvoikCase, PhysicalRegime, ProbeCaseSpec, ProbeManifest
+from real2sim_layered.schemas import (
+    EvaluationBundle,
+    MvoikCase,
+    ObservationScope,
+    PhysicalRegime,
+    ProbeCaseSpec,
+    ProbeManifest,
+)
 
 _ANONYMIZED_TOKEN_RE = re.compile(r"^clip_[0-9a-fA-F]{4,}$")
 
@@ -73,11 +81,56 @@ def anonymize_case_token(case_id: str) -> str:
     return f"clip_{digest}"
 
 
+def compute_prefix_content_sha256(frame_paths: Sequence[Path]) -> str:
+    """Compute a deterministic SHA-256 content fingerprint over ordered visible prefix frames."""
+    digest = hashlib.sha256()
+    for path in frame_paths:
+        digest.update(path.name.encode("utf-8"))
+        digest.update(b"\x00")
+        digest.update(path.read_bytes())
+        digest.update(b"\x00")
+    return digest.hexdigest()
+
+
+def build_observation_scope(
+    case: MvoikCase, *, cutoff_frame: int | None = None
+) -> ObservationScope:
+    """Build a leak-free inference view exposing only whitelisted visible frames."""
+    if cutoff_frame is not None and cutoff_frame < 1:
+        raise ValueError(f"cutoff_frame must be >= 1; got {cutoff_frame}")
+    visible = (
+        list(case.input_frames[:cutoff_frame])
+        if cutoff_frame is not None
+        else list(case.input_frames)
+    )
+    if not visible:
+        raise ValueError("ObservationScope requires at least one visible frame")
+    return ObservationScope(
+        case_token=anonymize_case_token(case.case_id),
+        visible_frame_paths=visible,
+        visible_frame_count=len(visible),
+        fps=case.fps,
+        prefix_sha256=compute_prefix_content_sha256(visible),
+        width=case.width,
+        height=case.height,
+    )
+
+
+def build_evaluation_bundle(case: MvoikCase) -> EvaluationBundle:
+    """Build a post-inference ground-truth bundle strictly separated from ObservationScope."""
+    return EvaluationBundle(
+        case_id=case.case_id,
+        regime=case.regime,
+        eval_views={name: list(paths) for name, paths in case.eval_views.items()},
+        gt_ply_frames=list(case.gt_ply_frames),
+    )
+
+
 def truncate_case_prefix(
     case: MvoikCase,
     prefix_ratio: float = 0.8,
 ) -> tuple[MvoikCase, int]:
-    """Slice an MvoikCase strictly to its visible prefix and drop tail frames and eval views."""
+    """Slice an MvoikCase strictly to its visible prefix and drop tail frames and eval/PLY GT."""
     if not (0.0 < prefix_ratio < 1.0):
         raise ValueError(f"prefix_ratio must lie strictly in (0, 1); got {prefix_ratio}")
     total_frames = len(case.input_frames)
@@ -89,6 +142,7 @@ def truncate_case_prefix(
         update={
             "input_frames": list(case.input_frames[:cutoff]),
             "eval_views": {},
+            "gt_ply_frames": [],
             "num_frames": cutoff,
         }
     )
@@ -124,6 +178,11 @@ def load_case(dataset_root: Path, case_id: str, split: str = "with_gt") -> Mvoik
             if view_frames:
                 eval_views[view_dir.name] = view_frames
 
+    gt_ply_frames: list[Path] = []
+    ply_dir = dataset_root / "with_gt_gaussian_ls" / case_id
+    if ply_dir.is_dir():
+        gt_ply_frames = sorted(ply_dir.glob("*.ply"))
+
     return MvoikCase(
         case_id=case_id,
         split=split,
@@ -132,6 +191,7 @@ def load_case(dataset_root: Path, case_id: str, split: str = "with_gt") -> Mvoik
         eval_gt_dir=eval_gt_dir,
         input_frames=input_frames,
         eval_views=eval_views,
+        gt_ply_frames=gt_ply_frames,
         num_frames=len(input_frames),
         width=width,
         height=height,

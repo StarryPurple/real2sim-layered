@@ -38,6 +38,7 @@ from real2sim_layered.schemas.pipeline import (
     DistanceQuery,
     DistanceResult,
     DistanceStatus,
+    RenderPassBundle,
     TimeInterval,
 )
 from real2sim_layered.sim._mujoco import (
@@ -57,6 +58,9 @@ from real2sim_layered.sim.backends._mujoco_render import (
 )
 from real2sim_layered.sim.backends._mujoco_render import (
     render_views as _render_views,
+)
+from real2sim_layered.sim.backends._mujoco_render import (
+    render_views_with_passes as _render_views_with_passes,
 )
 from real2sim_layered.sim.backends._mujoco_skinning import FlexVisualSyncer
 from real2sim_layered.sim.cavity import build_hollow_container_boxes, carve_container_mesh_walls
@@ -631,6 +635,7 @@ class MuJoCoBackend:
             supports_distance_query_rigid=True,
             supports_distance_query_continuum=False,
             supports_offscreen_render=True,
+            supports_shadow_pass=True,
             supports_debug_passes=True,
         )
 
@@ -1123,6 +1128,105 @@ class MuJoCoSession:
             frame_indices,
             scheduled_handovers=scheduled_handovers,
         )
+
+    def render_views_with_passes(
+        self,
+        cameras: list[CameraSpec],
+        frame_indices: list[int],
+        *,
+        scheduled_handovers: list[tuple[int, HandoverState]] | None = None,
+        include_shadows: bool = True,
+    ) -> RenderPassBundle:
+        """Render foreground RGBA and optional physical shadow transmittance without state drift."""
+        return _render_views_with_passes(
+            self,
+            cameras,
+            frame_indices,
+            scheduled_handovers=scheduled_handovers,
+            include_shadows=include_shadows,
+        )
+
+    def _current_world_surface_points(self, max_points: int) -> np.ndarray:
+        """Collect world-frame surface points across all non-floor visual meshes/geoms/flexes."""
+        self._flex_syncer.sync()
+        _mj.mj_kinematics(self.model, self.data)
+        chunks: list[np.ndarray] = []
+        floor_id = int(_mj.mj_name2id(self.model, _mj.mjtObj.mjOBJ_GEOM, "__floor"))
+        for gid in range(int(self.model.ngeom)):
+            if gid == floor_id or int(self.model.geom_group[gid]) == 3:
+                continue
+            pos = np.asarray(self.data.geom_xpos[gid], dtype=np.float64)
+            rot = np.asarray(self.data.geom_xmat[gid], dtype=np.float64).reshape(3, 3)
+            gtype = int(self.model.geom_type[gid])
+            if gtype == int(_mj.mjtGeom.mjGEOM_MESH):
+                mid = int(self.model.geom_dataid[gid])
+                if mid >= 0:
+                    v_adr = int(self.model.mesh_vertadr[mid])
+                    v_num = int(self.model.mesh_vertnum[mid])
+                    local_v = np.asarray(
+                        self.model.mesh_vert[v_adr : v_adr + v_num], dtype=np.float64
+                    )
+                    if len(local_v) > 0:
+                        chunks.append(pos + local_v @ rot.T)
+            else:
+                size = np.asarray(self.model.geom_size[gid], dtype=np.float64)
+                hx, hy, hz = float(size[0]), float(size[1] or size[0]), float(size[2] or size[0])
+                corners = np.array(
+                    [
+                        [sx * hx, sy * hy, sz * hz]
+                        for sx in (-1.0, 0.0, 1.0)
+                        for sy in (-1.0, 0.0, 1.0)
+                        for sz in (-1.0, 0.0, 1.0)
+                    ],
+                    dtype=np.float64,
+                )
+                chunks.append(pos + corners @ rot.T)
+        if int(self.model.nflex) > 0:
+            for fid in range(int(self.model.nflex)):
+                f_adr = int(self.model.flex_vertadr[fid])
+                f_num = int(self.model.flex_vertnum[fid])
+                flex_v = np.asarray(
+                    self.data.flexvert_xpos[f_adr : f_adr + f_num], dtype=np.float64
+                )
+                if len(flex_v) > 0:
+                    chunks.append(flex_v)
+        if not chunks:
+            return np.zeros((0, 3), dtype=np.float64)
+        pts = np.vstack(chunks)
+        if len(pts) > max_points:
+            stride = max(1, len(pts) // max_points)
+            pts = pts[::stride][:max_points]
+        return pts
+
+    def sample_world_points(
+        self,
+        frame_indices: list[int],
+        *,
+        scheduled_handovers: list[tuple[int, HandoverState]] | None = None,
+        max_points: int = 2048,
+    ) -> list[np.ndarray]:
+        """Sample world-frame 3D surface point clouds at `frame_indices` without mutating state."""
+        checkpoint = self.snapshot()
+        pending = sorted(scheduled_handovers or [], key=lambda item: item[0])
+        handover_idx = 0
+        sampled: dict[int, np.ndarray] = {}
+        try:
+            for frame in sorted(set(frame_indices)):
+                while handover_idx < len(pending) and pending[handover_idx][0] <= frame:
+                    h_frame, h_state = pending[handover_idx]
+                    h_time = h_frame / self._ir.fps
+                    if h_time > self.time_s + 1e-9:
+                        self.advance_to(h_time)
+                    self.inject_state(h_state)
+                    handover_idx += 1
+                target_time = frame / self._ir.fps
+                if target_time > self.time_s + 1e-9:
+                    self.advance_to(target_time)
+                sampled[frame] = self._current_world_surface_points(max_points)
+        finally:
+            self._flex_syncer.restore()
+            self.restore(checkpoint)
+        return [sampled[frame].copy() for frame in frame_indices]
 
     def render_debug_orthogonal_views(
         self,

@@ -38,6 +38,7 @@ from real2sim_layered.tools.geometry import (
     Sam3DObjectsLifter,
 )
 from real2sim_layered.tools.mvoik4d import anonymize_case_token
+from real2sim_layered.tools.pose_6dof import IdentityPoseTracker, NativeSo3PoseTracker
 from real2sim_layered.tools.sam2_tracker import GroundedSam2Tracker
 from real2sim_layered.tools.trackers import (
     AlphaConnectedComponentTracker,
@@ -348,6 +349,8 @@ def build_slot_capabilities() -> dict[str, SlotCapabilitySpec]:
         Sam3DObjectsLifter().capability,
         PassthroughPartDecomposer().capability,
         PartFieldDecomposer().capability,
+        IdentityPoseTracker().capability,
+        NativeSo3PoseTracker().capability,
         HeuristicFactorizedReasoner().capability,
         SlotCapabilitySpec(
             plugin_id="vlm_factorized",
