@@ -28,6 +28,7 @@ The Python package lives in `src/real2sim_layered/`. Standing commands live in [
 3. **Boundary validation and explicit errors**. Validate external YAML, VLM JSON, manifests, and IR contracts via Pydantic; `ast-grep` bans silent `except ...: pass` swallowing.
 4. **Suppression hygiene**. Every `# noqa`, `# pyright: ignore`, or `# shellcheck disable=` requires a concrete inline reason (`ruff` `RUF100` enforces zero stale suppressions).
 5. **Tracked scope**. Keep `.venv/`, `data/`, `cache/`, `tools/`, `tmp/`, `.agents/scratch/`, `.devcraft/`, `outputs/`, and compiled `paper/*.pdf` outside git tracking.
+6. **Physics-first contact and ray consistency**. Never force 3D contact, off-ray translation, artificial interpenetration, collision muting, or relative-trajectory locking from single-frame 2D mask adjacency or "should touch" assumptions. Monocular depth disambiguation must remain on the calibrated camera ray (`p(lambda) = o + lambda * d`), trigger only from dynamical or force-balance evidence, and solve non-penetrating signed-distance contact (`d >= 0`) via the physics backend; unresolved geometric mismatch must surface in diagnostics rather than hidden fitting.
 
 ## Exclusions and external harness gates
 
