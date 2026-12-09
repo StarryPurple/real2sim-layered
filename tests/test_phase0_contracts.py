@@ -203,3 +203,96 @@ def test_mujoco_session_phase0_protocol_methods() -> None:
     assert isinstance(artifacts[0], BackendArtifact)
     assert artifacts[0].name == "scene.mjcf.xml"
     assert "<mujoco" in artifacts[0].content
+
+
+def test_wave0_contracts_backwards_compatible_defaults_and_cavity_key() -> None:
+    import trimesh
+
+    from real2sim_layered.schemas import (
+        CameraDepthBundle,
+        CandidateTrackEvidence,
+        CavityApproxPolicy,
+        CommittedRecheckResult,
+        EntityLocalDiagnostics,
+        HollowShellSpec,
+        InstanceProvenance,
+        InstanceTrackBundle,
+        LiftedAssetRecord,
+        PhysicsDiagnostics,
+        StageCacheManifest,
+        SupportEvidence,
+        SupportState,
+    )
+    from real2sim_layered.sim.cavity import (
+        carve_container_mesh_walls_bounded,
+        cavity_cache_key,
+    )
+
+    # Legacy v2 manifests without new optional fields must parse with safe UNKNOWN defaults.
+    tracks = InstanceTrackBundle.model_validate({"cutoff_frame": 10, "instance_ids": ["entity_0"]})
+    assert tracks.provenance_by_instance == {}
+    assert tracks.unconfirmed_candidates == []
+
+    depth = CameraDepthBundle.model_validate({"estimator_id": "moge2_metric"})
+    assert depth.support_evidence_by_instance == {}
+
+    asset = LiftedAssetRecord.model_validate({"entity_id": "entity_0"})
+    assert asset.raw_mesh_path is None
+    assert asset.raw_generation_sha256 is None
+
+    ent = _rigid_entity("entity_0", (0.0, 0.0, 0.2))
+    assert ent.support_state == SupportState.UNKNOWN
+
+    local_diag = EntityLocalDiagnostics()
+    assert local_diag.pos_err_norm is None
+    assert local_diag.observed_samples == 0
+    assert local_diag.support_state == SupportState.UNKNOWN
+
+    diag = PhysicsDiagnostics.model_validate(
+        {"backend_id": "mujoco", "num_steps": 5, "stable": True}
+    )
+    assert diag.execution_stage == "candidate_rollout"
+    assert diag.fatal_error is False
+    assert diag.per_entity_diagnostics == {}
+
+    cand = CandidateTrackEvidence(
+        candidate_id="cand_0",
+        provenance=InstanceProvenance.RESIDUAL_CANDIDATE,
+        confirmed=False,
+    )
+    assert not cand.confirmed
+
+    sup = SupportEvidence(state=SupportState.OBSERVED, source="tabletop_plane", confidence=0.9)
+    assert sup.state == SupportState.OBSERVED
+
+    stage_manifest = StageCacheManifest(
+        stage="raw_generation",
+        input_digest="abc123",
+        algo_version="hy3d2_v1",
+        upstream_digests={"tracks": "t0"},
+        artifacts={"entity_0": "entity_0_raw.glb"},
+    )
+    assert stage_manifest.stage == "raw_generation"
+
+    recheck = CommittedRecheckResult(
+        ir=FactorizedSceneIR(case_token="t", num_frames=4, fps=10.0, entities=[ent]),
+        committed_modes={},
+    )
+    assert recheck.consistent
+
+    box = trimesh.creation.box(extents=(0.10, 0.10, 0.12))
+    spec = HollowShellSpec(
+        container_part_id="cup",
+        outer_half_extents_m=(0.055, 0.055, 0.065),
+        wall_thickness_m=0.008,
+        open_face="-z",
+    )
+    policy = CavityApproxPolicy()
+    k1 = cavity_cache_key(box, spec, policy)
+    k2 = cavity_cache_key(box, spec, policy)
+    assert k1 == k2
+    carved = carve_container_mesh_walls_bounded(box, spec, policy=policy)
+    assert carved.report.cache_key == k1
+    assert len(carved.walls) == len(carved.mass_fractions)
+    if carved.mass_fractions:
+        assert sum(carved.mass_fractions) == pytest.approx(1.0, abs=1e-6)

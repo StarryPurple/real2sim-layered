@@ -2,13 +2,41 @@
 
 from __future__ import annotations
 
+import hashlib
 import math
+from dataclasses import dataclass
 
 import numpy as np
 import trimesh
 from scipy.spatial import QhullError
 
-from real2sim_layered.schemas import HollowShellSpec, Vec3
+from real2sim_layered.schemas import CavityApproxPolicy, CavityCarveResult, HollowShellSpec, Vec3
+
+
+@dataclass(frozen=True)
+class CarvedContainerWalls:
+    """Bounded hollow-container convex walls with volume-weighted mass fractions and report."""
+
+    walls: tuple[trimesh.Trimesh, ...]
+    mass_fractions: tuple[float, ...]
+    report: CavityCarveResult
+
+
+def cavity_cache_key(
+    mesh: trimesh.Trimesh,
+    shell_spec: HollowShellSpec,
+    policy: CavityApproxPolicy,
+    *,
+    mesh_digest: str | None = None,
+) -> str:
+    """Deterministic immutable geometry key excluding pose/session state."""
+    if mesh_digest is None:
+        hasher = hashlib.sha256()
+        hasher.update(np.ascontiguousarray(mesh.vertices, dtype=np.float64).tobytes())
+        hasher.update(np.ascontiguousarray(mesh.faces, dtype=np.int64).tobytes())
+        mesh_digest = hasher.hexdigest()
+    payload = f"{mesh_digest}|{shell_spec.model_dump_json()}|{policy.model_dump_json()}".encode()
+    return hashlib.sha256(payload).hexdigest()
 
 
 def build_hollow_container_boxes(spec: HollowShellSpec) -> list[tuple[str, Vec3, Vec3]]:
@@ -28,6 +56,43 @@ def build_hollow_container_boxes(spec: HollowShellSpec) -> list[tuple[str, Vec3,
         ("wall_y_pos", (0.0, y - half_wall, side_z), (x - thickness, half_wall, side_hz)),
         ("wall_cap", (0.0, 0.0, cap_sign * side_hz), (x, y, half_wall)),
     ]
+
+
+def carve_container_mesh_walls_bounded(
+    mesh: trimesh.Trimesh,
+    shell_spec: HollowShellSpec,
+    *,
+    policy: CavityApproxPolicy | None = None,
+    mesh_digest: str | None = None,
+) -> CarvedContainerWalls:
+    """Frozen Wave 0 interface for bounded, cached hollow-container wall carving."""
+    active_policy = policy or CavityApproxPolicy()
+    key = cavity_cache_key(mesh, shell_spec, active_policy, mesh_digest=mesh_digest)
+    walls = carve_container_mesh_walls(mesh, shell_spec)
+    volumes = np.array([max(float(w.volume), 1e-12) for w in walls], dtype=np.float64)
+    total_vol = float(volumes.sum()) if volumes.size else 0.0
+    fractions = (
+        tuple(float(v / total_vol) for v in volumes)
+        if total_vol > 0.0
+        else tuple(1.0 / len(walls) for _ in walls)
+    )
+    within = bool(walls) and len(walls) <= active_policy.max_wall_primitives
+    report = CavityCarveResult(
+        cache_key=key,
+        policy_version=active_policy.policy_version,
+        primitive_count=len(walls),
+        within_budget=within,
+        opening_preserved=bool(walls),
+        fallback_used=False,
+        failure_reason=""
+        if within
+        else ("empty carved walls" if not walls else "exceeded max_wall_primitives"),
+    )
+    return CarvedContainerWalls(
+        walls=tuple(walls),
+        mass_fractions=fractions,
+        report=report,
+    )
 
 
 def carve_container_mesh_walls(

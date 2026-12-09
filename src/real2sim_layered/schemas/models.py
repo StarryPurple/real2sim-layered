@@ -135,6 +135,60 @@ class VisualMetrics(BaseModel):
     per_view: list[ViewVisualMetrics] = Field(default_factory=list)
 
 
+class SupportState(StrEnum):
+    """Tri-state physical support evidence (never conflates unknown with disproved)."""
+
+    OBSERVED = "observed"
+    DISPROVED = "disproved"
+    UNKNOWN = "unknown"
+
+
+class SupportEvidence(BaseModel):
+    """Observation-backed support state for one tracked instance."""
+
+    state: SupportState = SupportState.UNKNOWN
+    source: str = "unspecified"
+    confidence: float = Field(default=0.0, ge=0.0, le=1.0)
+    supporting_entity_id: str | None = None
+    surface_z_m: float | None = None
+    notes: str = ""
+
+
+class InstanceProvenance(StrEnum):
+    """How a tracked instance entered the scene graph."""
+
+    SEEDED = "seeded"
+    REVEALED = "revealed"
+    SPLIT_CHILD = "split_child"
+    RESIDUAL_CANDIDATE = "residual_candidate"
+
+
+class CandidateTrackEvidence(BaseModel):
+    """Admission record for a residual foreground discovery candidate."""
+
+    candidate_id: str
+    provenance: InstanceProvenance = InstanceProvenance.RESIDUAL_CANDIDATE
+    first_frame: int = Field(default=0, ge=0)
+    last_frame: int = Field(default=0, ge=0)
+    visible_frame_count: int = Field(default=0, ge=0)
+    max_area_px: int = Field(default=0, ge=0)
+    boundary_contact_ratio: float = Field(default=0.0, ge=0.0, le=1.0)
+    parent_entity_id: str | None = None
+    confirmed: bool = False
+    reason: str = ""
+
+
+class StageCacheManifest(BaseModel):
+    """Runtime layered stage cache manifest (separate from trained ArtifactManifest)."""
+
+    manifest_version: int = Field(default=1, ge=1)
+    stage: Literal["tracks", "depth", "raw_generation", "canonical_assets", "pose", "collision"]
+    input_digest: str
+    algo_version: str
+    upstream_digests: dict[str, str] = Field(default_factory=dict)
+    artifacts: dict[str, str] = Field(default_factory=dict)
+
+
 class InstanceTrackBundle(BaseModel):
     """Temporal instance mask tracking output from a MaskTracker plugin."""
 
@@ -157,6 +211,8 @@ class InstanceTrackBundle(BaseModel):
     split_parent_by_instance: dict[str, str] = Field(default_factory=dict)
     crop_occlusion_ratio_by_instance: dict[str, float] = Field(default_factory=dict)
     multi_crop_paths_by_instance: dict[str, list[Path]] = Field(default_factory=dict)
+    provenance_by_instance: dict[str, InstanceProvenance] = Field(default_factory=dict)
+    unconfirmed_candidates: list[CandidateTrackEvidence] = Field(default_factory=list)
     tracker_id: str = "unspecified"
 
 
@@ -179,6 +235,7 @@ class CameraDepthBundle(BaseModel):
     pointcloud_paths_by_instance: dict[str, Path] = Field(default_factory=dict)
     depth_map_paths_by_frame: dict[int, Path] = Field(default_factory=dict)
     normal_map_paths_by_frame: dict[int, Path] = Field(default_factory=dict)
+    support_evidence_by_instance: dict[str, SupportEvidence] = Field(default_factory=dict)
 
 
 class LiftedAssetRecord(BaseModel):
@@ -194,6 +251,8 @@ class LiftedAssetRecord(BaseModel):
     front_surface_offset_m: float = 0.0
     mesh_is_watertight: bool = True
     canonical_axes_tag: str = "z_up_canonical"
+    raw_mesh_path: Path | None = None
+    raw_generation_sha256: str | None = None
     scene_position: Vec3 | None = None
     scene_quat_wxyz: QuatWxyz | None = None
     pre_segmented_part_paths: dict[str, Path] = Field(default_factory=dict)

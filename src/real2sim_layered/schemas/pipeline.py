@@ -13,6 +13,7 @@ from pydantic import BaseModel, Field
 from real2sim_layered.schemas.ir import (
     IR_SCHEMA_VERSION,
     RUNTIME_CONTRACT_VERSION,
+    ActivationMode,
     ConstitutiveKind,
     FactorizedSceneIR,
     HandoverState,
@@ -122,6 +123,39 @@ class PipelineProfile(BaseModel):
     visual_renderer: str
     allow_plugin_shift: bool = False
     on_unsupported_capability: Literal["fail_closed", "abstain_ood"] = "abstain_ood"
+
+
+class CavityApproxPolicy(BaseModel):
+    """Bounded collision-proxy approximation budget for open hollow-shell containers."""
+
+    policy_version: str = "radial_prism_v1"
+    max_wall_primitives: int = Field(default=48, ge=4, le=128)
+    radial_sectors: int = Field(default=16, ge=4, le=64)
+    height_bands: int = Field(default=2, ge=1, le=8)
+    max_cache_entries: int = Field(default=128, ge=1)
+
+
+class CavityCarveResult(BaseModel):
+    """Structured budget and fidelity summary for bounded hollow-container carving."""
+
+    cache_key: str
+    policy_version: str
+    primitive_count: int = Field(ge=0)
+    within_budget: bool
+    opening_preserved: bool
+    fallback_used: bool = False
+    failure_reason: str = ""
+
+
+class CommittedRecheckResult(BaseModel):
+    """Verification result after re-simulating the final committed mixed-mode IR."""
+
+    ir: FactorizedSceneIR
+    committed_modes: dict[str, ActivationMode] = Field(default_factory=dict)
+    diagnostics: PhysicsDiagnostics | None = None
+    consistent: bool = True
+    downgraded_entities: list[str] = Field(default_factory=list)
+    notes: list[str] = Field(default_factory=list)
 
 
 class TimeInterval(BaseModel):

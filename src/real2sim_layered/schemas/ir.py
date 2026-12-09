@@ -17,6 +17,7 @@ from real2sim_layered.schemas.models import (
     PrimitiveKind,
     QuatWxyz,
     RgbaColor,
+    SupportState,
     Vec3,
 )
 
@@ -239,6 +240,7 @@ class EntitySpec(BaseModel):
     topology: TopologyKind = TopologyKind.INTACT
     forcing: ForcingKind = ForcingKind.AUTONOMOUS
     observability: ObservabilityKind = ObservabilityKind.FULLY_VISIBLE
+    support_state: SupportState = SupportState.UNKNOWN
     is_kinematic_carrier: bool = False
     split_parent_id: str | None = None
     parts: list[PartSpec] = Field(min_length=1)
@@ -352,18 +354,39 @@ class PerturbationMetrics(BaseModel):
     failed_bodies: list[str] = Field(default_factory=list)
 
 
+class EntityLocalDiagnostics(BaseModel):
+    """Entity-scoped physical and observation residuals isolated from unrelated entities."""
+
+    max_pen_norm: float = Field(default=0.0, ge=0.0)
+    flex_max_pen_norm: float = Field(default=0.0, ge=0.0)
+    floating_ratio: float = Field(default=0.0, ge=0.0, le=1.0)
+    pos_err_norm: float | None = Field(default=None, ge=0.0)
+    rot_err_rad: float | None = Field(default=None, ge=0.0)
+    deform_err_norm: float | None = Field(default=None, ge=0.0)
+    observed_samples: int = Field(default=0, ge=0)
+    support_state: SupportState = SupportState.UNKNOWN
+
+
 class PhysicsDiagnostics(BaseModel):
     """Engine-agnostic physical diagnostics used by Stage 5 verification and closed-loop refiner."""
 
     backend_id: str
     num_steps: int = Field(ge=1)
     stable: bool
+    execution_stage: Literal["candidate_rollout", "replay_baseline", "committed_mixed_mode"] = (
+        "candidate_rollout"
+    )
+    fatal_error: bool = False
     warning_flags: dict[str, int] = Field(default_factory=dict)
     scale_normalized_max_pen: float = Field(default=0.0, ge=0.0)
     flex_scale_normalized_max_pen: float = Field(default=0.0, ge=0.0)
     raw_max_penetration_m: float = Field(default=0.0, ge=0.0)
     per_entity_max_pen: dict[str, float] = Field(default_factory=dict)
+    per_entity_floating_ratio: dict[str, float] = Field(default_factory=dict)
     per_entity_traj_err_norm: dict[str, float] = Field(default_factory=dict)
+    per_entity_rot_err_rad: dict[str, float] = Field(default_factory=dict)
+    per_entity_obs_samples: dict[str, int] = Field(default_factory=dict)
+    per_entity_diagnostics: dict[str, EntityLocalDiagnostics] = Field(default_factory=dict)
     worst_contact_pair: str | None = None
     interval_start_s: float = Field(default=0.0, ge=0.0)
     interval_end_s: float = Field(default=0.0, ge=0.0)
@@ -389,6 +412,8 @@ class WorthinessVerdict(BaseModel):
     physics_loss: float = Field(default=0.0, ge=0.0)
     delta_phys: float = 0.0
     threshold_delta: float = 0.02
+    obs_consistent: bool | None = None
+    support_state: SupportState = SupportState.UNKNOWN
     committed_mode: ActivationMode
     reason: str = ""
 
