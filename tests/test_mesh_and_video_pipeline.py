@@ -645,10 +645,11 @@ def test_vlm_normalizer_completes_hollow_shell_and_continuum_and_prunes_bad_cons
     assert cup.hollow_shell is not None
     assert cup.hollow_shell.container_part_id == "entity_0_body"
     assert cup.hollow_shell.occupant_entity_id == "entity_1"
-    assert ball.continuum is not None
-    assert ball.continuum.dim == 3
+    assert ball.mechanical_domain is not None
+    assert ball.mechanical_domain.domain_kind.value == "solid"
+    assert ball.continuum is None
     assert normalized.constraints == []
-    # Normalized IR compiles cleanly in MuJoCo without throwing.
+    # Normalized IR compiles cleanly in MuJoCo (lowering MechanicalDomainSpec privately) without throwing.
     session = MuJoCoBackend().compile(normalized)
     assert session.model.nbody > 1
 

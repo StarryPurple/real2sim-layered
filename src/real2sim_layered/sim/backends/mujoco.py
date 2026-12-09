@@ -456,6 +456,8 @@ class _SceneLowering:
         ET.SubElement(self.root, "compiler", angle="radian", autolimits="true")
         integrator = "discrete" if hasattr(_mj.mjtIntegrator, "mjINT_DISCRETE") else "implicitfast"
         ET.SubElement(self.root, "option", timestep="0.002", integrator=integrator)
+        default = ET.SubElement(self.root, "default")
+        ET.SubElement(default, "geom", solref="0.005 1", solimp="0.95 0.99 0.001")
         visual = ET.SubElement(self.root, "visual")
         ET.SubElement(
             visual,

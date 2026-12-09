@@ -12,27 +12,36 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Protocol, cast
 
+import numpy as np
 from openai import OpenAI
 from PIL import Image
 from pydantic import ValidationError
+from scipy.spatial.transform import Rotation
 
 from real2sim_layered.schemas import (
     CameraDepthBundle,
     ConstitutiveKind,
-    ContinuumPartSpec,
+    EntitySpec,
     FactorizedSceneIR,
+    HandoverWindow,
     HollowShellSpec,
     InstanceTrackBundle,
     InterfaceKind,
     KeyframePose,
+    MechanicalDomainKind,
+    MechanicalDomainSpec,
     MechanicsConstraintKind,
     MultiGranularityPartGraph,
     MvoikCase,
     PartGeometryNode,
     PartSpec,
     PhysicsDiagnostics,
+    SceneEventKind,
+    SceneEventSpec,
+    StiffnessTier,
     VlmConfig,
 )
+from real2sim_layered.schemas.models import QuatWxyz
 from real2sim_layered.tools.mvoik4d import anonymize_case_token, sample_frame_indices
 
 FACTORIZED_SYSTEM_PROMPT = """\
@@ -87,30 +96,6 @@ def _default_hollow_shell(
     )
 
 
-def _scaled_continuum(part: PartSpec, existing: ContinuumPartSpec | None) -> ContinuumPartSpec:
-    dim = 3 if part.constitutive == ConstitutiveKind.ELASTIC_SOLID else 2
-    default_counts = (3, 3, 3) if dim == 3 else (4, 4, 1)
-    counts = (
-        existing.grid_counts if (existing is not None and existing.dim == dim) else default_counts
-    )
-    counts = (
-        max(2, counts[0]),
-        max(2, counts[1]) if dim >= 2 else 1,
-        max(2, counts[2]) if dim == 3 else 1,
-    )
-    spacing = (
-        max(0.008, float(part.size_m[0]) / max(counts[0] - 1, 1)),
-        max(0.008, float(part.size_m[1]) / max(counts[1] - 1, 1)),
-        max(0.008, float(part.size_m[2]) / max(counts[2] - 1, 1)),
-    )
-    radius = max(0.004, min(0.02, min(spacing[:dim]) * 0.35))
-    if existing is not None and existing.dim == dim:
-        return existing.model_copy(
-            update={"grid_counts": counts, "spacing_m": spacing, "radius_m": radius}
-        )
-    return ContinuumPartSpec(dim=dim, grid_counts=counts, spacing_m=spacing, radius_m=radius)
-
-
 def _normalize_part_spec(part: PartSpec, entity_id: str, all_entity_ids: list[str]) -> PartSpec:
     updates: dict[str, Any] = {}
     if part.interface == InterfaceKind.HOLLOW_CAVITY:
@@ -132,8 +117,22 @@ def _normalize_part_spec(part: PartSpec, entity_id: str, all_entity_ids: list[st
                     "wall_thickness_m": wall,
                 }
             )
-    elif part.constitutive in {ConstitutiveKind.ELASTIC_SOLID, ConstitutiveKind.FLEXIBLE_1D_2D}:
-        updates["continuum"] = _scaled_continuum(part, part.continuum)
+    elif (
+        part.constitutive in {ConstitutiveKind.ELASTIC_SOLID, ConstitutiveKind.FLEXIBLE_1D_2D}
+        and part.mechanical_domain is None
+    ):
+        solid = part.constitutive == ConstitutiveKind.ELASTIC_SOLID
+        updates["mechanical_domain"] = MechanicalDomainSpec(
+            domain_kind=MechanicalDomainKind.SOLID if solid else MechanicalDomainKind.SHELL,
+            young_modulus_pa={
+                StiffnessTier.SOFT: 1.5e4,
+                StiffnessTier.MEDIUM: 8e4,
+                StiffnessTier.STIFF: 3e5,
+            }[part.stiffness_tier],
+            poisson_ratio=0.3,
+            damping=1.5,
+            thickness_m=None if solid else min(part.size_m),
+        )
     return part.model_copy(update=updates) if updates else part
 
 
@@ -176,7 +175,7 @@ def _constraint_is_valid(constraint: Any, parts_by_id: Mapping[str, tuple[Any, P
 
 
 def _normalize_ir_mechanics(ir: FactorizedSceneIR) -> FactorizedSceneIR:
-    """Auto-complete omitted continuum/hollow_shell specs and prune malformed constraints."""
+    """Complete physical domains, release events and valid mechanical constraints."""
     revised = ir.model_copy(deep=True)
     entity_ids = [entity.entity_id for entity in revised.entities]
     for entity in revised.entities:
@@ -219,7 +218,79 @@ def _normalize_ir_mechanics(ir: FactorizedSceneIR) -> FactorizedSceneIR:
             window.model_copy(update={"entity_ids": kept_ids, "constraint_to_release": rel_cid})
         )
     revised.handover_windows = valid_windows
+    _synthesize_releases(revised)
     return revised
+
+
+def _synthesize_releases(ir: FactorizedSceneIR) -> None:
+    owners = ir.part_map()
+    for constraint in ir.constraints:
+        if (
+            constraint.persistent
+            or constraint.release_frame is None
+            or constraint.kind
+            not in {
+                MechanicsConstraintKind.BILATERAL_COUPLING,
+                MechanicsConstraintKind.COHESIVE_INTERFACE,
+            }
+        ):
+            continue
+        owner_a, owner_b = owners[constraint.part_a][0], owners[constraint.part_b][0]
+        carrier = next((owner for owner in (owner_a, owner_b) if owner.is_kinematic_carrier), None)
+        identities = sorted(
+            {owner.entity_id for owner in (owner_a, owner_b) if owner is not carrier}
+        )
+        if not identities:
+            continue
+        release = constraint.release_frame
+        if not any(
+            window.constraint_to_release == constraint.constraint_id
+            or (
+                set(identities) <= set(window.entity_ids)
+                and window.start_frame <= release <= window.end_frame
+            )
+            for window in ir.handover_windows
+        ):
+            ir.handover_windows.append(
+                HandoverWindow(
+                    window_id=f"release_{constraint.constraint_id}",
+                    entity_ids=identities,
+                    carrier_entity_id=carrier.entity_id if carrier else None,
+                    start_frame=release,
+                    end_frame=max(release, min(ir.num_frames - 1, release + 2)),
+                    constraint_to_release=constraint.constraint_id,
+                    observability=owner_b.observability,
+                )
+            )
+        kind = (
+            SceneEventKind.FISSION_SPLIT
+            if constraint.kind == MechanicsConstraintKind.COHESIVE_INTERFACE
+            else SceneEventKind.GRASP_RELEASE
+        )
+        if not any(
+            event.kind == kind
+            and event.time_s == release / ir.fps
+            and set(identities) <= set(event.entity_ids)
+            for event in ir.events
+        ):
+            ir.events.append(
+                SceneEventSpec(
+                    event_id=f"release_{constraint.constraint_id}",
+                    kind=kind,
+                    time_s=release / ir.fps,
+                    entity_ids=identities,
+                    evidence_frame=release,
+                )
+            )
+
+
+def _unit_orientation(quaternion: QuatWxyz) -> QuatWxyz:
+    norm = float(np.linalg.norm(quaternion))
+    if not np.isfinite(norm) or norm <= 1e-12:
+        raise ValueError("Depth orientations must be finite nonzero quaternions")
+    if abs(norm - 1.0) <= 1e-12:
+        return quaternion
+    return (quaternion[0] / norm, quaternion[1] / norm, quaternion[2] / norm, quaternion[3] / norm)
 
 
 def _ground_keyframes_from_depth(
@@ -235,15 +306,17 @@ def _ground_keyframes_from_depth(
             traj = depth.positions_3d_by_instance.get(entity.split_parent_id)
         if not traj:
             continue
-        # Subsample to at most 8 evenly spaced real 3D keyframes while keeping exact endpoints.
-        if len(traj) > 8:
-            picks = sorted({round(i * (len(traj) - 1) / 7) for i in range(8)})
+        orientations = dict(depth.orientations_3d_by_instance.get(entity.entity_id, []))
+        if not orientations and entity.split_parent_id:
+            orientations = dict(depth.orientations_3d_by_instance.get(entity.split_parent_id, []))
+        if len(traj) > 16:
+            picks = sorted({round(i * (len(traj) - 1) / 15) for i in range(16)})
             traj = [traj[p] for p in picks]
         entity.keyframes = [
             KeyframePose(
                 frame_idx=int(frame_idx),
-                position=(float(pos[0]), float(pos[1]), max(depth.floor_z_m + 0.01, float(pos[2]))),
-                quat_wxyz=(1.0, 0.0, 0.0, 0.0),
+                position=(float(pos[0]), float(pos[1]), float(pos[2])),
+                quat_wxyz=_unit_orientation(orientations.get(int(frame_idx), (1.0, 0.0, 0.0, 0.0))),
                 scale=(1.0, 1.0, 1.0),
             )
             for frame_idx, pos in traj
@@ -289,6 +362,7 @@ def _perception_context(
     parts: MultiGranularityPartGraph | None,
     depth: CameraDepthBundle | None,
     visible_frames: int,
+    fps: float,
 ) -> str:
     context: dict[str, Any] = {}
     if tracks is not None:
@@ -321,12 +395,102 @@ def _perception_context(
             mode="json",
             exclude={"estimator_id", "pointcloud_paths_by_instance"},
         )
+        if parts is not None:
+            entities = [
+                EntitySpec(
+                    entity_id=identity,
+                    label=identity,
+                    parts=[
+                        PartSpec(
+                            part_id=node.part_id,
+                            label=node.label,
+                            size_m=node.size_m,
+                            local_offset_m=node.local_offset_m,
+                        )
+                        for node in nodes
+                    ],
+                )
+                for identity, nodes in parts.parts_by_entity.items()
+                if nodes
+            ]
+            grounded = _ground_keyframes_from_depth(
+                FactorizedSceneIR(
+                    case_token="telemetry",
+                    num_frames=visible_frames,
+                    fps=fps,
+                    floor_z_m=depth.floor_z_m,
+                    entities=entities,
+                ),
+                depth,
+            )
+            for entity in grounded.entities:
+                entity.keyframes = [
+                    pose for pose in entity.keyframes if pose.frame_idx < visible_frames
+                ]
+            context["motion_telemetry"] = _motion_telemetry(grounded)
     return json.dumps(context)
 
 
+def _pose_bounds(entity: EntitySpec, pose: KeyframePose) -> tuple[np.ndarray, np.ndarray]:
+    rotation = Rotation.from_quat(pose.quat_wxyz, scalar_first=True).as_matrix()
+    scale = np.asarray(pose.scale)
+    centers = [
+        np.asarray(pose.position) + rotation @ (np.asarray(part.local_offset_m) * scale)
+        for part in entity.parts
+    ]
+    halves = [np.abs(rotation) @ (np.asarray(part.size_m) * scale * 0.5) for part in entity.parts]
+    return (
+        np.min([center - half for center, half in zip(centers, halves, strict=True)], axis=0),
+        np.max([center + half for center, half in zip(centers, halves, strict=True)], axis=0),
+    )
+
+
+def _motion_telemetry(ir: FactorizedSceneIR) -> dict[str, Any]:
+    bounds = {
+        entity.entity_id: {pose.frame_idx: _pose_bounds(entity, pose) for pose in entity.keyframes}
+        for entity in ir.entities
+    }
+    telemetry = {}
+    for entity in ir.entities:
+        poses = sorted(
+            {pose.frame_idx: pose for pose in entity.keyframes}.values(),
+            key=lambda pose: pose.frame_idx,
+        )
+        acceleration = None
+        if len(poses) >= 3:
+            times = np.asarray([pose.frame_idx / ir.fps for pose in poses])
+            velocities = np.diff([pose.position[2] for pose in poses]) / np.diff(times)
+            acceleration = float(np.median(np.diff(velocities) / ((times[2:] - times[:-2]) * 0.5)))
+        supported = []
+        suspended = []
+        for pose in poses:
+            bottom, top = bounds[entity.entity_id][pose.frame_idx]
+            if bottom[2] <= ir.floor_z_m + 0.028:
+                continue
+            support = any(
+                identity != entity.entity_id
+                and other_bottom[2] < bottom[2]
+                and abs(other_top[2] - bottom[2]) <= 0.03
+                and np.all(other_top[:2] >= bottom[:2])
+                and np.all(top[:2] >= other_bottom[:2])
+                for identity, frames in bounds.items()
+                if pose.frame_idx in frames
+                for other_bottom, other_top in [frames[pose.frame_idx]]
+            )
+            (supported if support else suspended).append(pose.frame_idx)
+        telemetry[entity.entity_id] = {
+            "vertical_acceleration_mps2": acceleration,
+            "entity_supported_frames": supported,
+            "unsupported_frames": suspended,
+            "free_fall": acceleration is not None and abs(acceleration + 9.81) < 2.0,
+        }
+    return telemetry
+
+
 def factorized_prompt_digest() -> str:
-    """Return deterministic SHA-256 fingerprint of the active system prompt template."""
-    return hashlib.sha256(FACTORIZED_SYSTEM_PROMPT.encode("utf-8")).hexdigest()
+    """Fingerprint the complete versioned prompt contract."""
+    payload = json.dumps(["prompt-features-v2", FACTORIZED_SYSTEM_PROMPT, _COMPACT_IR_CONTRACT])
+    return hashlib.sha256(payload.encode("utf-8")).hexdigest()
 
 
 class _CompletionsEndpoint(Protocol):
@@ -392,7 +556,7 @@ Required JSON schema (output ONLY valid JSON, no markdown, no explanation):
 {
   "case_token": "<string>",
   "num_frames": <int>,
-  "fps": 10.0,
+  "fps": <actual clip fps>,
   "floor_z_m": 0.0,
   "entities": [
     {
@@ -570,11 +734,11 @@ class OpenAICompatVlmClient:
                 "text": (
                     f"Analyze clip '{case_token}' ({len(visible_frames)} visible frames; "
                     f"sampled indices {indices}; full clip length {case.num_frames}; "
-                    f"original image size {case.width}x{case.height}). "
+                    f"original image size {case.width}x{case.height}; fps {case.fps}). "
                     "Use the detected entity and part IDs unchanged. Only prefix evidence is "
                     "observed; do not describe later frames as observations. "
                     "Centroids use full-original-frame pixels, not cropped image coordinates.\n"
-                    f"Perception:\n{_perception_context(tracks, parts, depth, visible_count)}\n"
+                    f"Perception:\n{_perception_context(tracks, parts, depth, visible_count, case.fps)}\n"
                     f"{_COMPACT_IR_CONTRACT}"
                 ),
             }
@@ -587,6 +751,7 @@ class OpenAICompatVlmClient:
             for path in sampled_paths
         )
         ir = self._call_and_parse(content, case_token=case_token)
+        ir.fps = case.fps
         sources = {
             node.part_id: node
             for nodes in (parts.parts_by_entity.values() if parts is not None else [])
@@ -607,6 +772,7 @@ class OpenAICompatVlmClient:
             "valid orthogonal axes and Entity/Part granularity. Output compact valid JSON "
             "(at most 2 keyframes per entity; file paths and dense trajectories are restored automatically).\n"
             f"Current IR:\n{_compact_ir_for_refiner(ir)}\n"
+            f"Motion telemetry:\n{json.dumps(_motion_telemetry(ir))}\n"
             f"Simulator Diagnostics:\n{json.dumps(diagnostics.model_dump(mode='json'), separators=(',', ':'))}"
         )
         revised = self._call_and_parse([{"type": "text", "text": prompt}], case_token=ir.case_token)

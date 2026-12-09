@@ -7,21 +7,23 @@ than claiming a visual reconstruction loss. Calibrated callers can use the publi
 
 from __future__ import annotations
 
-import itertools
 import math
 from dataclasses import dataclass, field
 
+import numpy as np
 from pydantic import BaseModel, Field
 
 from real2sim_layered.agent.handover import (
     bridge_handover_window,
+    compute_despiked_angular_velocity,
     compute_despiked_release_velocity,
     observability_visual_weight,
+    read_session_diagnostics,
     run_clearance_and_inject,
 )
 from real2sim_layered.agent.preflight import run_preflight_checks
 from real2sim_layered.agent.refiner import _refine_rollouts, is_physically_consistent
-from real2sim_layered.agent.worthiness import evaluate_entity_worthiness
+from real2sim_layered.agent.worthiness import entity_diagnostics, evaluate_entity_worthiness
 from real2sim_layered.schemas.ir import (
     ActivationMode,
     DiagnosticRevision,
@@ -46,6 +48,7 @@ from real2sim_layered.schemas.pipeline import (
     SlotCapabilitySpec,
 )
 from real2sim_layered.sim.registry import BackendRegistry, CapabilityMismatchError
+from real2sim_layered.sim.trajectory import EntityPoseTrajectory
 
 
 class SceneExecutionResult(BaseModel):
@@ -120,7 +123,10 @@ def _reachable_ir(ir: FactorizedSceneIR, unsupported: set[str]) -> FactorizedSce
 def _diagnostic_loss(diag: PhysicsDiagnostics, obs: ObservabilityKind) -> float:
     weight = observability_visual_weight(obs)
     feasibility = (
-        diag.scale_normalized_max_pen + diag.floating_ratio + float(diag.cavity_conflict_detected)
+        diag.scale_normalized_max_pen
+        + max(0.0, diag.flex_scale_normalized_max_pen - 0.2) * 0.4
+        + diag.floating_ratio
+        + float(diag.cavity_conflict_detected)
     )
     momentum = min(diag.handover_max_vel_jump_mps / 4.0, 1.0)
     loss = feasibility + (1 - weight) * momentum + float(not diag.stable)
@@ -161,6 +167,9 @@ def _anchor_proposals(
     velocity = compute_despiked_release_velocity(
         [pose.position for pose in history], [pose.frame_idx / fps for pose in history]
     )
+    angular_velocity = compute_despiked_angular_velocity(
+        [pose.quat_wxyz for pose in history], [pose.frame_idx / fps for pose in history]
+    )
 
     def score(position: Vec3) -> tuple[float, float, bool]:
         try:
@@ -170,10 +179,11 @@ def _anchor_proposals(
                     position_m=position,
                     quat_wxyz=history[-1].quat_wxyz,
                     linear_vel_mps=velocity,
+                    angular_vel_rps=angular_velocity,
                 )
             )
-            session.step()
-            diag = session.read_diagnostics(1)
+            session.advance_to(session.time_s + 0.002)
+            diag = read_session_diagnostics(session, 1)
             consistent, _ = is_physically_consistent(diag)
             stability = max(0.0, 1.0 - _diagnostic_loss(diag, window.observability))
             return 0.0, stability, consistent
@@ -187,6 +197,7 @@ def _anchor_proposals(
         pre_release_positions=[pose.position for pose in history],
         timestamps=[pose.frame_idx / fps for pose in history],
         score_fn=score,
+        carrier_omega_rps=angular_velocity,
     )
     return [
         proposal.model_copy(update={"quat_wxyz": history[-1].quat_wxyz}) for proposal in proposals
@@ -194,12 +205,16 @@ def _anchor_proposals(
 
 
 def _apply_window(
-    session: PhysicsSessionProtocol, ir: FactorizedSceneIR, window: HandoverWindow
+    session: PhysicsSessionProtocol,
+    ir: FactorizedSceneIR,
+    window: HandoverWindow,
+    horizon_s: float,
 ) -> tuple[list[HandoverState], set[str], int]:
     snapshot = session.snapshot()
     accepted: list[HandoverState] = []
     elapsed = 0
     entities = {entity.entity_id: entity for entity in ir.entities}
+    deadline_s = min(horizon_s, window.end_frame / ir.fps)
     try:
         for identity in window.entity_ids:
             entity = entities[identity]
@@ -209,7 +224,7 @@ def _apply_window(
                 cleared, steps = run_clearance_and_inject(
                     session, window, proposal, part_a=part_a, part_b=part_b
                 )
-                if cleared:
+                if cleared and session.time_s <= deadline_s + 1e-9:
                     accepted.append(proposal)
                     elapsed += steps
                     break
@@ -228,6 +243,7 @@ class _SceneRollout:
     num_steps: int
     fail_closed: bool = False
     handovers: list[HandoverState] = field(default_factory=list)
+    completed_windows: set[str] = field(default_factory=set)
     failed: set[str] = field(default_factory=set)
     unsupported: set[str] = field(default_factory=set)
     simulated: bool = False
@@ -239,6 +255,7 @@ class _SceneRollout:
                 self.backend.capability.backend_id, missing_constitutive, missing_constraints
             )
         self.handovers.clear()
+        self.completed_windows.clear()
         self.failed.clear()
         self.unsupported = _unsupported_entities(ir, self.backend)
         reachable = _reachable_ir(ir, self.unsupported)
@@ -254,21 +271,24 @@ class _SceneRollout:
 
     def _run(self, ir: FactorizedSceneIR) -> PhysicsDiagnostics:
         session = self.backend.compile(ir)
-        cursor = 0
+        frame_limit = min(ir.num_frames, self.num_steps)
+        horizon_s = max(self.num_steps * 0.002, (frame_limit - 1) / ir.fps)
+        steps = 0
         for window in sorted(ir.handover_windows, key=lambda item: item.start_frame):
-            target = min(self.num_steps, window.start_frame)
-            if target > cursor:
-                session.step(target - cursor)
-            cursor = max(cursor, target)
-            if window.start_frame >= self.num_steps:
+            if window.start_frame >= frame_limit:
                 continue
-            states, failed, elapsed = _apply_window(session, ir, window)
-            cursor += elapsed
+            target_s = window.start_frame / ir.fps
+            if target_s > session.time_s:
+                steps += session.advance_to(target_s).steps_taken
+            states, failed, elapsed = _apply_window(session, ir, window, horizon_s)
+            steps += elapsed
             self.handovers.extend(states)
             self.failed.update(failed)
-        if cursor < self.num_steps:
-            session.step(self.num_steps - cursor)
-        diag = session.read_diagnostics(max(self.num_steps, cursor))
+            if states and not failed:
+                self.completed_windows.add(window.window_id)
+        if session.time_s < horizon_s:
+            steps += session.advance_to(horizon_s).steps_taken
+        diag = read_session_diagnostics(session, max(1, steps))
         if self.failed:
             diag.stable = False
             diag.notes.append(f"handover failed: {sorted(self.failed)!r}")
@@ -286,32 +306,103 @@ def _verdicts(
     diagnostics: PhysicsDiagnostics | None,
     consistent: bool,
     num_steps: int,
+    completed: set[str],
 ) -> list[WorthinessVerdict]:
-    triggered = {
+    released = {
         identity
         for window in ir.handover_windows
-        if window.start_frame < num_steps
+        if window.window_id in completed
         for identity in window.entity_ids
     }
     verdicts = []
     for entity in ir.entities:
+        local_baseline = entity_diagnostics(baseline, entity) if baseline else None
+        local_physics = entity_diagnostics(diagnostics, entity) if diagnostics else None
+        local_consistent = (
+            is_physically_consistent(local_physics)[0]
+            if local_physics and local_physics.per_entity_max_pen
+            else consistent
+        )
         verdict = evaluate_entity_worthiness(
             entity,
             n1_reachable=entity.entity_id not in unsupported,
-            has_physical_trigger=entity.entity_id in triggered
-            or entity.observability != ObservabilityKind.FULLY_VISIBLE,
-            kinematic_loss=_diagnostic_loss(baseline, entity.observability) if baseline else 0.0,
-            physics_loss=_diagnostic_loss(diagnostics, entity.observability)
-            if diagnostics
+            has_physical_trigger=entity.entity_id in released
+            or entity.observability != ObservabilityKind.FULLY_VISIBLE
+            or _has_physical_trigger(ir, entity),
+            kinematic_loss=_diagnostic_loss(local_baseline, entity.observability)
+            if local_baseline
+            else 0.0,
+            physics_loss=_diagnostic_loss(local_physics, entity.observability)
+            if local_physics
             else 0.0,
             end_frame=min(ir.num_frames, num_steps) - 1,
-            physically_consistent=consistent and entity.entity_id not in failed,
+            physically_consistent=local_consistent and entity.entity_id not in failed,
         )
         if entity.entity_id in failed:
             verdict.committed_mode = ActivationMode.L0_INFEASIBLE
             verdict.reason = "Handover proposals were infeasible or clearance timed out"
-        verdicts.append(verdict)
+        verdicts.extend(_window_verdicts(ir, verdict, completed))
     return verdicts
+
+
+def _has_physical_trigger(ir: FactorizedSceneIR, entity: EntitySpec) -> bool:
+    if entity.forcing != ForcingKind.AUTONOMOUS or entity.is_kinematic_carrier:
+        return False
+    if len(entity.keyframes) >= 2:
+        first = entity.keyframes[0]
+        if any(
+            pose.position != first.position or pose.quat_wxyz != first.quat_wxyz
+            for pose in entity.keyframes[1:]
+        ):
+            return True
+    box = _entity_box_at_frame(entity, 0.0)
+    return box is not None and box[0][2] - box[1][2] <= ir.floor_z_m + 0.03
+
+
+def _window_verdicts(
+    ir: FactorizedSceneIR, verdict: WorthinessVerdict, completed: set[str]
+) -> list[WorthinessVerdict]:
+    if verdict.committed_mode in {
+        ActivationMode.L0_OOD,
+        ActivationMode.L0_INFEASIBLE,
+    }:
+        return [verdict]
+    windows = sorted(
+        (
+            window
+            for window in ir.handover_windows
+            if window.window_id in completed
+            and verdict.entity_id in window.entity_ids
+            and window.start_frame <= verdict.end_frame
+        ),
+        key=lambda window: window.start_frame,
+    )
+    segments = [
+        verdict.model_copy(
+            update={
+                "start_frame": window.start_frame,
+                "end_frame": min(window.end_frame, verdict.end_frame),
+                "committed_mode": ActivationMode.L2_BRIDGE,
+                "reason": "Successful bounded physical handover",
+            }
+        )
+        for window in windows
+    ]
+    if segments and segments[-1].end_frame < verdict.end_frame:
+        segments.append(
+            verdict.model_copy(
+                update={
+                    "start_frame": segments[-1].end_frame + 1,
+                    "committed_mode": (
+                        ActivationMode.L3_AUTONOMOUS
+                        if verdict.delta_phys >= 0
+                        else verdict.committed_mode
+                    ),
+                    "reason": "Autonomous continuation after successful handover",
+                }
+            )
+        )
+    return segments or [verdict]
 
 
 def execute_factorized_scene(
@@ -375,9 +466,16 @@ def execute_factorized_scene(
         unsupported.update(rollout.unsupported)
         replay = _reachable_ir(refined, rollout.unsupported)
         if replay is not None:
-            baseline = _run_replay(replay, backend, diagnostics.num_steps)
+            baseline = _run_replay(replay, backend, num_steps)
     result.verdicts = _verdicts(
-        result.ir, unsupported, rollout.failed, baseline, result.diagnostics, consistent, num_steps
+        result.ir,
+        unsupported,
+        rollout.failed,
+        baseline,
+        result.diagnostics,
+        consistent,
+        num_steps,
+        rollout.completed_windows,
     )
     result.committed_modes = {
         verdict.entity_id: verdict.committed_mode for verdict in result.verdicts
@@ -388,37 +486,32 @@ def execute_factorized_scene(
 def _entity_box_at_frame(entity: EntitySpec, frame_idx: float) -> tuple[Vec3, Vec3] | None:
     if not entity.keyframes or not entity.parts:
         return None
-    ordered = sorted(entity.keyframes, key=lambda pose: pose.frame_idx)
-    if frame_idx <= ordered[0].frame_idx:
-        pos = ordered[0].position
-    elif frame_idx >= ordered[-1].frame_idx:
-        pos = ordered[-1].position
-    else:
-        pos = ordered[-1].position
-        for left, right in itertools.pairwise(ordered):
-            if left.frame_idx <= frame_idx <= right.frame_idx:
-                span = max(1, right.frame_idx - left.frame_idx)
-                t = (frame_idx - left.frame_idx) / float(span)
-                pos = (
-                    left.position[0] + t * (right.position[0] - left.position[0]),
-                    left.position[1] + t * (right.position[1] - left.position[1]),
-                    left.position[2] + t * (right.position[2] - left.position[2]),
-                )
-                break
-    half = (
-        max(part.size_m[0] for part in entity.parts) * 0.5,
-        max(part.size_m[1] for part in entity.parts) * 0.5,
-        max(part.size_m[2] for part in entity.parts) * 0.5,
+    pose = EntityPoseTrajectory.from_entity(entity).evaluate(frame_idx)
+    assert pose is not None
+    position, rotation = pose
+    matrix = rotation.as_matrix()
+    centers = [position + matrix @ np.asarray(part.local_offset_m) for part in entity.parts]
+    halves = [np.abs(matrix) @ (np.asarray(part.size_m) * 0.5) for part in entity.parts]
+    lower = np.min([center - half for center, half in zip(centers, halves, strict=True)], axis=0)
+    upper = np.max([center + half for center, half in zip(centers, halves, strict=True)], axis=0)
+    center, half = (upper + lower) * 0.5, (upper - lower) * 0.5
+    return (float(center[0]), float(center[1]), float(center[2])), (
+        float(half[0]),
+        float(half[1]),
+        float(half[2]),
     )
-    return pos, half
 
 
-def _kinematic_physical_violations(ir: FactorizedSceneIR) -> tuple[float, float]:
+def _kinematic_physical_violations(
+    ir: FactorizedSceneIR, entity_id: str | None = None
+) -> tuple[float, float]:
     """Measure unsupported floating and inter-body overlap of pure kinematic playback."""
     autonomous = [
         entity
         for entity in ir.entities
-        if entity.forcing == ForcingKind.AUTONOMOUS and not entity.is_kinematic_carrier
+        if entity.forcing == ForcingKind.AUTONOMOUS
+        and not entity.is_kinematic_carrier
+        and (entity_id is None or entity.entity_id == entity_id)
     ]
     if not autonomous:
         return 0.0, 0.0
@@ -460,7 +553,11 @@ def _kinematic_physical_violations(ir: FactorizedSceneIR) -> tuple[float, float]
         entity_ids = list(boxes)
         for i, aid in enumerate(entity_ids):
             for bid in entity_ids[i + 1 :]:
-                if aid in hollow_owners or bid in hollow_owners:
+                if (
+                    aid in hollow_owners
+                    or bid in hollow_owners
+                    or (entity_id is not None and entity_id not in {aid, bid})
+                ):
                     continue
                 (pa, ha), (pb, hb) = boxes[aid], boxes[bid]
                 ox = (ha[0] + hb[0]) - abs(pa[0] - pb[0])
@@ -483,9 +580,16 @@ def _run_replay(
     for entity in replay.entities:
         entity.is_kinematic_carrier = True
     session = backend.compile(replay)
-    session.step(num_steps)
-    diag = session.read_diagnostics(num_steps)
+    horizon_s = max(num_steps * 0.002, (min(ir.num_frames, num_steps) - 1) / ir.fps)
+    advanced = session.advance_to(horizon_s)
+    diag = read_session_diagnostics(session, max(1, advanced.steps_taken))
     floating_ratio, norm_overlap = _kinematic_physical_violations(ir)
+    if diag.per_entity_max_pen:
+        for entity in ir.entities:
+            _, local_overlap = _kinematic_physical_violations(ir, entity.entity_id)
+            diag.per_entity_max_pen[entity.entity_id] = max(
+                diag.per_entity_max_pen.get(entity.entity_id, 0.0), local_overlap
+            )
     return diag.model_copy(
         update={
             "floating_ratio": max(diag.floating_ratio, floating_ratio),

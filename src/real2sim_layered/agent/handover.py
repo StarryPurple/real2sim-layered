@@ -6,10 +6,46 @@ import math
 from collections.abc import Callable
 from itertools import pairwise
 from statistics import median
+from typing import cast
 
-from real2sim_layered.schemas.ir import HandoverState, HandoverWindow, ObservabilityKind
-from real2sim_layered.schemas.models import Vec3
-from real2sim_layered.schemas.pipeline import PhysicsSessionProtocol
+from pydantic import ValidationError
+
+from real2sim_layered.schemas.ir import (
+    HandoverState,
+    HandoverWindow,
+    ObservabilityKind,
+    PhysicsDiagnostics,
+)
+from real2sim_layered.schemas.models import QuatWxyz, Vec3
+from real2sim_layered.schemas.pipeline import (
+    DistanceQuery,
+    DistanceStatus,
+    PhysicsSessionProtocol,
+    TimeInterval,
+)
+from real2sim_layered.sim.trajectory import compute_despiked_angular_velocity as _angular_velocity
+
+
+def compute_despiked_angular_velocity(quats_wxyz: list[QuatWxyz], timestamps: list[float]) -> Vec3:
+    return _angular_velocity(quats_wxyz, timestamps)
+
+
+def read_session_diagnostics(session: PhysicsSessionProtocol, num_steps: int) -> PhysicsDiagnostics:
+    """Prefer interval diagnostics; isolate legacy readers behind a full snapshot."""
+    snapshot = session.snapshot()
+    time_s = session.time_s
+    reader = cast(Callable[[TimeInterval | int], PhysicsDiagnostics], session.read_diagnostics)
+    try:
+        try:
+            diagnostics = reader(TimeInterval(start_s=0.0, end_s=time_s))
+        except (TypeError, ValidationError):
+            session.restore(snapshot)
+            diagnostics = reader(max(1, num_steps))
+        if session.time_s != time_s:
+            diagnostics.notes.append("Legacy diagnostic rollout isolated; live session restored")
+        return diagnostics
+    finally:
+        session.restore(snapshot)
 
 
 def compute_despiked_release_velocity(
@@ -110,15 +146,27 @@ def _wait_for_clearance(
     session: PhysicsSessionProtocol, window: HandoverWindow, part_a: str, part_b: str
 ) -> tuple[bool, int]:
     for steps in range(window.max_clearance_steps + 1):
-        distance = session.pair_signed_distance(part_a, part_b)
-        if math.isfinite(distance) and distance >= window.clearance_margin_m:
-            return True, steps
-        if not math.isfinite(distance):
+        result = session.probe_distance(
+            DistanceQuery(part_a=part_a, part_b=part_b, time_s=session.time_s)
+        )
+        distance = result.distance_m
+        if (
+            result.status == DistanceStatus.UNSUPPORTED
+            or distance is None
+            or not math.isfinite(distance)
+        ):
             return False, steps
+        tolerance = result.tolerance_m if result.status == DistanceStatus.BOUNDED else 0.0
+        if distance - tolerance >= window.clearance_margin_m:
+            return True, steps
         if steps < window.max_clearance_steps:
-            session.step()
-            diagnostics = session.read_diagnostics(steps + 1)
-            if not diagnostics.stable or any(diagnostics.warning_flags.values()):
+            advanced = session.advance_to(session.time_s + 0.002)
+            diagnostics = read_session_diagnostics(session, steps + 1)
+            if (
+                not advanced.stable
+                or not diagnostics.stable
+                or any(diagnostics.warning_flags.values())
+            ):
                 return False, steps + 1
     return False, window.max_clearance_steps
 

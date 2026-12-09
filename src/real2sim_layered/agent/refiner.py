@@ -5,6 +5,7 @@ from __future__ import annotations
 import math
 from collections.abc import Callable
 
+from real2sim_layered.agent.handover import read_session_diagnostics
 from real2sim_layered.schemas.ir import DiagnosticRevision, FactorizedSceneIR, PhysicsDiagnostics
 from real2sim_layered.schemas.pipeline import FactorizedReasonerProtocol, PhysicsBackendProtocol
 from real2sim_layered.sim.registry import CapabilityMismatchError
@@ -16,16 +17,18 @@ def is_physically_consistent(
     max_pen_ratio: float = 0.08,
     max_floating_ratio: float = 0.45,
     max_vel_jump_mps: float = 4.0,
+    max_flex_pen_ratio: float = 0.2,
 ) -> tuple[bool, list[str]]:
     """Reject divergence, warnings, cavity conflict and excessive physical residuals."""
     if not all(
         math.isfinite(value) and value >= 0
-        for value in (max_pen_ratio, max_floating_ratio, max_vel_jump_mps)
+        for value in (max_pen_ratio, max_floating_ratio, max_vel_jump_mps, max_flex_pen_ratio)
     ):
         raise ValueError("diagnostic thresholds must be finite and nonnegative")
     failures = []
     for name, limit in (
         ("scale_normalized_max_pen", max_pen_ratio),
+        ("flex_scale_normalized_max_pen", max_flex_pen_ratio),
         ("floating_ratio", max_floating_ratio),
         ("handover_max_vel_jump_mps", max_vel_jump_mps),
     ):
@@ -100,7 +103,7 @@ def run_diagnostic_refinement(
                 backend.capability.backend_id, missing_constitutive, missing_constraints
             )
         session = backend.compile(candidate)
-        session.step(num_steps)
-        return session.read_diagnostics(num_steps)
+        session.advance_to(num_steps * 0.002)
+        return read_session_diagnostics(session, num_steps)
 
     return _refine_rollouts(ir, reasoner, rollout, max_rounds)

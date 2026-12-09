@@ -135,7 +135,12 @@ def test_vlm_factorized_reasoner_parses_structured_ir_and_anonymizes(tmp_path: P
 def test_normalize_part_scales_continuum_spacing_and_depth_ray_snap() -> None:
     import numpy as np
 
-    from real2sim_layered.schemas import ConstitutiveKind, ContinuumPartSpec, PartSpec
+    from real2sim_layered.schemas import (
+        ConstitutiveKind,
+        ContinuumPartSpec,
+        MechanicalDomainKind,
+        PartSpec,
+    )
     from real2sim_layered.tools.depth_moge import (
         _camera_to_world_points,
         _estimate_table_pitch_rad,
@@ -151,8 +156,11 @@ def test_normalize_part_scales_continuum_spacing_and_depth_ray_snap() -> None:
         continuum=ContinuumPartSpec(dim=3, grid_counts=(3, 3, 3), spacing_m=(0.025, 0.025, 0.025)),
     )
     normalized = _normalize_part_spec(part, "entity_0", ["entity_0"])
+    # Reasoning layer must not rewrite engine-specific continuum discretization; it emits engine-agnostic MechanicalDomainSpec.
+    assert normalized.mechanical_domain is not None
+    assert normalized.mechanical_domain.domain_kind == MechanicalDomainKind.SOLID
     assert normalized.continuum is not None
-    assert normalized.continuum.spacing_m == (0.1, 0.1, 0.1)
+    assert normalized.continuum.spacing_m == (0.025, 0.025, 0.025)
 
     # Verify pinhole ray sliding preserves exact ray direction from camera origin.
     cam = (0.0, -1.0, 0.4)

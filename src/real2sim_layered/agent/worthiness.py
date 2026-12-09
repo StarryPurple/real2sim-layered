@@ -5,7 +5,31 @@ from __future__ import annotations
 import math
 from typing import TypedDict, Unpack
 
-from real2sim_layered.schemas.ir import ActivationMode, EntitySpec, ForcingKind, WorthinessVerdict
+from real2sim_layered.schemas.ir import (
+    ActivationMode,
+    ConstitutiveKind,
+    EntitySpec,
+    ForcingKind,
+    PhysicsDiagnostics,
+    WorthinessVerdict,
+)
+
+
+def entity_diagnostics(diag: PhysicsDiagnostics, entity: EntitySpec) -> PhysicsDiagnostics:
+    """Attribute scale-normalized per-entity penetration residuals locally when available."""
+    if not diag.per_entity_max_pen:
+        return diag
+    norm_pen = diag.per_entity_max_pen.get(entity.entity_id, 0.0)
+    deformable = all(
+        part.constitutive in {ConstitutiveKind.ELASTIC_SOLID, ConstitutiveKind.FLEXIBLE_1D_2D}
+        for part in entity.parts
+    )
+    return diag.model_copy(
+        update={
+            "scale_normalized_max_pen": 0.0 if deformable else norm_pen,
+            "flex_scale_normalized_max_pen": norm_pen if deformable else 0.0,
+        }
+    )
 
 
 class _FrameInterval(TypedDict, total=False):
@@ -48,6 +72,11 @@ def evaluate_entity_worthiness(
         mode, reason = ActivationMode.L0_INFEASIBLE, "Physical consistency or clearance failed"
     elif delta > threshold_delta:
         mode, reason = ActivationMode.L3_AUTONOMOUS, "Counterfactual gain exceeds threshold"
+    elif has_physical_trigger and kinematic_loss == physics_loss == 0.0:
+        mode, reason = (
+            ActivationMode.L3_AUTONOMOUS,
+            "Clean physical motion needs no counterfactual improvement",
+        )
     else:
         mode, reason = ActivationMode.L0_LOW_GAIN, "Counterfactual gain does not exceed threshold"
     return WorthinessVerdict(

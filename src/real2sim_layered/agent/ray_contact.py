@@ -10,7 +10,9 @@ Strictly enforces the architecture contract invariant:
 
 from __future__ import annotations
 
+import math
 from dataclasses import dataclass
+from itertools import pairwise
 
 import numpy as np
 
@@ -22,8 +24,13 @@ from real2sim_layered.schemas import (
     MechanicsConstraintKind,
 )
 from real2sim_layered.schemas.models import Vec3
-from real2sim_layered.sim._mujoco import body_name_id
-from real2sim_layered.sim.backends.mujoco import MuJoCoBackend, MuJoCoSession
+from real2sim_layered.schemas.pipeline import (
+    DistanceQuery,
+    DistanceStatus,
+    PhysicsBackendProtocol,
+    PhysicsSessionProtocol,
+)
+from real2sim_layered.sim.trajectory import EntityPoseTrajectory
 
 
 @dataclass(frozen=True)
@@ -91,97 +98,121 @@ def _has_newtonian_interaction_evidence(
     if disp_c <= 0.008 and speed_c <= 0.012:
         return False
 
-    if explicitly_coupled:
-        return True
-
-    # For uncoupled pairs, require correlated motion (anti-gravity lift) or close approach.
     norm_c, norm_t = float(np.linalg.norm(v_c)), float(np.linalg.norm(v_t))
-    if is_lifted and norm_c > 1e-3 and norm_t > 1e-3:
-        cos_sim = float(np.dot(v_c, v_t) / (norm_c * norm_t))
-        if cos_sim > 0.55:
-            return True
-    p_c0 = np.asarray(sorted(carrier.keyframes, key=lambda k: k.frame_idx)[0].position, dtype=float)
-    p_t0 = np.asarray(sorted(target.keyframes, key=lambda k: k.frame_idx)[0].position, dtype=float)
-    return is_moving and float(np.linalg.norm(p_c0 - p_t0)) < 0.16
+    if norm_c <= 1e-3 or norm_t <= 1e-3 or not is_moving:
+        return False
+    frames = sorted(
+        {pose.frame_idx for pose in carrier.keyframes}
+        & {pose.frame_idx for pose in target.keyframes}
+    )
+    if len(frames) < 3:
+        return False
+    carrier_poses = {pose.frame_idx: np.asarray(pose.position) for pose in carrier.keyframes}
+    target_poses = {pose.frame_idx: np.asarray(pose.position) for pose in target.keyframes}
+    times = np.diff(frames) / fps
+    carrier_motion = np.diff([carrier_poses[frame] for frame in frames], axis=0) / times[:, None]
+    target_motion = np.diff([target_poses[frame] for frame in frames], axis=0) / times[:, None]
+    separation = [np.linalg.norm(carrier_poses[frame] - target_poses[frame]) for frame in frames]
+    extent = sum(max(part.size_m) for entity in (carrier, target) for part in entity.parts)
+    return explicitly_coupled or bool(
+        max(separation) <= extent
+        and np.linalg.norm(carrier_motion - target_motion) <= 0.25 * np.linalg.norm(carrier_motion)
+        and np.linalg.norm(np.diff(target_motion, axis=0)) > 0.01
+    )
 
 
 def _ray_point(cam_pos: np.ndarray, anchor: np.ndarray, lam: float) -> np.ndarray:
     return cam_pos + lam * (anchor - cam_pos)
 
 
+class _UnsupportedProbe(ValueError):
+    pass
+
+
+@dataclass(frozen=True)
+class _RayProbe:
+    session: PhysicsSessionProtocol
+    query: DistanceQuery
+    camera: np.ndarray
+    anchor: np.ndarray
+
+    def distance(self, lam: float) -> float:
+        position = _ray_point(self.camera, self.anchor, lam)
+        result = self.session.probe_distance(
+            self.query.model_copy(
+                update={
+                    "candidate_pos_a": tuple(float(value) for value in position),
+                }
+            )
+        )
+        if result.status == DistanceStatus.UNSUPPORTED or result.distance_m is None:
+            raise _UnsupportedProbe(result.note or "distance query unsupported")
+        if not math.isfinite(result.distance_m):
+            raise _UnsupportedProbe("nonfinite signed distance")
+        return result.distance_m - (
+            result.tolerance_m if result.status == DistanceStatus.BOUNDED else 0.0
+        )
+
+
 def _solve_on_ray_signed_distance(
-    session: MuJoCoSession,
-    part_a: str,
-    part_b: str,
-    cam_pos: np.ndarray,
-    anchor_a: np.ndarray,
-    *,
-    lam_min: float = 0.65,
-    lam_max: float = 1.55,
-    num_samples: int = 61,
-) -> tuple[float, float, bool]:
-    """Find non-penetrating on-ray scalar lambda closest to 1.0 using MuJoCo pair_signed_distance.
-
-    Returns (lambda_star, signed_dist_at_star, reached_tangent_contact).
-    """
-    model, data = session.model, session.data
-    body_id = body_name_id(model, part_a)
-    if body_id is None:
-        return 1.0, float("inf"), False
-    mocap_id = int(model.body_mocapid[body_id])
-    if mocap_id < 0:
-        return 1.0, float("inf"), False
-
-    def eval_dist(lam: float) -> float:
-        data.mocap_pos[mocap_id] = _ray_point(cam_pos, anchor_a, lam)
-        return float(session.pair_signed_distance(part_a, part_b))
-
-    orig_pos = data.mocap_pos[mocap_id].copy()
-    try:
-        lams = np.linspace(lam_min, lam_max, num_samples)
-        dists = [eval_dist(float(lam)) for lam in lams]
-        d_orig = eval_dist(1.0)
-
-        # Look for exact zero-crossing brackets (d > 0 to d <= 0) closest to lambda = 1.0.
-        brackets: list[tuple[float, float]] = []
-        for k in range(len(lams) - 1):
-            d0, d1 = dists[k], dists[k + 1]
-            if (d0 > 0.0 and d1 <= 0.0) or (d0 <= 0.0 and d1 > 0.0):
-                brackets.append((float(lams[k]), float(lams[k + 1])))
-
-        if brackets:
-            lo, hi = min(brackets, key=lambda b: abs(0.5 * (b[0] + b[1]) - 1.0))
-            pos_lam, neg_lam = (lo, hi) if eval_dist(lo) > 0.0 else (hi, lo)
-            for _ in range(20):
-                mid = 0.5 * (pos_lam + neg_lam)
-                if eval_dist(mid) >= 0.0:
-                    pos_lam = mid
-                else:
-                    neg_lam = mid
-            return pos_lam, eval_dist(pos_lam), True
-
-        # No zero-crossing on ray: stay strictly on-ray and never fabricate contact or penetration.
-        best_idx = int(np.argmin(dists))
-        best_lam = float(lams[best_idx])
-        best_d = float(dists[best_idx])
-        if best_d >= 0.0 and best_d < d_orig - 0.003:
-            return best_lam, best_d, False
-        return 1.0, d_orig, False
-    finally:
-        data.mocap_pos[mocap_id] = orig_pos
+    probe: _RayProbe, bounds: tuple[float, float]
+) -> tuple[float, float, bool] | None:
+    lam_min, lam_max = bounds
+    nearest = min(lam_max, max(lam_min, 1.0))
+    lams = sorted({*np.linspace(lam_min, lam_max, 121).tolist(), nearest})
+    distances = [probe.distance(lam) for lam in lams]
+    roots = []
+    for index, (left, right) in enumerate(pairwise(lams)):
+        dist_left, dist_right = distances[index : index + 2]
+        if (dist_left >= 0) == (dist_right >= 0):
+            continue
+        positive, negative = (left, right) if dist_left >= 0 else (right, left)
+        for _ in range(32):
+            middle = (positive + negative) * 0.5
+            if probe.distance(middle) >= 0:
+                positive = middle
+            else:
+                negative = middle
+        roots.append((positive, probe.distance(positive)))
+    initial = distances[lams.index(nearest)]
+    if roots:
+        lam, distance = min(roots, key=lambda item: abs(item[0] - 1.0))
+        return lam, distance, True
+    feasible = [
+        (lam, distance) for lam, distance in zip(lams, distances, strict=True) if distance >= 0
+    ]
+    if not feasible:
+        return None
+    if initial >= 0:
+        return nearest, initial, initial <= 1e-6
+    lam, distance = min(feasible, key=lambda item: abs(item[0] - 1.0))
+    return lam, distance, distance <= 1e-6
 
 
-def _scale_entity_keyframes_on_ray(
-    entity: EntitySpec, cam_pos: np.ndarray, lam: float, floor_z: float
-) -> None:
-    if abs(lam - 1.0) < 1e-6:
-        return
+def _floor_feasible_range(
+    entity: EntitySpec, cam_pos: np.ndarray, floor_z: float
+) -> tuple[float, float] | None:
+    lower, upper = 0.65, 1.55
+    clearance = floor_z + 0.005
+    for pose in entity.keyframes:
+        vertical = pose.position[2] - cam_pos[2]
+        if abs(vertical) < 1e-12:
+            if cam_pos[2] < clearance:
+                return None
+        elif vertical > 0:
+            lower = max(lower, (clearance - cam_pos[2]) / vertical)
+        else:
+            upper = min(upper, (clearance - cam_pos[2]) / vertical)
+    return (lower, upper) if lower <= upper else None
+
+
+def _scale_entity_keyframes_on_ray(entity: EntitySpec, cam_pos: np.ndarray, lam: float) -> None:
     for kf in entity.keyframes:
         shifted = _ray_point(cam_pos, np.asarray(kf.position, dtype=float), lam)
         kf.position = (
             float(shifted[0]),
             float(shifted[1]),
-            max(floor_z + 0.005, float(shifted[2])),
+            float(shifted[2]),
         )
 
 
@@ -231,15 +262,24 @@ def _collect_candidate_pairs(ir: FactorizedSceneIR) -> list[tuple[str, str, bool
     return candidates
 
 
+def _contact_backend(backend: PhysicsBackendProtocol | None) -> PhysicsBackendProtocol:
+    if backend is not None:
+        return backend
+    from real2sim_layered.sim import build_backend_registry
+
+    return build_backend_registry().get("mujoco")
+
+
 def resolve_ray_consistent_contacts(
     ir: FactorizedSceneIR,
     depth: CameraDepthBundle | None,
+    *,
+    backend: PhysicsBackendProtocol | None = None,
 ) -> RayContactResolution:
-    """Disambiguate monocular depth strictly along pinhole rays via non-penetrating MuJoCo d >= 0."""
+    """Disambiguate coupled trajectories using protocol distance queries on calibrated rays."""
     if depth is None or len(ir.entities) < 2:
         return RayContactResolution(ir=ir)
-    probe_ir = _build_kinematic_probe_ir(ir)
-    if probe_ir is None:
+    if _build_kinematic_probe_ir(ir) is None:
         return RayContactResolution(ir=ir)
 
     revised = ir.model_copy(deep=True)
@@ -248,7 +288,7 @@ def resolve_ray_consistent_contacts(
         return RayContactResolution(ir=revised)
 
     entities_by_id = {entity.entity_id: entity for entity in revised.entities}
-    session = MuJoCoBackend().compile(probe_ir)
+    backend = _contact_backend(backend)
     cam_pos = np.asarray(depth.camera.position, dtype=float)
     resolved_pairs: list[str] = []
     residuals: list[str] = []
@@ -262,23 +302,63 @@ def resolve_ray_consistent_contacts(
         if (
             pa is None
             or pb is None
-            or not _has_newtonian_interaction_evidence(
-                ea, eb, floor_z=revised.floor_z_m, fps=revised.fps, explicitly_coupled=explicit
+            or not ea.keyframes
+            or not eb.keyframes
+            or (
+                not explicit
+                and not _has_newtonian_interaction_evidence(
+                    ea, eb, floor_z=revised.floor_z_m, fps=revised.fps, explicitly_coupled=explicit
+                )
             )
         ):
             continue
 
-        anchor_a = np.asarray(
-            sorted(ea.keyframes, key=lambda k: k.frame_idx)[0].position, dtype=float
+        frame = next(
+            (
+                constraint.active_from_frame
+                for constraint in revised.constraints
+                if {constraint.part_a, constraint.part_b} == {pa, pb}
+                and constraint.kind
+                in {
+                    MechanicsConstraintKind.BILATERAL_COUPLING,
+                    MechanicsConstraintKind.COHESIVE_INTERFACE,
+                }
+            ),
+            0,
         )
-        lam_star, d_star, tangent = _solve_on_ray_signed_distance(
-            session, pa, pb, cam_pos, anchor_a
+        pose = EntityPoseTrajectory.from_entity(ea).evaluate(float(frame))
+        assert pose is not None
+        anchor_a, rotation = pose
+        bounds = _floor_feasible_range(ea, cam_pos, revised.floor_z_m)
+        if bounds is None:
+            residuals.append(f"ray_contact_residual:{pa}<->{pb}:infeasible floor clearance")
+            continue
+        probe_ir = _build_kinematic_probe_ir(revised)
+        assert probe_ir is not None
+        probe = _RayProbe(
+            backend.compile(probe_ir),
+            DistanceQuery(
+                part_a=pa,
+                part_b=pb,
+                time_s=frame / revised.fps,
+                candidate_quat_a=tuple(rotation.as_quat(scalar_first=True)),
+            ),
+            cam_pos,
+            anchor_a,
         )
-        if abs(lam_star - 1.0) > 1e-4:
-            _scale_entity_keyframes_on_ray(ea, cam_pos, lam_star, revised.floor_z_m)
-            bid = body_name_id(session.model, pa)
-            if bid is not None and (mid := int(session.model.body_mocapid[bid])) >= 0:
-                session.data.mocap_pos[mid] = _ray_point(cam_pos, anchor_a, lam_star)
+        try:
+            solved = _solve_on_ray_signed_distance(probe, bounds)
+        except _UnsupportedProbe as exc:
+            residuals.append(f"ray_contact_residual:{pa}<->{pb}:unsupported:{exc}")
+            continue
+        if solved is None:
+            residuals.append(
+                f"ray_contact_residual:{pa}<->{pb}:no nonpenetrating floor-feasible lambda"
+            )
+            continue
+        lam_star, d_star, tangent = solved
+        if lam_star != 1.0:
+            _scale_entity_keyframes_on_ray(ea, cam_pos, lam_star)
             adjusted.add(ea_id)
         if tangent:
             resolved_pairs.append(f"{pa}<->{pb}:d={d_star * 1000.0:.2f}mm@lambda={lam_star:.3f}")

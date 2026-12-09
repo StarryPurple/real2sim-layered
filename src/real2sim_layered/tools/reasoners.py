@@ -7,7 +7,6 @@ from dataclasses import dataclass
 from real2sim_layered.schemas import (
     CameraDepthBundle,
     ConstitutiveKind,
-    ContinuumPartSpec,
     EntitySpec,
     FactorizedSceneIR,
     ForcingKind,
@@ -44,7 +43,11 @@ from real2sim_layered.tools.trackers import (
     AlphaConnectedComponentTracker,
     Sam2BidirectionalTracker,
 )
-from real2sim_layered.tools.vlm import OpenAICompatVlmClient
+from real2sim_layered.tools.vlm import (
+    OpenAICompatVlmClient,
+    _ground_keyframes_from_depth,
+    _normalize_ir_mechanics,
+)
 
 
 def _mechanical_parts(nodes: list[PartGeometryNode], *, elastic: bool = False) -> list[PartSpec]:
@@ -62,7 +65,6 @@ def _mechanical_parts(nodes: list[PartGeometryNode], *, elastic: bool = False) -
             rgba=node.mean_rgba,
             size_m=node.size_m,
             local_offset_m=node.local_offset_m,
-            continuum=ContinuumPartSpec(dim=3) if elastic else None,
         )
         for node in nodes
     ]
@@ -236,15 +238,17 @@ class HeuristicFactorizedReasoner:
         for entity in entities:
             entity.keyframes = _tracked_keyframes(entity, case, tracks, visible_frames, floor_z)
 
-        return FactorizedSceneIR(
+        ir = FactorizedSceneIR(
             case_token=token,
             num_frames=case.num_frames,
+            fps=case.fps,
             floor_z_m=floor_z,
             entities=entities,
             constraints=constraints,
             handover_windows=windows,
             reasoner_tag=self.capability.plugin_id,
         )
+        return _normalize_ir_mechanics(_ground_keyframes_from_depth(ir, depth))
 
     def refine(
         self,
@@ -271,18 +275,21 @@ class HeuristicFactorizedReasoner:
                     )
                     changes.append(f"round {round_idx}: enabled hollow_shell on {part.part_id}")
                 elif (
-                    diagnostics.scale_normalized_max_pen > 0.08
+                    diagnostics.flex_scale_normalized_max_pen > 0.2
                     and part.constitutive == ConstitutiveKind.ELASTIC_SOLID
-                    and part.continuum is not None
+                    and part.mechanical_domain is not None
                 ):
                     next_part = next_part.model_copy(
                         update={
-                            "continuum": part.continuum.model_copy(
-                                update={"young_modulus_pa": part.continuum.young_modulus_pa * 1.5}
+                            "mechanical_domain": part.mechanical_domain.model_copy(
+                                update={
+                                    "young_modulus_pa": part.mechanical_domain.young_modulus_pa
+                                    * 1.5
+                                }
                             )
                         }
                     )
-                    changes.append(f"round {round_idx}: stiffened continuum on {part.part_id}")
+                    changes.append(f"round {round_idx}: stiffened material on {part.part_id}")
                 updated_parts.append(next_part)
             updated_entities.append(entity.model_copy(update={"parts": updated_parts}))
         return ir.model_copy(update={"entities": updated_entities}), changes
