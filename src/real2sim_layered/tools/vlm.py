@@ -436,7 +436,7 @@ Required JSON schema (output ONLY valid JSON, no markdown, no explanation):
 }
 Rules:
 - Bright regions are the segmented target entities; dimmed regions show real contextual tabletop and human hands/arms. Use the dimmed hands to determine which entity is actively held/driven (`forcing="agent_grasp"`, `is_kinematic_carrier=true`) vs. which entity responds physically under gravity/contact (`forcing="autonomous"`, `is_kinematic_carrier=false`).
-- Keep JSON compact: emit at most 4 keyframes per entity (if positions_3d_by_instance is provided in Perception, mirror those metric coordinates directly).
+- Keep JSON compact (minimal whitespace, no extra keys): emit at most 2 keyframes per entity (start and end frame); dense metric 3D trajectories are grounded automatically from camera_depth downstream.
 - Distinguish active kinematic tools / hand-held drivers (e.g. knife, pressing rod, tongs/clip) with is_kinematic_carrier=true and forcing="agent_grasp", vs carried/physical targets with is_kinematic_carrier=false.
 - COUPLING RULE: Whenever a gripper/tongs/clip/tool clamps, holds, lifts, or carries another object together (e.g. tongs lifting a cup), set the gripper `is_kinematic_carrier=true, forcing="agent_grasp"` and the carried object `is_kinematic_carrier=false, topology="detachable_coupling", forcing="tool_mediated"`, AND emit a `bilateral_coupling` constraint with `part_a=<gripper_part_id>, part_b=<carried_part_id>, persistent=true` (or `release_frame` if released). Do NOT emit `bilateral_coupling` for cutting/slicing/pressing tools (e.g. knife cutting an apple or rod pressing a ball)—their target must remain `forcing="autonomous"` without welding.
 - For gravity/free-fall/dropping/toppling/bouncing/compression targets, set forcing="autonomous" and is_kinematic_carrier=false so L3 physics activates.
@@ -590,7 +590,7 @@ class OpenAICompatVlmClient:
         user_content: list[dict[str, Any]],
         *,
         case_token: str,
-        max_attempts: int = 2,
+        max_attempts: int = 3,
     ) -> FactorizedSceneIR:
         messages: list[dict[str, Any]] = [
             {"role": "system", "content": FACTORIZED_SYSTEM_PROMPT},
@@ -599,10 +599,11 @@ class OpenAICompatVlmClient:
         total_tokens = 0
         last_exc: Exception | None = None
         for attempt in range(max_attempts):
+            temp = self.config.temperature if attempt == 0 else max(self.config.temperature, 0.2)
             resp = self._get_client().chat.completions.create(
                 model=self.config.model,
                 messages=messages,
-                temperature=self.config.temperature,
+                temperature=temp,
                 max_tokens=self.config.max_tokens,
             )
             raw_text = str(resp.choices[0].message.content or "")
@@ -628,7 +629,7 @@ class OpenAICompatVlmClient:
                         "content": (
                             f"Your previous output failed JSON/FactorizedSceneIR validation: {exc}. "
                             "Output ONLY a single compact valid JSON object conforming to "
-                            "FactorizedSceneIR with at most 4 keyframes per entity and no prose."
+                            "FactorizedSceneIR with at most 2 keyframes per entity and no prose."
                         ),
                     }
                 )
