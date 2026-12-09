@@ -134,6 +134,7 @@ def _constraint_is_valid(constraint: Any, parts_by_id: Mapping[str, tuple[Any, P
     if constraint.kind in {
         MechanicsConstraintKind.BILATERAL_COUPLING,
         MechanicsConstraintKind.COHESIVE_INTERFACE,
+        MechanicsConstraintKind.PAIRWISE_CONTACT_EXCLUSION,
     }:
         return (
             part_a.constitutive == ConstitutiveKind.RIGID
@@ -173,6 +174,24 @@ def _normalize_ir_mechanics(ir: FactorizedSceneIR) -> FactorizedSceneIR:
         seen_ids.add(constraint.constraint_id)
         valid_constraints.append(constraint)
     revised.constraints = valid_constraints
+    rigid_entities = {
+        entity.entity_id
+        for entity in revised.entities
+        if all(part.constitutive == ConstitutiveKind.RIGID for part in entity.parts)
+    }
+    valid_cids = {c.constraint_id for c in valid_constraints}
+    valid_windows = []
+    for window in revised.handover_windows:
+        kept_ids = [eid for eid in window.entity_ids if eid in rigid_entities]
+        if not kept_ids:
+            continue
+        rel_cid = (
+            window.constraint_to_release if window.constraint_to_release in valid_cids else None
+        )
+        valid_windows.append(
+            window.model_copy(update={"entity_ids": kept_ids, "constraint_to_release": rel_cid})
+        )
+    revised.handover_windows = valid_windows
     return revised
 
 
