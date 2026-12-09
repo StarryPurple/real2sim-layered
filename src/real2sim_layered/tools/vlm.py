@@ -26,6 +26,7 @@ from real2sim_layered.schemas import (
     InterfaceKind,
     KeyframePose,
     MechanicsConstraintKind,
+    MechanicsConstraintSpec,
     MultiGranularityPartGraph,
     MvoikCase,
     PartGeometryNode,
@@ -116,11 +117,21 @@ def _normalize_part_spec(part: PartSpec, entity_id: str, all_entity_ids: list[st
     if part.interface == InterfaceKind.HOLLOW_CAVITY:
         if part.constitutive != ConstitutiveKind.RIGID:
             updates["constitutive"] = ConstitutiveKind.RIGID
+        half_extents = (
+            max(0.02, float(part.size_m[0]) * 0.5),
+            max(0.02, float(part.size_m[1]) * 0.5),
+            max(0.02, float(part.size_m[2]) * 0.5),
+        )
+        wall = max(0.004, min(half_extents) * 0.14)
         if part.hollow_shell is None:
             updates["hollow_shell"] = _default_hollow_shell(part, entity_id, all_entity_ids)
-        elif part.hollow_shell.container_part_id != part.part_id:
+        else:
             updates["hollow_shell"] = part.hollow_shell.model_copy(
-                update={"container_part_id": part.part_id}
+                update={
+                    "container_part_id": part.part_id,
+                    "outer_half_extents_m": half_extents,
+                    "wall_thickness_m": wall,
+                }
             )
     elif part.constitutive in {ConstitutiveKind.ELASTIC_SOLID, ConstitutiveKind.FLEXIBLE_1D_2D}:
         updates["continuum"] = _scaled_continuum(part, part.continuum)
@@ -184,6 +195,34 @@ def _normalize_ir_mechanics(ir: FactorizedSceneIR) -> FactorizedSceneIR:
         seen_ids.add(constraint.constraint_id)
         valid_constraints.append(constraint)
     revised.constraints = valid_constraints
+    # Keep welded targets dynamic and pair bilateral welds with contact exclusion during grasp.
+    existing_exclusions = {
+        frozenset((c.part_a, c.part_b))
+        for c in valid_constraints
+        if c.kind == MechanicsConstraintKind.PAIRWISE_CONTACT_EXCLUSION
+    }
+    extra_exclusions: list[MechanicsConstraintSpec] = []
+    for constraint in valid_constraints:
+        if constraint.kind == MechanicsConstraintKind.BILATERAL_COUPLING:
+            ent_a, _ = parts_by_id[constraint.part_a]
+            ent_b, _ = parts_by_id[constraint.part_b]
+            if ent_a.is_kinematic_carrier and ent_b.is_kinematic_carrier:
+                ent_b.is_kinematic_carrier = False
+            pair_key = frozenset((constraint.part_a, constraint.part_b))
+            if pair_key not in existing_exclusions:
+                existing_exclusions.add(pair_key)
+                extra_exclusions.append(
+                    MechanicsConstraintSpec(
+                        constraint_id=f"{constraint.constraint_id}_no_collide",
+                        kind=MechanicsConstraintKind.PAIRWISE_CONTACT_EXCLUSION,
+                        part_a=constraint.part_a,
+                        part_b=constraint.part_b,
+                        persistent=constraint.persistent,
+                        active_from_frame=constraint.active_from_frame,
+                        release_frame=constraint.release_frame,
+                    )
+                )
+    revised.constraints.extend(extra_exclusions)
     rigid_entities = {
         entity.entity_id
         for entity in revised.entities
@@ -420,9 +459,10 @@ Required JSON schema (output ONLY valid JSON, no markdown, no explanation):
 Rules:
 - Bright regions are the segmented target entities; dimmed regions show real contextual tabletop and human hands/arms. Use the dimmed hands to determine which entity is actively held/driven (`forcing="agent_grasp"`, `is_kinematic_carrier=true`) vs. which entity responds physically under gravity/contact (`forcing="autonomous"`, `is_kinematic_carrier=false`).
 - Keep JSON compact: emit at most 4 keyframes per entity (if positions_3d_by_instance is provided in Perception, mirror those metric coordinates directly).
-- Distinguish active kinematic tools / hand-held drivers (e.g. knife, pressing rod, lifted cup, clip) with is_kinematic_carrier=true and forcing="agent_grasp" or "tool_mediated", vs physical targets (e.g. falling block, squished ball, uncovered ball, cut apple) with is_kinematic_carrier=false and forcing="autonomous".
+- Distinguish active kinematic tools / hand-held drivers (e.g. knife, pressing rod, tongs/clip) with is_kinematic_carrier=true and forcing="agent_grasp", vs carried/physical targets with is_kinematic_carrier=false.
+- COUPLING RULE: Whenever a gripper/tongs/clip/tool clamps, holds, lifts, or carries another object together (e.g. tongs lifting a cup), set the gripper `is_kinematic_carrier=true, forcing="agent_grasp"` and the carried object `is_kinematic_carrier=false, topology="detachable_coupling", forcing="tool_mediated"`, AND emit a `bilateral_coupling` constraint with `part_a=<gripper_part_id>, part_b=<carried_part_id>, persistent=true` (or `release_frame` if released).
 - For gravity/free-fall/dropping/toppling/bouncing/compression targets, set forcing="autonomous" and is_kinematic_carrier=false so L3 physics activates.
-- CRITICAL OOD RULE: If the scene involves ANY syringe, dropper, liquid puddle, pouring, drawing/ejecting fluid (cola/water), splashing, smoke, or combustion/flame, set part constitutive="fluid_or_multiphysics" so the engine routes to L0_OOD.
+- CRITICAL OOD RULE: If ANY entity or scene interaction involves a syringe, pipette, dropper, liquid puddle, pouring, drawing/ejecting fluid (cola/water), splashing, smoke, or combustion/flame, you MUST set that part's `constitutive="fluid_or_multiphysics"` (EVEN IF the syringe barrel is plastic!) so the engine routes to L0_OOD.
 - For hollow container containment (cups/lids covering objects), set constitutive="rigid", interface="hollow_cavity", and include hollow_shell={"container_part_id": "...", "occupant_entity_id": "...", "open_face": "-z"}.
 - For cutting/splitting into 2 halves, emit 2 entities with topology="fission_split", split_parent_id="parent", and a cohesive_interface constraint with release_frame (keep rigid parts so cohesive_interface compiles cleanly).
 - For elastic squeezing/compression (soft sponge/wire ball), set constitutive="elastic_solid", stiffness_tier="soft" (continuum grid spacing is scaled automatically from part size_m).

@@ -179,3 +179,98 @@ def test_normalize_part_scales_continuum_spacing_and_depth_ray_snap() -> None:
     assert abs(np.rad2deg(est_pitch) - 20.0) < 1.5
     world = _camera_to_world_points(pts, z_ref=1.0, z_floor=-0.5, pitch_rad=est_pitch)
     assert float(world[~fg, 2].std()) < 0.015
+
+
+def test_mask_bbox_backprojection_contact_closure_and_bilateral_weld() -> None:
+    import numpy as np
+
+    from real2sim_layered.agent.orchestrator import SceneExecutionResult
+    from real2sim_layered.cli import _committed_render_ir
+    from real2sim_layered.schemas import (
+        ActivationMode,
+        EntitySpec,
+        FactorizedSceneIR,
+        KeyframePose,
+        MechanicsConstraintKind,
+        MechanicsConstraintSpec,
+        PartSpec,
+        PreflightOutcome,
+        PreflightReport,
+    )
+    from real2sim_layered.tools.depth_moge import (
+        MoGe2DepthEstimator,
+        _mask_bbox_3d,
+        _WorldCalibration,
+    )
+    from real2sim_layered.tools.vlm import _normalize_ir_mechanics
+
+    calib = _WorldCalibration(
+        z_ref=1.0,
+        z_floor=-0.2,
+        depth_lo=0.8,
+        depth_hi=1.2,
+        pitch_rad=0.0,
+        cam_pos=(0.0, -1.0, 0.2),
+        fov_y_deg=45.0,
+    )
+    mask = np.zeros((100, 100), dtype=bool)
+    mask[30:70, 40:60] = True
+    res = _mask_bbox_3d(mask, z_cam=1.0, fov_y_deg=45.0, calib=calib, pc_y_span=0.04)
+    assert res is not None
+    center, (w_m, d_m, h_m) = res
+    assert abs(center[0]) < 1e-4
+    # Full 3D thickness must never choke image-plane width/height.
+    assert d_m >= max(w_m, h_m) - 1e-6
+    assert h_m > w_m * 1.8
+
+    # Residual 20mm vertical gap between touching tongs and cup closes to zero.
+    shift = MoGe2DepthEstimator._close_residual_aabb_gap(
+        (0.0, 0.0, 0.05), (0.06, 0.06, 0.08), (0.0, 0.0, 0.15), (0.06, 0.04, 0.08)
+    )
+    assert shift[2] < -0.02
+
+    # Bilateral coupling keeps carried target dynamic and adds contact exclusion during grasp.
+    ir = FactorizedSceneIR(
+        case_token="clip_0029",
+        num_frames=20,
+        entities=[
+            EntitySpec(
+                entity_id="tongs",
+                label="tongs",
+                is_kinematic_carrier=True,
+                parts=[PartSpec(part_id="tongs", label="tongs")],
+                keyframes=[KeyframePose(frame_idx=0, position=(0.0, 0.0, 0.14))],
+            ),
+            EntitySpec(
+                entity_id="cup",
+                label="cup",
+                is_kinematic_carrier=True,
+                parts=[PartSpec(part_id="cup", label="cup")],
+                keyframes=[KeyframePose(frame_idx=0, position=(0.0, 0.0, 0.06))],
+            ),
+        ],
+        constraints=[
+            MechanicsConstraintSpec(
+                constraint_id="grasp",
+                kind=MechanicsConstraintKind.BILATERAL_COUPLING,
+                part_a="tongs",
+                part_b="cup",
+                persistent=True,
+            )
+        ],
+    )
+    norm = _normalize_ir_mechanics(ir)
+    assert norm.entities[1].is_kinematic_carrier is False
+    assert any(
+        c.kind == MechanicsConstraintKind.PAIRWISE_CONTACT_EXCLUSION for c in norm.constraints
+    )
+    exec_res = SceneExecutionResult(
+        ir=norm,
+        committed_modes={"tongs": ActivationMode.L1_DRIVEN, "cup": ActivationMode.L1_DRIVEN},
+        preflight=PreflightReport(outcome=PreflightOutcome.PASS),
+        backend_id="mujoco",
+    )
+    render_ir = _committed_render_ir(exec_res)
+    assert render_ir is not None
+    assert render_ir.entities[0].is_kinematic_carrier is True
+    assert render_ir.entities[1].is_kinematic_carrier is False

@@ -39,6 +39,7 @@ from real2sim_layered.schemas import (
     FactorizedReasonerProtocol,
     FactorizedSceneIR,
     HandoverState,
+    MechanicsConstraintKind,
     MvoikCase,
     PhysicalRegime,
     PipelineProfile,
@@ -389,17 +390,42 @@ def _canonical_cameras(case: MvoikCase, stages: CaseStageArtifacts) -> list[Came
 
 
 def _committed_render_ir(result: SceneExecutionResult) -> FactorizedSceneIR | None:
-    """Build the executable rendering IR honoring committed L0/L1/L3 modes."""
+    """Build the executable rendering IR honoring committed L0/L1/L3 modes and bilateral welds."""
+    part_owner = {part_id: ent.entity_id for part_id, (ent, _) in result.ir.part_map().items()}
+    kept_ids = {
+        entity.entity_id
+        for entity in result.ir.entities
+        if result.committed_modes.get(entity.entity_id) != ActivationMode.L0_OOD
+    }
+    welded_targets = {
+        part_owner[c.part_b]
+        for c in result.ir.constraints
+        if c.kind
+        in {
+            MechanicsConstraintKind.BILATERAL_COUPLING,
+            MechanicsConstraintKind.COHESIVE_INTERFACE,
+        }
+        and c.part_a in part_owner
+        and c.part_b in part_owner
+        and part_owner[c.part_a] in kept_ids
+        and part_owner[c.part_b] in kept_ids
+    }
     kept = []
     for entity in result.ir.entities:
         mode = result.committed_modes.get(entity.entity_id)
         if mode == ActivationMode.L0_OOD:
             continue
-        kinematic = entity.is_kinematic_carrier or mode in {
-            ActivationMode.L1_DRIVEN,
-            ActivationMode.L0_LOW_GAIN,
-            ActivationMode.L0_INFEASIBLE,
-        }
+        # Preserve dynamic freejoint on welded targets so MuJoCo compiles a real bilateral weld.
+        is_welded_child = (not entity.is_kinematic_carrier) and (entity.entity_id in welded_targets)
+        kinematic = entity.is_kinematic_carrier or (
+            not is_welded_child
+            and mode
+            in {
+                ActivationMode.L1_DRIVEN,
+                ActivationMode.L0_LOW_GAIN,
+                ActivationMode.L0_INFEASIBLE,
+            }
+        )
         kept.append(entity.model_copy(update={"is_kinematic_carrier": kinematic}, deep=True))
     if not kept:
         return None

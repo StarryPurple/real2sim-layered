@@ -146,6 +146,45 @@ class _WorldCalibration:
     depth_hi: float
     pitch_rad: float
     cam_pos: Vec3
+    fov_y_deg: float
+
+
+def _mask_bbox_3d(
+    mask: np.ndarray,
+    z_cam: float,
+    fov_y_deg: float,
+    calib: _WorldCalibration,
+    pc_y_span: float,
+) -> tuple[Vec3, Vec3] | None:
+    """Back-project un-eroded 2D mask bbox to exact 3D center and full-depth metric extents."""
+    ys, xs = np.nonzero(mask)
+    if ys.size < 10 or not math.isfinite(z_cam) or z_cam <= 1e-3:
+        return None
+    height, width = mask.shape
+    fy_px = height / max(1e-6, 2.0 * math.tan(math.radians(fov_y_deg) * 0.5))
+    x0, x1 = float(xs.min()), float(xs.max() + 1)
+    y0, y1 = float(ys.min()), float(ys.max() + 1)
+    cx_cam = ((x0 + x1) * 0.5 - width * 0.5) * z_cam / fy_px
+    cy_cam = ((y0 + y1) * 0.5 - height * 0.5) * z_cam / fy_px
+    w_m = float(np.clip((x1 - x0) * z_cam / fy_px, 0.02, 0.55))
+    h_m = float(np.clip((y1 - y0) * z_cam / fy_px, 0.02, 0.55))
+    # Single-view depth sees only the front face; grant full 3D thickness so mesh scaling matches (w, h).
+    d_m = float(np.clip(max(pc_y_span * 1.8, max(w_m, h_m)), 0.025, 0.55))
+    pt_cam = np.array([[[cx_cam, cy_cam, z_cam]]], dtype=np.float32)
+    pt_w = _camera_to_world_points(pt_cam, calib.z_ref, calib.z_floor, calib.pitch_rad)[0, 0]
+    center: Vec3 = (float(pt_w[0]), float(pt_w[1]), max(0.012, float(pt_w[2])))
+    return center, (w_m, d_m, h_m)
+
+
+def _boxes_overlap_2d_x(mask_a: np.ndarray, mask_b: np.ndarray) -> bool:
+    _, xa = np.nonzero(mask_a)
+    _, xb = np.nonzero(mask_b)
+    if xa.size == 0 or xb.size == 0:
+        return False
+    a0, a1 = int(xa.min()), int(xa.max()) + 1
+    b0, b1 = int(xb.min()), int(xb.max()) + 1
+    overlap = max(0, min(a1, b1) - max(a0, b0))
+    return overlap >= 0.25 * min(a1 - a0, b1 - b0)
 
 
 @dataclass
@@ -247,6 +286,7 @@ class MoGe2DepthEstimator:
         raw_valids: dict[int, np.ndarray],
         raw_fgs: dict[int, np.ndarray],
         has_real_bg: bool,
+        fov_y_deg: float,
     ) -> _WorldCalibration:
         """Anchor cross-frame depth, normalize tabletop scale uniformly, and estimate pitch."""
         anchor = next(
@@ -260,24 +300,25 @@ class MoGe2DepthEstimator:
             None,
         )
         if anchor is None:
-            return _WorldCalibration(0.85, -0.10, 0.5, 1.2, 0.0, (0.0, -0.85, 0.10))
+            return _WorldCalibration(0.85, -0.10, 0.5, 1.2, 0.0, (0.0, -0.85, 0.10), fov_y_deg)
         idx0, m0 = anchor
         z_ref_0 = self._anchor_and_scale_points(indices, idx0, m0, raw_points, raw_valids, raw_fgs)
         pitch_rad = _estimate_table_pitch_rad(
             raw_points[idx0], raw_valids[idx0], raw_fgs[idx0], has_real_bg
         )
         cos_p, sin_p = math.cos(pitch_rad), math.sin(pitch_rad)
-        all_z_cam: list[np.ndarray] = []
-        all_world_z: list[np.ndarray] = []
-        for idx in indices:
-            m = raw_fgs[idx] & raw_valids[idx] & np.isfinite(raw_points[idx]).all(axis=-1)
-            if m.any():
-                pts_m = raw_points[idx][m]
-                all_z_cam.append(pts_m[:, 2])
-                all_world_z.append(-pts_m[:, 1] * cos_p - pts_m[:, 2] * sin_p)
+        all_z_cam = [
+            raw_points[idx][m, 2]
+            for idx in indices
+            if (
+                m := raw_fgs[idx] & raw_valids[idx] & np.isfinite(raw_points[idx]).all(axis=-1)
+            ).any()
+        ]
         z_cat = np.concatenate(all_z_cam)
-        wz_cat = np.concatenate(all_world_z)
-        z_floor = float(np.percentile(wz_cat, 2.5))
+        # Anchor floor strictly to frame-0 foreground bottom so resting objects never start mid-air.
+        pts0 = raw_points[idx0][m0]
+        wz0 = -pts0[:, 1] * cos_p - pts0[:, 2] * sin_p
+        z_floor = float(np.percentile(wz0, 1.5))
         return _WorldCalibration(
             z_ref=z_ref_0,
             z_floor=z_floor,
@@ -285,6 +326,7 @@ class MoGe2DepthEstimator:
             depth_hi=float(np.percentile(z_cat, 95.0)),
             pitch_rad=pitch_rad,
             cam_pos=(0.0, -z_ref_0 * cos_p, float(-z_floor)),
+            fov_y_deg=fov_y_deg,
         )
 
     def _load_instance_mask(
@@ -302,6 +344,21 @@ class MoGe2DepthEstimator:
                 > 0
             )
         return m_arr
+
+    @staticmethod
+    def _stabilize_optical_depth(
+        pos: Vec3, last_good_y: float | None, ratio: float, cam_pos: Vec3
+    ) -> tuple[Vec3, float]:
+        if last_good_y is None:
+            return pos, pos[1]
+        if ratio < 0.45:
+            slid, _ = _ray_slide_to_y(pos, cam_pos, last_good_y)
+            return (slid[0], slid[1], max(0.012, slid[2])), last_good_y
+        if abs(pos[1] - last_good_y) > 0.055:
+            clamped_y = last_good_y + float(np.clip(pos[1] - last_good_y, -0.055, 0.055))
+            slid, _ = _ray_slide_to_y(pos, cam_pos, clamped_y)
+            return (slid[0], slid[1], max(0.012, slid[2])), slid[1]
+        return pos, pos[1]
 
     def _extract_instance_3d(
         self,
@@ -323,26 +380,38 @@ class MoGe2DepthEstimator:
         }
         traj: list[tuple[int, Vec3]] = []
         best_pts = np.zeros((0, 3), dtype=np.float32)
+        best_extents: Vec3 | None = None
         last_good_y: float | None = None
         for idx in indices:
+            pts_cam = raw_points[idx]
             pts_world = _camera_to_world_points(
-                raw_points[idx], calib.z_ref, calib.z_floor, calib.pitch_rad
+                pts_cam, calib.z_ref, calib.z_floor, calib.pitch_rad
             )
             m_arr = self._load_instance_mask(
                 mask_map.get(idx), (pts_world.shape[0], pts_world.shape[1]), raw_fgs[idx]
             )
             inst_pts = _extract_masked_points(pts_world, raw_valids[idx], m_arr)
-            if len(inst_pts) >= 5:
+            if len(inst_pts) < 5:
+                continue
+            z_cam_pts = pts_cam[m_arr & raw_valids[idx] & np.isfinite(pts_cam).all(axis=-1), 2]
+            z_cam_med = float(np.median(z_cam_pts)) if z_cam_pts.size >= 5 else calib.z_ref
+            pc_y_span = float(
+                np.percentile(inst_pts[:, 1], 95.0) - np.percentile(inst_pts[:, 1], 5.0)
+            )
+            bbox_3d = _mask_bbox_3d(m_arr, z_cam_med, calib.fov_y_deg, calib, pc_y_span)
+            if bbox_3d is not None:
+                pos, extents = bbox_3d
+            else:
                 med = np.median(inst_pts, axis=0)
                 pos = (float(med[0]), float(med[1]), max(0.015, float(med[2])))
-                if ratio_by_frame.get(idx, 1.0) < 0.45 and last_good_y is not None:
-                    pos, _ = _ray_slide_to_y(pos, calib.cam_pos, last_good_y)
-                    pos = (pos[0], pos[1], max(0.015, pos[2]))
-                else:
-                    last_good_y = pos[1]
-                traj.append((idx, pos))
-                if idx == best_frame or len(inst_pts) > len(best_pts):
-                    best_pts = inst_pts
+                extents = _robust_extents(inst_pts)
+            pos, last_good_y = self._stabilize_optical_depth(
+                pos, last_good_y, ratio_by_frame.get(idx, 1.0), calib.cam_pos
+            )
+            traj.append((idx, pos))
+            if idx == best_frame or len(inst_pts) > len(best_pts):
+                best_pts = inst_pts
+                best_extents = extents
         pc_path: Path | None = None
         if self.pointcloud_out_dir is not None and len(best_pts) >= 16:
             self.pointcloud_out_dir.mkdir(parents=True, exist_ok=True)
@@ -351,7 +420,123 @@ class MoGe2DepthEstimator:
                 centered = centered[:: max(1, len(centered) // 2048)][:2048]
             pc_path = self.pointcloud_out_dir / f"{eid}_pc.npy"
             np.save(pc_path, centered.astype(np.float32))
-        return _smooth_trajectory(traj), _robust_extents(best_pts), pc_path
+        return _smooth_trajectory(traj), best_extents or _robust_extents(best_pts), pc_path
+
+    def _is_comoving_pair(
+        self,
+        eid_a: str,
+        eid_b: str,
+        indices: list[int],
+        tracks: InstanceTrackBundle,
+        shape: tuple[int, int],
+    ) -> bool:
+        c_a = tracks.centroids_px_by_instance.get(eid_a, [])
+        c_b = tracks.centroids_px_by_instance.get(eid_b, [])
+        m_a_map = tracks.mask_paths_by_instance.get(eid_a, {})
+        m_b_map = tracks.mask_paths_by_instance.get(eid_b, {})
+        offsets: list[tuple[float, float]] = []
+        touch_hits = 0
+        both_vis = 0
+        for k, fidx in enumerate(indices):
+            if k >= len(c_a) or k >= len(c_b):
+                continue
+            pa, pb = m_a_map.get(fidx), m_b_map.get(fidx)
+            if pa is None or pb is None or not pa.is_file() or not pb.is_file():
+                continue
+            ma = self._load_instance_mask(pa, shape, np.zeros(shape, dtype=bool))
+            mb = self._load_instance_mask(pb, shape, np.zeros(shape, dtype=bool))
+            if int(ma.sum()) < 25 or int(mb.sum()) < 25:
+                continue
+            both_vis += 1
+            offsets.append((c_b[k][0] - c_a[k][0], c_b[k][1] - c_a[k][1]))
+            if (np.asarray(binary_dilation(ma, iterations=7), dtype=bool) & mb).any():
+                touch_hits += 1
+        if both_vis < 3 or touch_hits / both_vis < 0.70:
+            return False
+        arr = np.asarray(offsets, dtype=float)
+        return float(np.linalg.norm(np.std(arr, axis=0))) < 0.04 * max(shape)
+
+    @staticmethod
+    def _close_residual_aabb_gap(
+        pos_a: Vec3, size_a: Vec3, pos_b: Vec3, size_b: Vec3
+    ) -> tuple[float, float, float]:
+        shift = [0.0, 0.0, 0.0]
+        for axis in (0, 2):
+            diff = float(pos_b[axis]) - float(pos_a[axis])
+            half_sum = 0.5 * (float(size_a[axis]) + float(size_b[axis]))
+            gap = abs(diff) - half_sum
+            if 0.0 < gap <= 0.032:
+                sign = 1.0 if diff >= 0.0 else -1.0
+                shift[axis] = -sign * (gap + 0.002)
+        return (shift[0], shift[1], shift[2])
+
+    @staticmethod
+    def _lock_comoving_trajectory(
+        anchor_traj: list[tuple[int, Vec3]], other_traj: list[tuple[int, Vec3]]
+    ) -> list[tuple[int, Vec3]]:
+        a_by_f = dict(anchor_traj)
+        ref_a = anchor_traj[0][1]
+        ref_b = other_traj[0][1]
+        rel0 = (ref_b[0] - ref_a[0], ref_b[1] - ref_a[1], ref_b[2] - ref_a[2])
+        locked: list[tuple[int, Vec3]] = []
+        for fidx, pb in other_traj:
+            pa = a_by_f.get(fidx)
+            if pa is None:
+                locked.append((fidx, pb))
+                continue
+            target_p = (pa[0] + rel0[0], pa[1] + rel0[1], max(0.012, pa[2] + rel0[2]))
+            locked.append(
+                (
+                    fidx,
+                    (
+                        0.9 * target_p[0] + 0.1 * pb[0],
+                        0.9 * target_p[1] + 0.1 * pb[1],
+                        max(0.012, 0.9 * target_p[2] + 0.1 * pb[2]),
+                    ),
+                )
+            )
+        return locked
+
+    def _align_touching_pair(
+        self,
+        anchor: str,
+        other: str,
+        masks0: dict[str, np.ndarray],
+        positions_by_inst: dict[str, list[tuple[int, Vec3]]],
+        sizes_by_inst: dict[str, Vec3],
+        cam_pos: Vec3,
+    ) -> None:
+        pos_a, size_a = positions_by_inst[anchor][0][1], sizes_by_inst[anchor]
+        pos_b, size_b = positions_by_inst[other][0][1], sizes_by_inst[other]
+        same_plane = _boxes_overlap_2d_x(masks0[anchor], masks0[other])
+        contact_dist = 0.0 if same_plane else 0.5 * (float(size_a[1]) + float(size_b[1]))
+        depth_diff = float(pos_b[1]) - float(pos_a[1])
+        delta = [0.0, 0.0, 0.0]
+        if abs(depth_diff) > contact_dist + 0.008:
+            sign = 1.0 if depth_diff >= 0.0 else -1.0
+            target_y = (
+                float(pos_a[1])
+                if same_plane
+                else float(pos_a[1]) + sign * max(0.005, contact_dist - 0.002)
+            )
+            new_pos_b, lam = _ray_slide_to_y(pos_b, cam_pos, target_y)
+            delta = [new_pos_b[k] - pos_b[k] for k in range(3)]
+            pos_b = new_pos_b
+            size_b = (
+                float(np.clip(size_b[0] * lam, 0.02, 0.55)),
+                float(np.clip(size_b[1] * lam, 0.02, 0.55)),
+                float(np.clip(size_b[2] * lam, 0.02, 0.55)),
+            )
+            sizes_by_inst[other] = size_b
+        close_d = self._close_residual_aabb_gap(pos_a, size_a, pos_b, size_b)
+        total_d = (delta[0] + close_d[0], delta[1] + close_d[1], delta[2] + close_d[2])
+        positions_by_inst[other] = [
+            (
+                fidx,
+                (p[0] + total_d[0], p[1] + total_d[1], max(0.012, p[2] + total_d[2])),
+            )
+            for fidx, p in positions_by_inst[other]
+        ]
 
     def _snap_touching_instances_along_rays(
         self,
@@ -362,7 +547,7 @@ class MoGe2DepthEstimator:
         sizes_by_inst: dict[str, Vec3],
         cam_pos: Vec3,
     ) -> None:
-        """Align 2D-touching instances along their camera rays to eliminate depth tearing."""
+        """Align 2D-touching instances in depth/contact and lock co-moving coupled pairs."""
         eids = [eid for eid in tracks.instance_ids if eid in positions_by_inst]
         if len(eids) < 2:
             return
@@ -375,49 +560,23 @@ class MoGe2DepthEstimator:
             if mpath is None or not mpath.is_file():
                 continue
             m = self._load_instance_mask(mpath, shape, np.zeros(shape, dtype=bool))
-            area = int(m.sum())
-            if area >= 25:
+            if (area := int(m.sum())) >= 25:
                 masks0[eid] = m
                 areas0[eid] = area
         ordered = sorted(masks0, key=lambda eid: areas0[eid], reverse=True)
         snapped: set[str] = set()
         for i, anchor in enumerate(ordered):
             dilated_a = np.asarray(binary_dilation(masks0[anchor], iterations=7), dtype=bool)
-            pos_a = positions_by_inst[anchor][0][1]
-            size_a = sizes_by_inst[anchor]
             for other in ordered[i + 1 :]:
                 if other in snapped or not (dilated_a & masks0[other]).any():
                     continue
-                pos_b = positions_by_inst[other][0][1]
-                size_b = sizes_by_inst[other]
-                contact_dist = 0.5 * (float(size_a[1]) + float(size_b[1]))
-                depth_diff = float(pos_b[1]) - float(pos_a[1])
-                if abs(depth_diff) <= contact_dist + 0.015:
-                    continue
-                sign = 1.0 if depth_diff >= 0.0 else -1.0
-                target_y = float(pos_a[1]) + sign * max(0.005, contact_dist - 0.002)
-                new_pos_b, lam = _ray_slide_to_y(pos_b, cam_pos, target_y)
-                delta = (
-                    new_pos_b[0] - pos_b[0],
-                    new_pos_b[1] - pos_b[1],
-                    new_pos_b[2] - pos_b[2],
+                self._align_touching_pair(
+                    anchor, other, masks0, positions_by_inst, sizes_by_inst, cam_pos
                 )
-                positions_by_inst[other] = [
-                    (
-                        fidx,
-                        (
-                            p[0] + delta[0],
-                            p[1] + delta[1],
-                            max(0.015, p[2] + delta[2]),
-                        ),
+                if self._is_comoving_pair(anchor, other, indices, tracks, shape):
+                    positions_by_inst[other] = self._lock_comoving_trajectory(
+                        positions_by_inst[anchor], positions_by_inst[other]
                     )
-                    for fidx, p in positions_by_inst[other]
-                ]
-                sizes_by_inst[other] = (
-                    float(np.clip(size_b[0] * lam, 0.025, 0.55)),
-                    float(np.clip(size_b[1] * lam, 0.025, 0.55)),
-                    float(np.clip(size_b[2] * lam, 0.025, 0.55)),
-                )
                 snapped.add(other)
 
     def estimate(
@@ -451,7 +610,10 @@ class MoGe2DepthEstimator:
             fovs.append(fov_y)
             has_real_bg = has_real_bg or frame_real_bg
 
-        calib = self._calibrate_world_frame(indices, raw_points, raw_valids, raw_fgs, has_real_bg)
+        fov_med = float(np.median(fovs))
+        calib = self._calibrate_world_frame(
+            indices, raw_points, raw_valids, raw_fgs, has_real_bg, fov_med
+        )
         cam_target = (0.0, 0.0, calib.cam_pos[2] - calib.z_ref * math.sin(calib.pitch_rad))
         width = min(640, case.width)
         height = max(32, round(case.height * (width / max(1, case.width))))
@@ -460,7 +622,7 @@ class MoGe2DepthEstimator:
             position=calib.cam_pos,
             target=cam_target,
             up=(0.0, 0.0, 1.0),
-            fov_deg=float(np.median(fovs)),
+            fov_deg=fov_med,
             width=width,
             height=height,
         )
