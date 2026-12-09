@@ -94,7 +94,7 @@ def _handover_bodies(
 def _rollout_issue(data: MjData, ids: list[int], warnings: Mapping[str, int]) -> str | None:
     if _UNSTABLE_WARNINGS.intersection(warnings):
         return "MuJoCo reported an unstable step"
-    if not (np.all(np.isfinite(data.qpos)) and np.all(np.isfinite(data.qvel))):
+    if not all(np.all(np.isfinite(values)) for values in (data.qpos, data.qvel, data.qacc)):
         return "Non-finite state"
     escaped = _bodies_within_bounds(data, ids)
     return None if escaped is None else f"Body {escaped} exited scene bounds"
@@ -130,6 +130,91 @@ def _scene_scale(model: MjModel) -> float:
     return max(1e-6, float(np.median(diameters))) if diameters else 1.0
 
 
+def _contact_owner(model: MjModel, contact: Any, side: int) -> str:
+    flex = int(contact.flex[side])
+    geom = int(contact.geom[side])
+    if flex >= 0:
+        return str(_mj.mj_id2name(model, _mj.mjtObj.mjOBJ_FLEX, flex))
+    if geom >= 0:
+        body = int(model.geom_bodyid[geom])
+        return str(model.body(body).name) if body else "__floor"
+    return "__unknown"
+
+
+def capture_mujoco_diagnostics(
+    model: MjModel, data: MjData, owners: Mapping[str, tuple[str, float]] | None = None
+) -> PhysicsDiagnostics:
+    """Read one evaluated contact state, separating rigid and deformable penetration."""
+    scale = _scene_scale(model)
+    identities = owners or {}
+    dynamic = [body for body in range(1, model.nbody) if model.body_dofnum[body] > 0]
+    warnings = read_warning_counts(data)
+    summary = PhysicsDiagnostics(
+        backend_id="mujoco",
+        num_steps=1,
+        stable=_rollout_issue(data, dynamic, warnings) is None,
+        warning_flags=warnings,
+        interval_start_s=float(data.time),
+        interval_end_s=float(data.time),
+        per_entity_max_pen={entity: 0.0 for entity, _ in identities.values()},
+    )
+    for contact in data.contact[: data.ncon]:
+        penetration = max(0.0, -float(contact.dist))
+        is_flex = bool(np.any(contact.geom < 0) or np.any(contact.flex >= 0))
+        field = "flex_scale_normalized_max_pen" if is_flex else "scale_normalized_max_pen"
+        setattr(summary, field, max(getattr(summary, field), penetration / scale))
+        names = [_contact_owner(model, contact, side) for side in (0, 1)]
+        if penetration > summary.raw_max_penetration_m:
+            summary.raw_max_penetration_m = penetration
+            summary.worst_contact_pair = "|".join(names)
+        for name in names:
+            if name == "__floor":
+                continue
+            entity, entity_scale = identities.get(name, (name, scale))
+            summary.per_entity_max_pen[entity] = max(
+                summary.per_entity_max_pen.get(entity, 0.0), penetration / max(entity_scale, 1e-6)
+            )
+    touching = _contact_metrics(model, data, set())[2]
+    summary.floating_ratio = float(_is_floating_step(model, data, dynamic, touching))
+    return summary
+
+
+def summarize_diagnostics(
+    samples: Iterable[PhysicsDiagnostics], start_s: float, end_s: float
+) -> PhysicsDiagnostics:
+    """Aggregate recorded samples without evaluating or advancing the simulator."""
+    records = list(samples)
+    if not records:
+        raise ValueError("No recorded diagnostics in requested interval")
+    result = PhysicsDiagnostics(
+        backend_id=records[0].backend_id,
+        num_steps=len(records),
+        stable=all(sample.stable for sample in records),
+        interval_start_s=start_s,
+        interval_end_s=end_s,
+    )
+    warnings: Counter[str] = Counter()
+    for sample in records:
+        warnings |= Counter(sample.warning_flags)
+        if sample.raw_max_penetration_m > result.raw_max_penetration_m:
+            result.raw_max_penetration_m = sample.raw_max_penetration_m
+            result.worst_contact_pair = sample.worst_contact_pair
+        for field in (
+            "scale_normalized_max_pen",
+            "flex_scale_normalized_max_pen",
+            "handover_max_vel_jump_mps",
+        ):
+            setattr(result, field, max(getattr(result, field), getattr(sample, field)))
+        for entity, penetration in sample.per_entity_max_pen.items():
+            result.per_entity_max_pen[entity] = max(
+                result.per_entity_max_pen.get(entity, 0.0), penetration
+            )
+        result.handover_impulse_ns += sample.handover_impulse_ns
+    result.warning_flags = dict(warnings)
+    result.floating_ratio = sum(sample.floating_ratio for sample in records) / len(records)
+    return result
+
+
 def _advance_perturbation(
     model: MjModel,
     data: MjData,
@@ -155,8 +240,8 @@ def _perturb_body(
     muted: tuple[tuple[int, int], ...],
     dynamic: list[int],
 ) -> tuple[bool, int, int]:
-    impulse = np.asarray(spec.impulse_ns)
     dt = float(model.opt.timestep)
+    impulse = np.asarray(spec.impulse_ns)
     baseline, branch = copy.copy(data), copy.copy(data)
     baseline.warning.number[:] = 0
     branch.warning.number[:] = 0
@@ -238,6 +323,29 @@ def _is_floating_step(model: MjModel, data: MjData, dynamic: list[int], touching
     )
 
 
+def _rollout_contact_summary(
+    model: MjModel,
+    data: MjData,
+    muted: tuple[tuple[int, int], ...],
+    summary: PhysicsDiagnostics,
+    recorded: list[PhysicsDiagnostics],
+    required: list[tuple[int, int]],
+) -> None:
+    final = copy.copy(data)
+    with ScopedContactFilter.mute(final, muted):
+        mj_forward(model, final)
+    recorded.append(capture_mujoco_diagnostics(model, final))
+    contacts = summarize_diagnostics(recorded, summary.interval_start_s, float(data.time))
+    summary.scale_normalized_max_pen = max(
+        contacts.scale_normalized_max_pen,
+        _geometric_penetration(model, data, required) / _scene_scale(model),
+    )
+    summary.flex_scale_normalized_max_pen = contacts.flex_scale_normalized_max_pen
+    summary.per_entity_max_pen = contacts.per_entity_max_pen
+    summary.worst_contact_pair = contacts.worst_contact_pair
+    summary.interval_end_s = float(data.time)
+
+
 def evaluate_mujoco_rollout(
     model: MjModel,
     data: MjData,
@@ -261,10 +369,12 @@ def evaluate_mujoco_rollout(
     muted = tuple((_resolve_body(model, a), _resolve_body(model, b)) for a, b in muted_pairs or ())
     required = [(_resolve_body(model, a), _resolve_body(model, b)) for a, b in required_pairs or ()]
     dynamic = [body for body in range(1, model.nbody) if model.body_dofnum[body] > 0]
-    summary = PhysicsDiagnostics(backend_id=backend_id, num_steps=num_steps, stable=True)
+    summary = PhysicsDiagnostics(
+        backend_id=backend_id, num_steps=num_steps, stable=True, interval_start_s=float(data.time)
+    )
+    recorded: list[PhysicsDiagnostics] = []
     warnings = Counter(read_warning_counts(data))
     checkpoint, floating_steps, executed_steps = None, 0, 0
-    dt = float(model.opt.timestep)
     with ScopedContactFilter.mute(data, muted):
         _update_mj_kinematics(model, data)
         summary.raw_max_penetration_m = _geometric_penetration(model, data, required)
@@ -272,7 +382,7 @@ def evaluate_mujoco_rollout(
             if (
                 perturbation_spec is not None
                 and checkpoint is None
-                and step * dt + 1e-12 >= perturbation_spec.time_s
+                and step * float(model.opt.timestep) + 1e-12 >= perturbation_spec.time_s
             ):
                 checkpoint = step, copy.copy(data)
             affected = handover.get(step, set())
@@ -283,6 +393,7 @@ def evaluate_mujoco_rollout(
             executed_steps += 1
             warnings |= Counter(read_warning_counts(data))
             penetration, impulse, touching = _contact_metrics(model, data, affected)
+            recorded.append(capture_mujoco_diagnostics(model, data))
             summary.handover_impulse_ns += impulse
             summary.raw_max_penetration_m = max(summary.raw_max_penetration_m, penetration)
             _update_mj_kinematics(model, data)
@@ -307,7 +418,7 @@ def evaluate_mujoco_rollout(
             summary.notes.append("MuJoCo reported an unstable final state")
     summary.warning_flags = dict(warnings)
     summary.floating_ratio = floating_steps / max(1, executed_steps)
-    summary.scale_normalized_max_pen = summary.raw_max_penetration_m / _scene_scale(model)
+    _rollout_contact_summary(model, data, muted, summary, recorded, required)
     if perturbation_spec is not None:
         summary.perturbation = _evaluate_perturbation(
             model, checkpoint, perturbation_spec, events, muted, dynamic

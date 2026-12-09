@@ -99,15 +99,32 @@ def _quad_tangent_frames(
     return frames
 
 
-def _orthonormal_frame_from_tangent(tangents: np.ndarray) -> np.ndarray:
-    """Build deterministic right-handed orthonormal [e_x, e_y, e_z] frames aligned with tangents."""
-    ref = np.where(
+def _orthonormal_frame_from_tangent(
+    tangents: np.ndarray,
+    transverse_hints: np.ndarray | None = None,
+) -> np.ndarray:
+    """Build right-handed orthonormal [e_x, e_y, e_z] frames covariantly aligned with tangents."""
+    fallback_ref = np.where(
         np.abs(tangents[:, 0:1]) < 0.9,
         np.array([[1.0, 0.0, 0.0]], dtype=np.float64),
         np.array([[0.0, 1.0, 0.0]], dtype=np.float64),
     )
-    e_y = np.cross(tangents, ref)
-    e_y = e_y / np.maximum(np.linalg.norm(e_y, axis=1, keepdims=True), 1e-12)
+    e_y_fallback = np.cross(tangents, fallback_ref)
+    e_y_fallback = e_y_fallback / np.maximum(
+        np.linalg.norm(e_y_fallback, axis=1, keepdims=True), 1e-12
+    )
+    if transverse_hints is not None:
+        proj = np.einsum("ij,ij->i", transverse_hints, tangents)[:, None] * tangents
+        perp = transverse_hints - proj
+        perp_norm = np.linalg.norm(perp, axis=1, keepdims=True)
+        has_perp = perp_norm[:, 0] > 1e-9
+        e_y = np.where(
+            has_perp[:, None],
+            perp / np.maximum(perp_norm, 1e-12),
+            e_y_fallback,
+        )
+    else:
+        e_y = e_y_fallback
     e_z = np.cross(tangents, e_y)
     return np.stack((tangents, e_y, e_z), axis=2)
 
@@ -220,8 +237,9 @@ def _bind_flex_1d(
     seg_norm = np.linalg.norm(seg_rest, axis=1, keepdims=True)
     fallback_x = np.broadcast_to(np.array([[1.0, 0.0, 0.0]], dtype=np.float64), seg_rest.shape)
     e_x_0 = np.where(seg_norm > 1e-12, seg_rest / np.maximum(seg_norm, 1e-12), fallback_x)
-    rest_frame = _orthonormal_frame_from_tangent(e_x_0)
-    rest_residual_local = np.einsum("nji,nj->ni", rest_frame, v_world - base_rest)
+    residual_world = v_world - base_rest
+    rest_frame = _orthonormal_frame_from_tangent(e_x_0, transverse_hints=residual_world)
+    rest_residual_local = np.einsum("nji,nj->ni", rest_frame, residual_world)
     return indices, weights, rest_residual_local, rest_frame
 
 

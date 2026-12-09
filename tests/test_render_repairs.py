@@ -330,3 +330,27 @@ print("PASS shadow_min=", float(bundle.shadow_transmittance["front"][0].min()), 
         check=False,
     )
     assert result.returncode == 0, result.stdout + result.stderr
+
+
+def test_flex_skinning_1d_antiparallel_is_globally_rotation_covariant() -> None:
+    """Rotating both rest and antiparallel-flipped 1D rod by Q must rotate output by Q."""
+    grid0 = np.array([[[[0.0, 0.0, 0.0]]], [[[1.0, 0.0, 0.0]]]], dtype=np.float64)
+    rest0 = grid0.reshape(-1, 3)
+    v0 = np.array([[0.5, 0.2, 0.0], [0.25, 0.0, 0.15]], dtype=np.float64)
+    flipped0 = np.array([[1.0, 0.0, 0.0], [0.0, 0.0, 0.0]], dtype=np.float64)
+
+    idx0, w0, res0, frame0 = _bind_flex_1d(grid0, v0, rest0)
+    mv, mn = _dummy_mesh_arrays(len(v0))
+    b0 = FlexVisualBinding(0, 0, 0, 1, idx0, w0, res0, mv, mn, rest_frame=frame0)
+    out0 = deform_flex_vertices(b0, flipped0)
+
+    q_mat = Rotation.from_euler("xyz", [45.0, -30.0, 60.0], degrees=True).as_matrix()
+    grid1 = (grid0.reshape(-1, 3) @ q_mat.T).reshape(grid0.shape)
+    rest1 = grid1.reshape(-1, 3)
+    v1 = v0 @ q_mat.T
+    flipped1 = flipped0 @ q_mat.T
+    idx1, w1, res1, frame1 = _bind_flex_1d(grid1, v1, rest1)
+    b1 = FlexVisualBinding(0, 0, 0, 1, idx1, w1, res1, mv, mn, rest_frame=frame1)
+    out1 = deform_flex_vertices(b1, flipped1)
+
+    assert float(np.max(np.abs(out1 - out0 @ q_mat.T))) < 1e-6

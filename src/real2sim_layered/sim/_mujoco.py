@@ -249,6 +249,8 @@ def snapshot_mj_state(model: MjModel, data: MjData) -> dict[str, Any]:
         raise ValueError("Snapshot model must match MjData.model")
     return {
         "time": float(data.time),
+        "warning_number": data.warning.number.copy(),
+        "warning_lastinfo": data.warning.lastinfo.copy(),
         **{name: getattr(data, name).copy() for name in _STATE_ARRAYS},
     }
 
@@ -262,6 +264,8 @@ def restore_mj_state(model: MjModel, data: MjData, snap: dict[str, Any]) -> None
         getattr(data, name)[:] = snap[name]
     mj_forward(model, data)
     data.qacc_warmstart[:] = snap["qacc_warmstart"]
+    data.warning.number[:] = snap["warning_number"]
+    data.warning.lastinfo[:] = snap["warning_lastinfo"]
 
 
 def _update_mj_kinematics(model: MjModel, data: MjData) -> None:

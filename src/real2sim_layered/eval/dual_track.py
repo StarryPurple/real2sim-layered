@@ -16,6 +16,7 @@ from real2sim_layered.eval.metrics import evaluate_multiview_rgba
 from real2sim_layered.schemas import (
     ActivationMode,
     DualTrackReport,
+    Geometry3DMetrics,
     MvoikCase,
     PhysicsDiagnostics,
     PrefixForecastMetrics,
@@ -43,6 +44,10 @@ class DualTrackRunMeta:
     reasoner_tokens_used: int = 0
     refinement_rounds: int = 0
     plugin_shift_warnings: tuple[str, ...] = ()
+    eval_camera_mode: str = "fixed_heuristic"
+    eval_frame0_align_iou: float | None = None
+    eval_dynamic_iou: float | None = None
+    geometry_3d: Geometry3DMetrics | None = None
 
 
 def compute_prefix_cutoff(num_frames: int, prefix_ratio: float = 0.8) -> int:
@@ -240,8 +245,10 @@ def assemble_dual_track_report(
     backend_id = physics.backend_id if physics is not None else run_meta.backend_id
     input_view_iou: float | None = None
     input_view_psnr_db: float | None = None
+    input_view_ssim: float | None = None
     recon_mean_iou = 0.0
     recon_masked_psnr_db = 0.0
+    recon_masked_ssim: float | None = None
     recon_patch_cosine_sim = 0.0
     has_recon = False
     if recon_pred_by_view is not None and recon_gt_by_view is not None:
@@ -252,6 +259,7 @@ def assemble_dual_track_report(
             )
             input_view_iou = in_vis.mean_silhouette_iou
             input_view_psnr_db = in_vis.mean_masked_psnr_db
+            input_view_ssim = in_vis.mean_masked_ssim
         eval_pred = {k: v for k, v in recon_pred_by_view.items() if k != "input"}
         eval_gt = {k: v for k, v in recon_gt_by_view.items() if k != "input"}
         shared_eval = set(eval_pred) & set(eval_gt)
@@ -259,12 +267,14 @@ def assemble_dual_track_report(
             visual = evaluate_multiview_rgba(eval_pred, eval_gt)
             recon_mean_iou = visual.mean_silhouette_iou
             recon_masked_psnr_db = visual.mean_masked_psnr_db
+            recon_masked_ssim = visual.mean_masked_ssim
             recon_patch_cosine_sim = visual.mean_patch_cosine_sim
             has_recon = True
         elif input_view_iou is None:
             visual = evaluate_multiview_rgba(recon_pred_by_view, recon_gt_by_view)
             recon_mean_iou = visual.mean_silhouette_iou
             recon_masked_psnr_db = visual.mean_masked_psnr_db
+            recon_masked_ssim = visual.mean_masked_ssim
             recon_patch_cosine_sim = visual.mean_patch_cosine_sim
             has_recon = True
 
@@ -275,11 +285,17 @@ def assemble_dual_track_report(
         backend_id=backend_id,
         committed_modes=dict(committed_modes),
         recon_available=has_recon,
+        eval_camera_mode=run_meta.eval_camera_mode,
+        eval_frame0_align_iou=run_meta.eval_frame0_align_iou,
+        eval_dynamic_iou=run_meta.eval_dynamic_iou,
         input_view_iou=input_view_iou,
         input_view_psnr_db=input_view_psnr_db,
+        input_view_ssim=input_view_ssim,
         recon_mean_iou=recon_mean_iou,
         recon_masked_psnr_db=recon_masked_psnr_db,
+        recon_masked_ssim=recon_masked_ssim,
         recon_patch_cosine_sim=recon_patch_cosine_sim,
+        geometry_3d=run_meta.geometry_3d,
         physics=physics,
         prefix_forecast=prefix_forecast,
         refinement_rounds=run_meta.refinement_rounds,
@@ -331,6 +347,14 @@ def _format_report_row(rep: DualTrackReport, *, rollout_only: bool) -> str:
     in_iou = "—" if (not show_recon or rep.input_view_iou is None) else f"{rep.input_view_iou:.3f}"
     recon_iou = "—" if not show_recon else f"{rep.recon_mean_iou:.3f}"
     recon_psnr = "—" if not show_recon else f"{rep.recon_masked_psnr_db:.1f}"
+    recon_ssim = (
+        "—" if (not show_recon or rep.recon_masked_ssim is None) else f"{rep.recon_masked_ssim:.3f}"
+    )
+    geom_3d = (
+        "—"
+        if rep.geometry_3d is None
+        else f"{rep.geometry_3d.chamfer_l2_norm:.3f} / {rep.geometry_3d.fscore_5pct:.2f}"
+    )
     max_pen = f"{rep.physics.scale_normalized_max_pen:.3f}" if rep.physics else "—"
     vel_jump = "—"
     perturb = "—"
@@ -344,7 +368,8 @@ def _format_report_row(rep: DualTrackReport, *, rollout_only: bool) -> str:
     flags = _format_abstentions_and_warnings(rep)
     return (
         f"| `{rep.case_id}` | `{rep.regime}` | `{rep.method_tag}` | {modes} | "
-        f"{in_iou} | {recon_iou} | {recon_psnr} | {max_pen} | {vel_jump} | {perturb} | "
+        f"{in_iou} | {recon_iou} | {recon_psnr} | {recon_ssim} | {geom_3d} | "
+        f"{max_pen} | {vel_jump} | {perturb} | "
         f"{tail_iou} | {miss_pen} | {pen_score} | {flags} | {rep.wall_time_s:.2f} |"
     )
 
@@ -354,11 +379,11 @@ def format_dual_track_markdown(
 ) -> str:
     """Render a compact dual-track (Track A recon/physics + Track B 80% forecast) Markdown table."""
     header = (
-        "| Case | Regime | Method | Modes | Input IoU | Recon IoU | Recon PSNR | MaxPen | "
-        r"max\|\|dv\|\| | Perturb-Surv% | Tail IoU | MissPen | PenScore | "
+        "| Case | Regime | Method | Modes | Input IoU | Recon IoU | Recon PSNR | Recon SSIM | "
+        r"3D CD / F5 | MaxPen | max\|\|dv\|\| | Perturb-Surv% | Tail IoU | MissPen | PenScore | "
         "Abstain/Warn | Time(s) |\n"
-        "| :--- | :--- | :--- | :--- | :---: | :---: | :---: | :---: | :---: | "
-        ":---: | :---: | :---: | :---: | :--- | :---: |"
+        "| :--- | :--- | :--- | :--- | :---: | :---: | :---: | :---: | "
+        ":---: | :---: | :---: | :---: | :---: | :---: | :---: | :--- | :---: |"
     )
     rows = [header, *(_format_report_row(rep, rollout_only=rollout_only) for rep in reports)]
     return "\n".join(rows)

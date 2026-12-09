@@ -16,6 +16,7 @@ from real2sim_layered.eval.dual_track import format_dual_track_markdown
 from real2sim_layered.eval.metrics import compute_frame_visual_metrics
 from real2sim_layered.schemas import (
     ActivationMode,
+    BackendArtifact,
     CameraDepthBundle,
     DiagnosticRevision,
     DualTrackReport,
@@ -44,6 +45,7 @@ class CaseArtifactPaths(BaseModel):
     ir_final_json: Path
     revisions_json: Path
     mjcf_xml: Path | None = None
+    backend_artifacts: dict[str, Path] = Field(default_factory=dict)
     execution_result_json: Path
     report_json: Path
     report_md: Path
@@ -78,10 +80,26 @@ def _rgba(frame: np.ndarray) -> np.ndarray:
     return frame.astype(np.float32, copy=False)
 
 
+def _shadow_map(shadow: np.ndarray, target_hw: tuple[int, int]) -> np.ndarray:
+    if shadow.ndim != 2 or min(shadow.shape) < 1:
+        raise ValueError(f"Expected a nonempty (H, W) shadow transmittance map, got {shadow.shape}")
+    if not np.issubdtype(shadow.dtype, np.floating) or not np.isfinite(shadow).all():
+        raise ValueError("Shadow transmittance must contain finite floating-point values in [0, 1]")
+    if np.any(shadow < 0) or np.any(shadow > 1):
+        raise ValueError("Shadow transmittance values must lie in [0, 1]")
+    out = shadow.astype(np.float32, copy=False)
+    if out.shape != target_hw:
+        out = cv2.resize(out, (target_hw[1], target_hw[0]), interpolation=cv2.INTER_LINEAR)
+    return np.clip(out, 0.0, 1.0)
+
+
 def composite_rgba_on_studio_bg(
-    frame_rgba: np.ndarray, bg_rgb: tuple[float, float, float] = (0.94, 0.95, 0.97)
+    frame_rgba: np.ndarray,
+    bg_rgb: tuple[float, float, float] = (0.94, 0.95, 0.97),
+    *,
+    shadow_transmittance: np.ndarray | None = None,
 ) -> np.ndarray:
-    """Composite straight RGBA and pad the bottom/right to even H.264 dimensions."""
+    """Composite straight RGBA over studio background (optionally modulated by shadow transmittance)."""
     rgba = _rgba(frame_rgba)
     background = np.asarray(bg_rgb, dtype=np.float32)
     if background.shape != (3,) or not np.isfinite(background).all():
@@ -91,7 +109,12 @@ def composite_rgba_on_studio_bg(
     height, width = rgba.shape[:2]
     output = np.empty((height + height % 2, width + width % 2, 3), dtype=np.uint8)
     output[:] = np.rint(background * 255).astype(np.uint8)
-    rgb = rgba[..., :3] * rgba[..., 3:4] + background * (1 - rgba[..., 3:4])
+    if shadow_transmittance is not None:
+        shadow = _shadow_map(shadow_transmittance, (height, width))
+        bg_plate = background[None, None, :] * shadow[..., None]
+    else:
+        bg_plate = background
+    rgb = rgba[..., :3] * rgba[..., 3:4] + bg_plate * (1 - rgba[..., 3:4])
     output[:height, :width] = np.rint(rgb * 255).astype(np.uint8)
     return output
 
@@ -117,9 +140,28 @@ def _write_video(frames: list[np.ndarray], out_path: Path, fps: float) -> Path:
     return out_path
 
 
-def export_rgba_video_mp4(frames: list[np.ndarray], out_path: Path, *, fps: float = 10.0) -> Path:
+def export_rgba_video_mp4(
+    frames: list[np.ndarray],
+    out_path: Path,
+    *,
+    fps: float = 10.0,
+    shadow_transmittance: list[np.ndarray] | None = None,
+) -> Path:
     """Encode RGBA frames as a real H.264/yuv420p MP4 on a studio background."""
-    return _write_video([composite_rgba_on_studio_bg(frame) for frame in frames], out_path, fps)
+    if shadow_transmittance is not None and len(shadow_transmittance) != len(frames):
+        raise ValueError(
+            f"Shadow transmittance count ({len(shadow_transmittance)}) must match frames ({len(frames)})"
+        )
+    composited = [
+        composite_rgba_on_studio_bg(
+            frame,
+            shadow_transmittance=(
+                shadow_transmittance[idx] if shadow_transmittance is not None else None
+            ),
+        )
+        for idx, frame in enumerate(frames)
+    ]
+    return _write_video(composited, out_path, fps)
 
 
 def _matched_frames(
@@ -208,13 +250,18 @@ def export_real_bg_composite_video_mp4(
     out_path: Path,
     *,
     fps: float = 10.0,
+    shadow_transmittance: list[np.ndarray] | None = None,
 ) -> Path:
     """Composite reconstructed foreground RGBA frames over a static photographed tabletop plate."""
     if not pred_frames:
         raise ValueError("Video requires nonempty frames")
+    if shadow_transmittance is not None and len(shadow_transmittance) != len(pred_frames):
+        raise ValueError(
+            f"Shadow transmittance count ({len(shadow_transmittance)}) must match frames ({len(pred_frames)})"
+        )
     bg_f = static_bg_rgb.astype(np.float32) / 255.0
     out_frames: list[np.ndarray] = []
-    for pred in pred_frames:
+    for idx, pred in enumerate(pred_frames):
         rgba = _rgba(pred)
         height, width = rgba.shape[:2]
         bg = (
@@ -222,9 +269,14 @@ def export_real_bg_composite_video_mp4(
             if bg_f.shape[:2] != (height, width)
             else bg_f
         )
+        if shadow_transmittance is not None:
+            shadow = _shadow_map(shadow_transmittance[idx], (height, width))
+            bg_shaded = bg * shadow[..., None]
+        else:
+            bg_shaded = bg
         canvas = np.zeros((height + height % 2, width + width % 2, 3), dtype=np.uint8)
-        canvas[:height, :width] = np.clip(np.rint(bg * 255.0), 0, 255).astype(np.uint8)
-        comp = rgba[..., :3] * rgba[..., 3:4] + bg * (1.0 - rgba[..., 3:4])
+        canvas[:height, :width] = np.clip(np.rint(bg_shaded * 255.0), 0, 255).astype(np.uint8)
+        comp = rgba[..., :3] * rgba[..., 3:4] + bg_shaded * (1.0 - rgba[..., 3:4])
         canvas[:height, :width] = np.clip(np.rint(comp * 255.0), 0, 255).astype(np.uint8)
         if height % 2:
             canvas[-1, :width] = canvas[-2, :width]
@@ -472,6 +524,36 @@ class ExtraMediaInputs:
     debug_passes: dict[str, list[np.ndarray]] | None = None
     debug_telemetry: list[dict[str, float | int]] | None = None
     static_bg_rgb: np.ndarray | None = None
+    shadow_transmittance: dict[str, list[np.ndarray]] | None = None
+    backend_artifacts: tuple[BackendArtifact, ...] = ()
+
+
+def _sanitize_artifact_name(raw_name: str) -> str:
+    """Extract a safe single-segment filename confined to sim_dir."""
+    normalized = raw_name.replace("\\", "/").strip()
+    basename = Path(normalized).name
+    if not basename or basename in {".", ".."}:
+        raise ValueError(f"Unsafe backend artifact name: {raw_name!r}")
+    return basename
+
+
+def _persist_backend_artifacts(
+    paths: CaseArtifactPaths,
+    mjcf_xml: str | None,
+    backend_artifacts: tuple[BackendArtifact, ...],
+) -> None:
+    if mjcf_xml is not None:
+        paths.mjcf_xml = paths.sim_dir / "scene.xml"
+        paths.mjcf_xml.write_text(mjcf_xml, encoding="utf-8")
+    for artifact in backend_artifacts:
+        safe_name = _sanitize_artifact_name(artifact.name)
+        dest = paths.sim_dir / safe_name
+        dest.write_text(artifact.content, encoding="utf-8")
+        paths.backend_artifacts[safe_name] = dest
+        if paths.mjcf_xml is None and safe_name.endswith(".xml"):
+            paths.mjcf_xml = paths.sim_dir / "scene.xml"
+            if paths.mjcf_xml != dest:
+                paths.mjcf_xml.write_text(artifact.content, encoding="utf-8")
 
 
 def export_case_artifacts(
@@ -489,6 +571,7 @@ def export_case_artifacts(
     import json
 
     paths = _case_paths(out_dir)
+    extra = extra_media or ExtraMediaInputs()
     models = {
         paths.tracks_json: stages.tracks,
         paths.depth_json: stages.depth,
@@ -507,14 +590,16 @@ def export_case_artifacts(
         json.dumps(stages.execution_result, indent=2), encoding="utf-8"
     )
     paths.report_md.write_text(format_dual_track_markdown([report]) + "\n", encoding="utf-8")
-    if mjcf_xml is not None:
-        paths.mjcf_xml = paths.sim_dir / "scene.xml"
-        paths.mjcf_xml.write_text(mjcf_xml, encoding="utf-8")
+    _persist_backend_artifacts(paths, mjcf_xml, extra.backend_artifacts)
+    shadow_by_view = extra.shadow_transmittance or {}
     for name, frames in sorted(pred_views.items()):
         if not name or Path(name).name != name or name in {".", ".."}:
             raise ValueError(f"Unsafe view name: {name!r}")
         paths.view_videos[name] = export_rgba_video_mp4(
-            frames, paths.media_dir / f"{name}.mp4", fps=fps
+            frames,
+            paths.media_dir / f"{name}.mp4",
+            fps=fps,
+            shadow_transmittance=shadow_by_view.get(name),
         )
     shared = sorted(set(gt_views) & set(pred_views))
     if shared:
@@ -534,7 +619,6 @@ def export_case_artifacts(
                 fps=fps,
                 title=f"{report.case_id} | input (calibrated)",
             )
-    extra = extra_media or ExtraMediaInputs()
     if extra.debug_passes:
         paths.debug_orthogonal_video_mp4 = export_orthogonal_debug_video_mp4(
             extra.debug_passes,
@@ -550,6 +634,7 @@ def export_case_artifacts(
             extra.static_bg_rgb,
             paths.media_dir / "input_on_real_bg.mp4",
             fps=fps,
+            shadow_transmittance=shadow_by_view.get("input"),
         )
     if pred_views:
         paths.contact_sheet_png = export_diagnostic_contact_sheet(

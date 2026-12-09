@@ -2,13 +2,18 @@
 
 from __future__ import annotations
 
+import copy
+import math
+from collections import deque
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
-from typing import Any, cast
+from itertools import pairwise
+from typing import Any, Literal, cast
 from xml.etree import ElementTree as ET
 
 import mujoco
 import numpy as np
+import trimesh
 from scipy.spatial.transform import Rotation
 
 from real2sim_layered.schemas.ir import (
@@ -19,6 +24,7 @@ from real2sim_layered.schemas.ir import (
     FactorizedSceneIR,
     HandoverState,
     InterfaceKind,
+    MechanicalDomainKind,
     MechanicsConstraintKind,
     MechanicsConstraintSpec,
     PartSpec,
@@ -32,9 +38,11 @@ from real2sim_layered.schemas.pipeline import (
     DistanceQuery,
     DistanceResult,
     DistanceStatus,
+    TimeInterval,
 )
 from real2sim_layered.sim._mujoco import (
     ScopedContactFilter,
+    _body_linear_velocity,
     body_name_id,
     eq_name_id,
     load_mjcf_model,
@@ -51,8 +59,12 @@ from real2sim_layered.sim.backends._mujoco_render import (
     render_views as _render_views,
 )
 from real2sim_layered.sim.backends._mujoco_skinning import FlexVisualSyncer
-from real2sim_layered.sim.cavity import build_hollow_container_boxes
-from real2sim_layered.sim.diagnostics import evaluate_mujoco_rollout
+from real2sim_layered.sim.cavity import build_hollow_container_boxes, carve_container_mesh_walls
+from real2sim_layered.sim.diagnostics import (
+    _contact_metrics,
+    capture_mujoco_diagnostics,
+    summarize_diagnostics,
+)
 from real2sim_layered.sim.registry import CapabilityMismatchError
 from real2sim_layered.sim.trajectory import interpolate_entity_pose
 
@@ -141,7 +153,35 @@ def _parent_constraints(ir: FactorizedSceneIR) -> dict[str, MechanicsConstraintS
         ):
             raise ValueError("Articulated joints require rigid children")
         parents[constraint.part_b] = constraint
+    _attachment_parents(parts, parents)
     return parents
+
+
+def _attachment_parents(
+    parts: dict[str, tuple[EntitySpec, PartSpec]], parents: dict[str, MechanicsConstraintSpec]
+) -> None:
+    for _, part in parts.values():
+        if part.constitutive == ConstitutiveKind.RIGID:
+            continue
+        targets = {region.target_part_id for region in part.attachments}
+        if not targets:
+            continue
+        if len(targets) != 1 or not targets <= parts.keys() or part.part_id in targets:
+            raise ValueError(f"Attachment requires one distinct known target: {part.part_id}")
+        target = next(iter(targets))
+        if parts[target][1].constitutive != ConstitutiveKind.RIGID:
+            raise ValueError("Attachment targets must be rigid")
+        if part.part_id in parents and parents[part.part_id].part_a != target:
+            raise ValueError(f"Conflicting attachment parent: {part.part_id}")
+        parents.setdefault(
+            part.part_id,
+            MechanicsConstraintSpec(
+                constraint_id=f"{part.part_id}__attachment",
+                kind=MechanicsConstraintKind.BOUNDARY_ATTACHMENT,
+                part_a=target,
+                part_b=part.part_id,
+            ),
+        )
 
 
 def _visual_mesh_geom(
@@ -225,6 +265,8 @@ def _add_geoms(body: ET.Element, part: PartSpec, asset: ET.Element) -> None:
         if part.mesh_path is not None:
             _visual_mesh_geom(body, part, asset, visual_only=True)
             wall_attrs = {"group": "3", "rgba": "0 0 0 0", "friction": "0.8 0.005 0.0001"}
+            if part.mesh_path.is_file() and _carved_geoms(body, part, asset):
+                return
         else:
             wall_attrs = common
         for name, position, size in build_hollow_container_boxes(part.hollow_shell):
@@ -258,10 +300,76 @@ def _add_geoms(body: ET.Element, part: PartSpec, asset: ET.Element) -> None:
     ET.SubElement(body, "geom", {}, name=part.part_id, mass=str(part.mass_kg), **geometry, **common)
 
 
-def _continuum(part: PartSpec) -> tuple[ContinuumPartSpec, tuple[int, ...]]:
-    spec = part.continuum or ContinuumPartSpec(
-        dim=3 if part.constitutive == ConstitutiveKind.ELASTIC_SOLID else 2
+def _carved_geoms(body: ET.Element, part: PartSpec, asset: ET.Element) -> bool:
+    assert part.mesh_path is not None
+    assert part.hollow_shell is not None
+    mesh = trimesh.load_mesh(part.mesh_path, force="mesh")
+    walls = carve_container_mesh_walls(mesh, part.hollow_shell)
+    for index, wall in enumerate(walls):
+        name = f"{part.part_id}_wall_mesh_{index}"
+        ET.SubElement(
+            asset,
+            "mesh",
+            name=name,
+            vertex=_numbers(wall.vertices.ravel()),
+            face=" ".join(str(int(value)) for value in wall.faces.ravel()),
+        )
+        ET.SubElement(
+            body,
+            "geom",
+            name=name,
+            type="mesh",
+            mesh=name,
+            group="3",
+            rgba="0 0 0 0",
+            mass=str(part.mass_kg / len(walls)),
+            friction="0.8 0.005 0.0001",
+        )
+    return bool(walls)
+
+
+def _domain_continuum(part: PartSpec) -> ContinuumPartSpec:
+    domain = part.mechanical_domain
+    dimension: Literal[1, 2, 3] = 3 if part.constitutive == ConstitutiveKind.ELASTIC_SOLID else 2
+    if domain is not None:
+        dimensions: dict[MechanicalDomainKind, Literal[1, 2, 3]] = {
+            MechanicalDomainKind.SOLID: 3,
+            MechanicalDomainKind.SHELL: 2,
+            MechanicalDomainKind.ROD: 1,
+        }
+        if domain.domain_kind not in dimensions:
+            raise ValueError(f"Nonrigid part requires a continuum domain: {part.part_id}")
+        dimension = dimensions[domain.domain_kind]
+    radius = float(np.clip(0.12 * min(part.size_m), 0.003, 0.012))
+    if domain is not None and dimension == 2 and domain.thickness_m is not None:
+        radius = 0.5 * domain.thickness_m
+    if domain is not None and dimension == 1 and domain.cross_section_radius_m is not None:
+        radius = domain.cross_section_radius_m
+    counts = {3: (3, 3, 3), 2: (4, 4, 1), 1: (5, 1, 1)}[dimension]
+    counts = cast(
+        tuple[int, int, int],
+        tuple(
+            min(count, max(2, math.ceil(extent / (2 * radius)) - 1)) if count > 1 else 1
+            for count, extent in zip(counts, part.size_m, strict=True)
+        ),
     )
+    spacing = tuple(
+        max(0.004, extent - 2 * radius) / (count - 1) if count > 1 else max(extent, 2.01 * radius)
+        for extent, count in zip(part.size_m, counts, strict=True)
+    )
+    return ContinuumPartSpec(
+        dim=dimension,
+        grid_counts=counts,
+        spacing_m=cast(tuple[float, float, float], spacing),
+        radius_m=radius,
+        young_modulus_pa=domain.young_modulus_pa if domain else 1.5e4,
+        poisson_ratio=domain.poisson_ratio if domain else 0.3,
+        damping=domain.damping if domain else 1.5,
+    )
+
+
+def _continuum(part: PartSpec) -> tuple[ContinuumPartSpec, tuple[int, ...]]:
+    spec = part.continuum or _domain_continuum(part)
     expected = {3} if part.constitutive == ConstitutiveKind.ELASTIC_SOLID else {1, 2}
     if spec.dim not in expected:
         raise ValueError(f"Constitutive/dimension mismatch: {part.part_id}")
@@ -270,6 +378,37 @@ def _continuum(part: PartSpec) -> tuple[ContinuumPartSpec, tuple[int, ...]]:
         value <= 0 for value in spec.spacing_m
     ):
         raise ValueError(f"Invalid continuum grid: {part.part_id}")
+    if part.continuum is not None and (
+        "size_m" in part.model_fields_set or "spacing_m" not in spec.model_fields_set
+    ):
+        radius = min(
+            spec.radius_m,
+            *(
+                0.99 * extent / (2 * count)
+                for extent, count in zip(part.size_m, counts, strict=True)
+                if count > 1
+            ),
+        )
+        spacing = tuple(
+            min(spacing, max(0.004, extent - 2 * radius) / (count - 1))
+            if count > 1
+            else max(spacing, 2.01 * radius)
+            for extent, count, spacing in zip(part.size_m, counts, spec.spacing_m, strict=True)
+        )
+        spec = spec.model_copy(update={"spacing_m": spacing, "radius_m": radius})
+    if part.attachments:
+        vertices = (
+            np.asarray(list(np.ndindex(counts))) - (np.asarray(counts) - 1) / 2
+        ) * spec.spacing_m
+        pins = set(spec.pinned_vertex_ids)
+        for region in part.attachments:
+            selected = np.flatnonzero(
+                np.linalg.norm(vertices - region.anchor_local_m, axis=1) <= region.radius_m + 1e-10
+            )
+            if not len(selected):
+                raise ValueError(f"Attachment region contains no flex vertices: {part.part_id}")
+            pins.update(int(index) for index in selected)
+        spec = spec.model_copy(update={"pinned_vertex_ids": sorted(pins)})
     return spec, counts
 
 
@@ -353,6 +492,7 @@ class _SceneLowering:
         )
         self.bodies: dict[str, ET.Element] = {}
         self.visiting: set[str] = set()
+        self.flex_anchors: dict[str, str] = {}
 
     def add_part(self, part_id: str) -> ET.Element:
         if part_id in self.bodies:
@@ -366,6 +506,12 @@ class _SceneLowering:
         parent_pose = _pose(*self.parts[relation.part_a]) if relation else None
         pose = _relative_pose(_pose(entity, part), parent_pose)
         if part.constitutive != ConstitutiveKind.RIGID and not entity.is_kinematic_carrier:
+            if (
+                relation is not None
+                and parent.get("mocap") == "true"
+                and _continuum(part)[0].dim == 3
+            ):
+                parent = self._elastic_anchor(relation.part_a)
             _add_flex(parent, part, pose, relation is not None)
             if part.mesh_path is not None:
                 vis_body = ET.SubElement(
@@ -381,6 +527,19 @@ class _SceneLowering:
         self.visiting.remove(part_id)
         return self.bodies[part_id]
 
+    def _elastic_anchor(self, target: str) -> ET.Element:
+        name = f"{target}__elastic_anchor"
+        if name in self.bodies:
+            return self.bodies[name]
+        self.flex_anchors[name] = target
+        body = ET.SubElement(
+            self.world, "body", {}, name=name, **_relative_pose(_pose(*self.parts[target]), None)
+        )
+        ET.SubElement(body, "freejoint")
+        ET.SubElement(body, "inertial", pos="0 0 0", mass="0.001", diaginertia="1e-6 1e-6 1e-6")
+        self.bodies[name] = body
+        return body
+
     @staticmethod
     def _add_motion(
         body: ET.Element, entity: EntitySpec, relation: MechanicsConstraintSpec | None
@@ -395,7 +554,8 @@ class _SceneLowering:
                     axis=_numbers(relation.axis),
                     pos=_numbers(relation.anchor_local_m),
                     range=_numbers(relation.range_rad_or_m),
-                    damping="0.05",
+                    damping=str(relation.joint_damping),
+                    stiffness=str(relation.joint_stiffness),
                 )
         elif entity.is_kinematic_carrier:
             body.set("mocap", "true")
@@ -404,6 +564,15 @@ class _SceneLowering:
 
     def add_equalities(self, constraints: list[MechanicsConstraintSpec]) -> None:
         equality = ET.SubElement(self.root, "equality")
+        for anchor, target in self.flex_anchors.items():
+            ET.SubElement(
+                equality,
+                "weld",
+                body1=target,
+                body2=anchor,
+                solref="0.004 1",
+                solimp="0.999 0.9999 0.001",
+            )
         for constraint in constraints:
             if constraint.kind not in _WELDS:
                 continue
@@ -481,6 +650,7 @@ class _Snapshot:
     state: dict[str, Any]
     muted_pairs: frozenset[tuple[int, int]]
     manual_constraints: frozenset[str] = frozenset()
+    telemetry: tuple[PhysicsDiagnostics, ...] = ()
 
 
 def _continuum_grid(part: PartSpec) -> tuple[int, tuple[int, int, int]]:
@@ -489,7 +659,7 @@ def _continuum_grid(part: PartSpec) -> tuple[int, tuple[int, int, int]]:
 
 
 class MuJoCoSession:
-    """Mutable simulation; diagnostics advance state and rendering restores it."""
+    """Timeline-synchronized simulation with read-only interval telemetry."""
 
     def __init__(self, mjcf_xml: str, ir: FactorizedSceneIR) -> None:
         self.mjcf_xml = mjcf_xml
@@ -501,9 +671,86 @@ class MuJoCoSession:
         }
         self._muted_pairs: set[tuple[int, int]] = set()
         self._manual_constraints: set[str] = set()
+        self._telemetry: deque[PhysicsDiagnostics] = deque(maxlen=100000)
+        self._owners = {
+            part.part_id: (entity.entity_id, max(float(np.linalg.norm(part.size_m)), 1e-6))
+            for entity in self._ir.entities
+            for part in entity.parts
+        }
         self._apply_timeline_at_time(0.0)
+        self._initialize_velocities()
         self._forward()
+        self._verify_flex_clearance()
+        self._telemetry.append(capture_mujoco_diagnostics(self.model, self.data, self._owners))
         self._flex_syncer = FlexVisualSyncer(self.model, self.data, self._ir, _continuum_grid)
+        self._initial_snapshot = self.snapshot()
+
+    def _verify_flex_clearance(self) -> None:
+        for entity, part in self._ir.part_map().values():
+            if (
+                part.mechanical_domain is None
+                or part.constitutive == ConstitutiveKind.RIGID
+                or entity.is_kinematic_carrier
+            ):
+                continue
+            position, rotation = _pose(entity, part)
+            projected_half = float(np.abs(rotation.as_matrix()[2]) @ np.asarray(part.size_m) / 2)
+            if position[2] - projected_half < self._ir.floor_z_m - 1e-10:
+                continue
+            flex = int(_mj.mj_name2id(self.model, _mj.mjtObj.mjOBJ_FLEX, part.part_id))
+            start, count = int(self.model.flex_vertadr[flex]), int(self.model.flex_vertnum[flex])
+            bottom = float(self.data.flexvert_xpos[start : start + count, 2].min()) - float(
+                self.model.flex_radius[flex]
+            )
+            if bottom < self._ir.floor_z_m - 1e-4:
+                raise ValueError(f"Flex collision envelope extends below floor: {part.part_id}")
+
+    def _initialize_velocities(self) -> None:
+        held = {
+            endpoint
+            for constraint in self._ir.constraints
+            if constraint.kind == MechanicsConstraintKind.BILATERAL_COUPLING
+            and constraint.active_from_frame == 0
+            and (constraint.persistent or constraint.release_frame != 0)
+            for endpoint in (constraint.part_a, constraint.part_b)
+        }
+        for entity in self._ir.entities:
+            keys = sorted(entity.keyframes, key=lambda key: key.frame_idx)[:6]
+            if entity.is_kinematic_carrier or len(keys) < 2 or keys[0].frame_idx > 1:
+                continue
+            velocities, spins = [], []
+            for first, second in pairwise(keys):
+                duration = (second.frame_idx - first.frame_idx) / self._ir.fps
+                if duration <= 0:
+                    continue
+                velocities.append((np.asarray(second.position) - first.position) / duration)
+                before = Rotation.from_quat(first.quat_wxyz, scalar_first=True)
+                after = Rotation.from_quat(second.quat_wxyz, scalar_first=True)
+                spins.append((after * before.inv()).as_rotvec() / duration)
+            if velocities:
+                self._set_initial_velocity(
+                    entity, held, np.median(velocities, axis=0), np.median(spins, axis=0)
+                )
+
+    def _set_initial_velocity(
+        self, entity: EntitySpec, held: set[str], linear: np.ndarray, angular: np.ndarray
+    ) -> None:
+        linear = linear * min(1.0, 2.0 / max(float(np.linalg.norm(linear)), 1e-12))
+        angular = angular * min(1.0, 20.0 / max(float(np.linalg.norm(angular)), 1e-12))
+        for part in entity.parts:
+            identity = body_name_id(self.model, part.part_id)
+            if part.part_id in held or identity is None or not self.model.body_jntnum[identity]:
+                continue
+            joint = int(self.model.body_jntadr[identity])
+            if self.model.jnt_type[joint] != _mj.mjtJoint.mjJNT_FREE:
+                continue
+            _, rotation = _pose(entity, part)
+            velocity = linear + np.cross(angular, rotation.apply(part.local_offset_m))
+            velocity *= min(1.0, 2.0 / max(float(np.linalg.norm(velocity)), 1e-12))
+            address = int(self.model.jnt_dofadr[joint])
+            self.data.qvel[address : address + 6] = np.concatenate(
+                (velocity, rotation.inv().apply(angular))
+            )
 
     @property
     def backend_id(self) -> str:
@@ -578,16 +825,23 @@ class MuJoCoSession:
 
     def advance_to(self, time_s: float) -> AdvanceResult:
         """Advance simulation forward to `time_s` using timeline-synced stepping."""
+        if not math.isfinite(time_s) or time_s < 0:
+            raise ValueError("Target time must be finite and nonnegative")
         if time_s < self.time_s - 1e-9:
             raise ValueError(
                 f"Cannot advance backwards: requested {time_s:.6f}s < current {self.time_s:.6f}s"
             )
-        steps = max(0, round((time_s - self.time_s) / float(self.model.opt.timestep)))
-        if steps > 0:
-            self.step(steps)
-        else:
-            self._apply_timeline_at_time(self.time_s)
-            self._forward()
+        timestep = float(self.model.opt.timestep)
+        steps = max(0, math.floor((time_s - self.time_s + 1e-12) / timestep))
+        self.step(steps)
+        remainder = time_s - self.time_s
+        if remainder > 1e-12:
+            try:
+                self.model.opt.timestep = remainder
+                self.step()
+                steps += 1
+            finally:
+                self.model.opt.timestep = timestep
         stable = bool(
             np.isfinite(self.data.qpos).all()
             and np.isfinite(self.data.qvel).all()
@@ -604,11 +858,48 @@ class MuJoCoSession:
         if num_steps < 0:
             raise ValueError("num_steps must be nonnegative")
         for _ in range(num_steps):
+            before = self._active_weld_velocities()
             self._apply_timeline_at_time(float(self.data.time))
             with ScopedContactFilter.mute(self.data, self._muted_pairs):
                 mj_step(self.model, self.data)
-        self._apply_timeline_at_time(float(self.data.time))
-        self._forward()
+            self._apply_timeline_at_time(self.time_s)
+            released = {
+                body: velocity
+                for eq, velocities in before.items()
+                if not self.data.eq_active[eq]
+                for body, velocity in velocities.items()
+            }
+            impulse = _contact_metrics(self.model, self.data, set(released))[1]
+            self._forward()
+            sample = capture_mujoco_diagnostics(self.model, self.data, self._owners)
+            sample.handover_impulse_ns = impulse
+            sample.handover_max_vel_jump_mps = max(
+                (
+                    float(
+                        np.linalg.norm(
+                            _body_linear_velocity(self.model, self.data, body) - velocity
+                        )
+                    )
+                    for body, velocity in released.items()
+                ),
+                default=0.0,
+            )
+            self._telemetry.append(sample)
+        self._apply_scheduled_constraints(self.time_s * self._ir.fps)
+
+    def _active_weld_velocities(self) -> dict[int, dict[int, np.ndarray]]:
+        velocities = {}
+        for constraint in self._constraints.values():
+            if constraint.kind not in _WELDS:
+                continue
+            eq = eq_name_id(self.model, constraint.constraint_id)
+            if eq is not None and self.data.eq_active[eq]:
+                velocities[eq] = {
+                    int(body): _body_linear_velocity(self.model, self.data, int(body))
+                    for body in (self.model.eq_obj1id[eq], self.model.eq_obj2id[eq])
+                    if body > 0
+                }
+        return velocities
 
     def snapshot(self) -> _Snapshot:
         state = snapshot_mj_state(self.model, self.data)
@@ -619,6 +910,7 @@ class MuJoCoSession:
             state,
             frozenset(self._muted_pairs),
             frozenset(self._manual_constraints),
+            tuple(self._telemetry),
         )
 
     def restore(self, snap: Any) -> None:
@@ -626,6 +918,7 @@ class MuJoCoSession:
             raise ValueError("Snapshot must belong to this session's model")
         self._muted_pairs = set(snap.muted_pairs)
         self._manual_constraints = set(snap.manual_constraints)
+        self._telemetry = deque(snap.telemetry, maxlen=100000)
         self.data.qfrc_applied[:] = snap.state["qfrc_applied"]
         self.data.xfrc_applied[:] = snap.state["xfrc_applied"]
         with ScopedContactFilter.mute(self.data, self._muted_pairs):
@@ -688,13 +981,46 @@ class MuJoCoSession:
                 distance_m=None,
                 note=f"Missing collision geometry for pair ({query.part_a}, {query.part_b})",
             )
-        _mj.mj_kinematics(self.model, self.data)
-        dist = min(
-            float(_mj.mj_geomDistance(self.model, self.data, first, second, float("inf"), None))
-            for first in geoms_a
-            for second in geoms_b
-        )
+        original = self.data
+        checkpoint = self.snapshot()
+        try:
+            self.data = copy.copy(original)
+            if query.time_s < self.time_s - 1e-6:
+                self.restore(self._initial_snapshot)
+            if abs(query.time_s - self.time_s) > 1e-6:
+                self.advance_to(query.time_s)
+            _mj.mj_kinematics(self.model, self.data)
+            self._candidate_geometry(query, geoms_a)
+            dist = min(
+                float(_mj.mj_geomDistance(self.model, self.data, first, second, float("inf"), None))
+                for first in geoms_a
+                for second in geoms_b
+            )
+        finally:
+            self.data = original
+            self._muted_pairs = set(checkpoint.muted_pairs)
+            self._manual_constraints = set(checkpoint.manual_constraints)
+            self._telemetry = deque(checkpoint.telemetry, maxlen=100000)
         return DistanceResult(status=DistanceStatus.EXACT, distance_m=dist, tolerance_m=1e-4)
+
+    def _candidate_geometry(self, query: DistanceQuery, geoms: list[int]) -> None:
+        body = self._body(query.part_a)
+        origin = self.data.xpos[body].copy()
+        rotation = Rotation.from_quat(self.data.xquat[body], scalar_first=True)
+        position = (
+            np.asarray(query.candidate_pos_a) if query.candidate_pos_a is not None else origin
+        )
+        candidate = (
+            Rotation.from_quat(query.candidate_quat_a, scalar_first=True)
+            if query.candidate_quat_a is not None
+            else rotation
+        )
+        delta = candidate * rotation.inv()
+        for geom in geoms:
+            self.data.geom_xpos[geom] = position + delta.apply(self.data.geom_xpos[geom] - origin)
+            self.data.geom_xmat[geom] = (
+                delta.as_matrix() @ self.data.geom_xmat[geom].reshape(3, 3)
+            ).ravel()
 
     def export_artifacts(self) -> tuple[BackendArtifact, ...]:
         """Export serialized MuJoCo scene artifact without exposing backend internals."""
@@ -750,13 +1076,35 @@ class MuJoCoSession:
         self.data.qvel[dof_address : dof_address + 6] = velocity
         self._forward()
 
-    def read_diagnostics(self, num_steps: int) -> PhysicsDiagnostics:
-        return evaluate_mujoco_rollout(
-            self.model,
-            self.data,
-            num_steps=num_steps,
-            muted_pairs=self._muted_pairs,
-            backend_id=self.backend_id,
+    def read_diagnostics(self, num_steps: int | TimeInterval) -> PhysicsDiagnostics:
+        if isinstance(num_steps, TimeInterval):
+            return self.read_diagnostics_interval(num_steps)
+        if num_steps < 1:
+            raise ValueError("A rollout requires at least one step")
+        start = self.time_s
+        self.step(num_steps)
+        samples = [sample for sample in self._telemetry if sample.interval_end_s > start]
+        return summarize_diagnostics(samples, start, self.time_s)
+
+    def read_diagnostics_interval(self, interval: TimeInterval) -> PhysicsDiagnostics:
+        if (
+            not (math.isfinite(interval.start_s) and math.isfinite(interval.end_s))
+            or interval.end_s < interval.start_s
+        ):
+            raise ValueError("Diagnostics interval must be finite and ordered")
+        if (
+            interval.end_s > self.time_s + 1e-9
+            or interval.start_s < self._telemetry[0].interval_end_s - 1e-9
+        ):
+            raise ValueError("Diagnostics interval lies outside recorded history")
+        return summarize_diagnostics(
+            (
+                sample
+                for sample in self._telemetry
+                if interval.start_s - 1e-12 <= sample.interval_end_s <= interval.end_s + 1e-12
+            ),
+            interval.start_s,
+            interval.end_s,
         )
 
     def render_views(
