@@ -53,8 +53,10 @@ from real2sim_layered.tools import (
     DEFAULT_PROBE_MANIFEST,
     AlphaConnectedComponentTracker,
     CanonicalFloorDepthEstimator,
+    GroundedSam2Tracker,
     HeuristicFactorizedReasoner,
     Hunyuan3DLifter,
+    MoGe2DepthEstimator,
     OpenAICompatVlmClient,
     PassthroughPartDecomposer,
     ProceduralProxyLifter,
@@ -133,9 +135,9 @@ def _require_profile(profile: PipelineProfile) -> dict[str, SlotCapabilitySpec]:
     if report.outcome == PreflightOutcome.BLOCK:
         raise ValueError("Preflight blocked: " + "; ".join(report.errors))
     supported = {
-        "mask_tracker": {"alpha_cc"},
-        "depth_camera": {"canonical_floor"},
-        "asset_lifter": {"procedural_proxy", "hunyuan3d_2"},
+        "mask_tracker": {"alpha_cc", "grounded_sam2"},
+        "depth_camera": {"canonical_floor", "moge2_metric"},
+        "asset_lifter": {"procedural_proxy", "hunyuan3d_2", "hunyuan3d_2_full"},
         "part_decomposer": {"passthrough"},
         "reasoner": {"heuristic_factorized", "vlm_factorized"},
         "visual_renderer": {"mujoco_egl"},
@@ -152,11 +154,56 @@ def _optional_kwargs(factory: Any, values: dict[str, Any]) -> dict[str, Any]:
     return {key: value for key, value in values.items() if key in parameters and value is not None}
 
 
+def _vlm_config(profile: PipelineProfile, options: ReconstructionOptions) -> Any:
+    config = RuntimeConfig.from_env().vlm
+    updates = {"base_url": options.vlm_url, "model": options.vlm_model or profile.reasoner.model_id}
+    return config.model_copy(
+        update={key: value for key, value in updates.items() if value is not None}
+    )
+
+
+def _make_tracker(profile: PipelineProfile, options: ReconstructionOptions, out_dir: Path) -> Any:
+    if profile.mask_tracker == "grounded_sam2":
+        return GroundedSam2Tracker(
+            device=options.device or "cuda:0",
+            vlm_config=_vlm_config(profile, options),
+            crop_out_dir=out_dir / "01_perception" / "crops",
+            mask_out_dir=out_dir / "01_perception" / "masks",
+        )
+    return AlphaConnectedComponentTracker(
+        **_optional_kwargs(
+            AlphaConnectedComponentTracker, {"crop_out_dir": out_dir / "01_perception" / "crops"}
+        )
+    )
+
+
+def _make_depth_estimator(
+    profile: PipelineProfile, options: ReconstructionOptions, out_dir: Path
+) -> Any:
+    if profile.depth_camera == "moge2_metric":
+        return MoGe2DepthEstimator(
+            device=options.device or "cuda:0",
+            pointcloud_out_dir=out_dir / "01_perception" / "pointclouds",
+        )
+    return CanonicalFloorDepthEstimator()
+
+
 def _make_lifter(
     profile: PipelineProfile, options: ReconstructionOptions, out_dir: Path
 ) -> AssetLifterProtocol:
     if profile.asset_lifter == "procedural_proxy":
         return ProceduralProxyLifter()
+    if profile.asset_lifter == "hunyuan3d_2_full":
+        return Hunyuan3DLifter(
+            repo_dir=resolve_hunyuan3d_dir(),
+            model_variant="full",
+            enable_paint=True,
+            octree_resolution=256,
+            num_inference_steps=30,
+            **_optional_kwargs(
+                Hunyuan3DLifter, {"out_dir": out_dir / "02_assets_3d", "device": options.device}
+            ),
+        )
     return Hunyuan3DLifter(
         repo_dir=resolve_hunyuan3d_dir(),
         **_optional_kwargs(
@@ -170,12 +217,7 @@ def _make_reasoner(
 ) -> FactorizedReasonerProtocol:
     if profile.reasoner.plugin_id == "heuristic_factorized":
         return HeuristicFactorizedReasoner()
-    config = RuntimeConfig.from_env().vlm
-    updates = {"base_url": options.vlm_url, "model": options.vlm_model or profile.reasoner.model_id}
-    config = config.model_copy(
-        update={key: value for key, value in updates.items() if value is not None}
-    )
-    return VlmFactorizedReasoner(client=OpenAICompatVlmClient(config=config))
+    return VlmFactorizedReasoner(client=OpenAICompatVlmClient(config=_vlm_config(profile, options)))
 
 
 def _execute_stages(
@@ -185,13 +227,14 @@ def _execute_stages(
     if options.num_steps < 1 or options.max_frames < 1:
         raise ValueError("num_steps and max_frames must be positive")
     out_dir.mkdir(parents=True, exist_ok=True)
-    tracker = AlphaConnectedComponentTracker(
-        **_optional_kwargs(
-            AlphaConnectedComponentTracker, {"crop_out_dir": out_dir / "01_perception" / "crops"}
-        )
-    )
+    tracker = _make_tracker(profile, options, out_dir)
     tracks = tracker.track(case, max_frames=options.max_frames)
-    depth = CanonicalFloorDepthEstimator().estimate(case)
+    depth_est = _make_depth_estimator(profile, options, out_dir)
+    depth = (
+        depth_est.estimate(case, tracks=tracks)
+        if "tracks" in inspect.signature(depth_est.estimate).parameters
+        else depth_est.estimate(case)
+    )
     assets = _make_lifter(profile, options, out_dir).lift(case, tracks, depth)
     parts = PassthroughPartDecomposer().decompose(assets)
     reasoner = _make_reasoner(profile, options)
@@ -266,8 +309,42 @@ def _scene_frame0_bounds(
 
 
 def _canonical_cameras(case: MvoikCase, stages: CaseStageArtifacts) -> list[CameraSpec]:
-    """Canonical MVOIK-4D / HAT-4D camera ring (49.1 deg FOV), scale-matched on input_0."""
+    """Use calibrated MoGe-2 input camera when available, else input-view scale-matched ring."""
     width, height = _render_dimensions(case)
+    if stages.depth.estimator_id == "moge2_metric":
+        in_cam = stages.depth.camera.model_copy(update={"width": width, "height": height})
+        target, _ = _scene_frame0_bounds(stages)
+        dist = max(
+            0.35,
+            float(np.linalg.norm(np.asarray(in_cam.position) - np.asarray(target))),
+        )
+        tx, ty, tz = target
+        cameras = [in_cam]
+        for name, az_deg, el_deg in (
+            ("eval_0", 0.0, 12.0),
+            ("eval_1", 90.0, 12.0),
+            ("eval_2", 180.0, 12.0),
+            ("eval_3", 45.0, 58.0),
+        ):
+            az = math.radians(az_deg)
+            el = math.radians(el_deg)
+            horiz = dist * math.cos(el)
+            cameras.append(
+                CameraSpec(
+                    name=name,
+                    position=(
+                        tx + horiz * math.sin(az),
+                        ty - horiz * math.cos(az),
+                        tz + dist * math.sin(el),
+                    ),
+                    target=target,
+                    fov_deg=in_cam.fov_deg,
+                    width=width,
+                    height=height,
+                )
+            )
+        return cameras
+
     fov_deg = 49.1
     target, scene_height = _scene_frame0_bounds(stages)
     obs_frac_h = _input_alpha_height_fraction(case)
@@ -285,7 +362,7 @@ def _canonical_cameras(case: MvoikCase, stages: CaseStageArtifacts) -> list[Came
         ("eval_3", 45.0, 58.0),
     )
     tx, ty, tz = target
-    cameras: list[CameraSpec] = []
+    cameras = []
     for name, az_deg, el_deg in specs:
         az = math.radians(az_deg)
         el = math.radians(el_deg)

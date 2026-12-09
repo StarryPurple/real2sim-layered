@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import importlib
+import importlib.util
 import json
 import re
 import sys
@@ -20,6 +21,7 @@ import trimesh
 from PIL import Image
 from scipy.ndimage import binary_erosion, distance_transform_edt
 from scipy.spatial import KDTree
+from scipy.spatial.transform import Rotation
 from trimesh.visual.texture import TextureVisuals
 
 from real2sim_layered.schemas import (
@@ -153,6 +155,85 @@ def _collision_hulls(mesh: trimesh.Trimesh, threshold: float, limit: int) -> lis
     ]
 
 
+def _extract_existing_texture(
+    mesh: trimesh.Trimesh,
+) -> tuple[np.ndarray, np.ndarray] | None:
+    visual = mesh.visual
+    if not isinstance(visual, TextureVisuals):
+        return None
+    uv = getattr(visual, "uv", None)
+    material = getattr(visual, "material", None)
+    image = getattr(material, "image", None) if material is not None else None
+    if image is None and material is not None:
+        image = getattr(material, "baseColorTexture", None)
+    if uv is None or image is None:
+        return None
+    uv_arr = np.asarray(uv, dtype=np.float32)
+    if uv_arr.shape != (len(mesh.vertices), 2) or not np.isfinite(uv_arr).all():
+        return None
+    tex = np.asarray(image.convert("RGB"), dtype=np.uint8)
+    return tex, uv_arr
+
+
+def _raster_xz_mask(
+    points: np.ndarray, lo: np.ndarray, hi: np.ndarray, grid: int = 40
+) -> np.ndarray:
+    span = np.maximum(hi - lo, 1e-4)
+    u = np.clip(((points[:, 0] - lo[0]) / span[0] * (grid - 1)).astype(int), 0, grid - 1)
+    v = np.clip(((points[:, 2] - lo[2]) / span[2] * (grid - 1)).astype(int), 0, grid - 1)
+    canvas = np.zeros((grid, grid), dtype=bool)
+    canvas[v, u] = True
+    return canvas
+
+
+def align_mesh_orientation_to_pointcloud(
+    mesh: trimesh.Trimesh, obs_points_world: np.ndarray
+) -> trimesh.Trimesh:
+    """Align mesh rotation in MuJoCo z-up coords to observed front-facing MoGe-2 point cloud."""
+    if len(obs_points_world) < 16 or mesh.is_empty:
+        return mesh
+    centered_obs = obs_points_world - np.median(obs_points_world, axis=0, keepdims=True)
+    obs_lo = np.percentile(centered_obs, 3.0, axis=0)
+    obs_hi = np.percentile(centered_obs, 97.0, axis=0)
+    obs_span = np.maximum(obs_hi - obs_lo, 0.02)
+    obs_mask = _raster_xz_mask(centered_obs, obs_lo, obs_hi)
+
+    sampled = trimesh.sample.sample_surface(mesh, 1500, seed=0)[0]
+    sample_v = np.asarray(sampled, dtype=np.float64)
+    sample_v = sample_v - sample_v.mean(axis=0, keepdims=True)
+
+    best_score = float("inf")
+    best_rot = np.eye(3, dtype=np.float64)
+    for yaw_deg in range(0, 360, 15):
+        for pitch_deg in (-15, 0, 15):
+            rot = Rotation.from_euler("zx", [yaw_deg, pitch_deg], degrees=True).as_matrix()
+            rv = sample_v @ rot.T
+            rv_lo = rv.min(axis=0)
+            rv_hi = rv.max(axis=0)
+            rv_span = np.maximum(rv_hi - rv_lo, 1e-4)
+            scale = float(np.median(obs_span[[0, 2]] / rv_span[[0, 2]]))
+            rv_scaled = rv * scale
+            # Front-facing hemisphere along camera viewing direction (+Y_w from -Y_w camera).
+            y_cut = float(np.percentile(rv_scaled[:, 1], 55.0))
+            front = rv_scaled[rv_scaled[:, 1] <= y_cut]
+            if len(front) < 16:
+                continue
+            dists, _ = KDTree(front).query(centered_obs)
+            chamfer = float(np.mean(dists)) / max(0.03, float(np.max(obs_span)))
+            pred_mask = _raster_xz_mask(front, obs_lo, obs_hi)
+            inter = float(np.logical_and(obs_mask, pred_mask).sum())
+            union = float(np.logical_or(obs_mask, pred_mask).sum())
+            iou_loss = 1.0 - (inter / max(1.0, union))
+            score = chamfer + 0.65 * iou_loss
+            if score < best_score:
+                best_score = score
+                best_rot = rot
+
+    aligned = mesh.copy()
+    aligned.vertices = np.asarray(aligned.vertices, dtype=np.float64) @ best_rot.T
+    return aligned
+
+
 def decompose_and_export_mesh(
     raw_mesh: trimesh.Trimesh,
     target_size_m: Vec3,
@@ -164,7 +245,7 @@ def decompose_and_export_mesh(
     coacd_threshold: float = 0.08,
     max_convex_hulls: int = 6,
 ) -> LiftedAssetRecord:
-    """Export centered metric visual geometry, photo UVs and convex collision assets."""
+    """Export centered metric visual geometry, photo/painted UVs and convex collision assets."""
     if not re.fullmatch(r"[A-Za-z0-9_-]+", asset_id):
         raise ValueError("asset_id must be a nonempty filesystem-safe identifier")
     if max_convex_hulls < 1 or not np.isfinite(coacd_threshold) or coacd_threshold <= 0:
@@ -177,11 +258,13 @@ def decompose_and_export_mesh(
     if cached is not None:
         return cached
     mesh = _normalized_mesh(raw_mesh, target_size_m, align_yup_to_zup)
-    texture, uv = (
-        _photo_texture(mesh, source_rgba_crop)
-        if source_rgba_crop is not None
-        else _vertex_texture(mesh)
-    )
+    existing_tex = _extract_existing_texture(mesh)
+    if existing_tex is not None:
+        texture, uv = existing_tex
+    elif source_rgba_crop is not None:
+        texture, uv = _photo_texture(mesh, source_rgba_crop)
+    else:
+        texture, uv = _vertex_texture(mesh)
     hulls = _collision_hulls(mesh, coacd_threshold, max_convex_hulls)
     out_dir.mkdir(parents=True, exist_ok=True)
     texture_path = out_dir / f"{asset_id}_texture.png"
@@ -427,14 +510,17 @@ def _prepare_rgba_square_pil(rgba_crop: np.ndarray, foreground_ratio: float = 0.
 
 @dataclass
 class Hunyuan3DLifter:
-    """Isolated-crop 3D mesh lifter (provides_scene_pose=False; requires depth/pose aligner)."""
+    """3D mesh + optional 360-deg texture lifter supporting mini-turbo and full Hunyuan3D-2."""
 
     repo_dir: Path | None = None
     out_dir: Path | None = None
     device: str | None = None
+    model_variant: str = "mini"
+    enable_paint: bool = False
     octree_resolution: int = 160
     num_inference_steps: int = 5
     _pipeline: Any = field(default=None, init=False, repr=False)
+    _paint_pipeline: Any = field(default=None, init=False, repr=False)
 
     def _load_pipeline(self) -> Any:
         if self._pipeline is not None:
@@ -445,22 +531,35 @@ class Hunyuan3DLifter:
         if self.repo_dir is None:
             raise RuntimeError("Hunyuan3D requires a source checkout")
         device = self.device or ("cuda" if torch.cuda.is_available() else "cpu")
-        allow_patterns = [
-            "config.json",
-            "hunyuan3d-dit-v2-mini-turbo/*.yaml",
-            "hunyuan3d-dit-v2-mini-turbo/*.safetensors",
-            "hunyuan3d-vae-v2-mini-turbo/*.yaml",
-            "hunyuan3d-vae-v2-mini-turbo/*.safetensors",
-        ]
+        if self.model_variant == "full":
+            repo_id = "tencent/Hunyuan3D-2"
+            dit_sub = "hunyuan3d-dit-v2-0"
+            vae_sub = "hunyuan3d-vae-v2-0"
+            allow_patterns = [
+                "config.json",
+                f"{dit_sub}/*",
+                f"{vae_sub}/*",
+            ]
+        else:
+            repo_id = "tencent/Hunyuan3D-2mini"
+            dit_sub = "hunyuan3d-dit-v2-mini-turbo"
+            vae_sub = "hunyuan3d-vae-v2-mini-turbo"
+            allow_patterns = [
+                "config.json",
+                f"{dit_sub}/*.yaml",
+                f"{dit_sub}/*.safetensors",
+                f"{vae_sub}/*.yaml",
+                f"{vae_sub}/*.safetensors",
+            ]
         try:
             checkpoint = snapshot_download(
-                "tencent/Hunyuan3D-2mini",
+                repo_id,
                 allow_patterns=allow_patterns,
                 local_files_only=True,
             )
         except Exception:
             checkpoint = snapshot_download(
-                "tencent/Hunyuan3D-2mini",
+                repo_id,
                 allow_patterns=allow_patterns,
             )
         checkout = str(self.repo_dir.resolve())
@@ -472,28 +571,78 @@ class Hunyuan3DLifter:
                 ).Hunyuan3DDiTFlowMatchingPipeline
                 pipeline = pipeline_class.from_pretrained(
                     checkpoint,
-                    subfolder="hunyuan3d-dit-v2-mini-turbo",
+                    subfolder=dit_sub,
                     use_safetensors=True,
                     device=device,
                     dtype=torch.float32 if device == "cpu" else torch.float16,
                 )
                 pipeline.vae = type(pipeline.vae).from_pretrained(
                     checkpoint,
-                    subfolder="hunyuan3d-vae-v2-mini-turbo",
+                    subfolder=vae_sub,
                     use_safetensors=True,
                     device=device,
                     dtype=torch.float32 if device == "cpu" else torch.float16,
                 )
-                pipeline.enable_flashvdm()
+                if hasattr(pipeline, "enable_flashvdm") and self.model_variant != "full":
+                    pipeline.enable_flashvdm()
                 self._pipeline = pipeline
         finally:
             sys.path.remove(checkout)
         return self._pipeline
 
-    def _lift_crop(self, crop: np.ndarray, directory: Path, entity_id: str) -> LiftedAssetRecord:
+    def _try_paint_mesh(self, raw_mesh: trimesh.Trimesh, crop_pil: Image.Image) -> trimesh.Trimesh:
+        if not self.enable_paint or self.repo_dir is None:
+            return raw_mesh
+        if importlib.util.find_spec("custom_rasterizer") is None:
+            return raw_mesh
+        checkout = str(self.repo_dir.resolve())
+        sys.path.insert(0, checkout)
+        try:
+            with _hunyuan_import_shims():
+                if self._paint_pipeline is None:
+                    paint_cls = importlib.import_module("hy3dgen.texgen").Hunyuan3DPaintPipeline
+                    self._paint_pipeline = paint_cls.from_pretrained("tencent/Hunyuan3D-2")
+                painted = self._paint_pipeline(raw_mesh, image=crop_pil)
+                if isinstance(painted, trimesh.Trimesh):
+                    return painted
+        except Exception as exc:
+            warnings.warn(
+                f"Hunyuan3D paint skipped ({exc}); falling back to photo UV texture",
+                RuntimeWarning,
+                stacklevel=2,
+            )
+        finally:
+            if checkout in sys.path:
+                sys.path.remove(checkout)
+        return raw_mesh
+
+    def _lift_crop(
+        self,
+        crop: np.ndarray,
+        directory: Path,
+        entity_id: str,
+        *,
+        target_size_m: Vec3 = (0.12, 0.12, 0.12),
+        obs_points_world: np.ndarray | None = None,
+    ) -> LiftedAssetRecord:
+        obs_sig = (
+            hashlib.sha256(np.ascontiguousarray(obs_points_world).tobytes()).hexdigest()[:16]
+            if obs_points_world is not None and len(obs_points_world) > 0
+            else None
+        )
         signature = hashlib.sha256(
             crop.tobytes()
-            + repr((crop.shape, self.octree_resolution, self.num_inference_steps)).encode()
+            + repr(
+                (
+                    crop.shape,
+                    self.model_variant,
+                    self.enable_paint,
+                    self.octree_resolution,
+                    self.num_inference_steps,
+                    target_size_m,
+                    obs_sig,
+                )
+            ).encode()
         ).hexdigest()
         meta_path = directory / f"{entity_id}_meta.json"
         if meta_path.is_file():
@@ -505,13 +654,15 @@ class Hunyuan3DLifter:
         pipeline = self._load_pipeline()
         meshes: list[Any] = []
         last_error: RuntimeError | None = None
+        used_pil = _prepare_rgba_square_pil(crop, foreground_ratio=0.85)
         for ratio, octree_res in (
             (0.85, self.octree_resolution),
             (0.70, min(128, self.octree_resolution)),
         ):
+            used_pil = _prepare_rgba_square_pil(crop, foreground_ratio=ratio)
             try:
                 meshes = pipeline(
-                    image=_prepare_rgba_square_pil(crop, foreground_ratio=ratio),
+                    image=used_pil,
                     num_inference_steps=self.num_inference_steps,
                     octree_resolution=octree_res,
                     output_type="trimesh",
@@ -526,13 +677,18 @@ class Hunyuan3DLifter:
             if last_error is None:
                 raise RuntimeError("Hunyuan3D did not return a triangle mesh")
         else:
-            raw_mesh = meshes[0]
+            raw_mesh = self._try_paint_mesh(meshes[0], used_pil)
+        align_y2z = True
+        if obs_points_world is not None and len(obs_points_world) >= 16:
+            raw_mesh = _normalized_mesh(raw_mesh, target_size_m, True)
+            raw_mesh = align_mesh_orientation_to_pointcloud(raw_mesh, obs_points_world)
+            align_y2z = False
         asset = decompose_and_export_mesh(
             raw_mesh,
-            (0.12, 0.12, 0.12),
+            target_size_m,
             directory,
             entity_id,
-            align_yup_to_zup=True,
+            align_yup_to_zup=align_y2z,
             source_rgba_crop=crop,
         )
         payload = json.loads(meta_path.read_text())
@@ -543,9 +699,9 @@ class Hunyuan3DLifter:
     @property
     def capability(self) -> SlotCapabilitySpec:
         return SlotCapabilitySpec(
-            plugin_id="hunyuan3d_2",
+            plugin_id="hunyuan3d_2_full" if self.model_variant == "full" else "hunyuan3d_2",
             slot="asset_lifter",
-            provides_scene_pose=False,
+            provides_scene_pose=self.model_variant == "full",
             provides_parts=False,
             handles_occlusion=False,
         )
@@ -568,17 +724,36 @@ class Hunyuan3DLifter:
             case.case_id
         )
         assets = {}
+        has_metric_poses = bool(depth.positions_3d_by_instance)
         for entity_id in tracks.instance_ids or ["entity_0"]:
             crop = _entity_crop(case, tracks, entity_id)
-            asset = self._lift_crop(crop, directory, entity_id)
+            target_size = depth.sizes_3d_by_instance.get(entity_id, (0.12, 0.12, 0.12))
+            pc_path = depth.pointcloud_paths_by_instance.get(entity_id)
+            obs_pts = np.load(pc_path) if pc_path is not None and pc_path.is_file() else None
+            asset = self._lift_crop(
+                crop,
+                directory,
+                entity_id,
+                target_size_m=target_size,
+                obs_points_world=obs_pts,
+            )
+            traj = depth.positions_3d_by_instance.get(entity_id)
+            scene_pos = (
+                traj[0][1]
+                if traj
+                else _lift_position(case, tracks, entity_id, depth.floor_z_m, asset.size_m)
+            )
             assets[entity_id] = asset.model_copy(
                 update={
-                    "scene_position": _lift_position(
-                        case, tracks, entity_id, depth.floor_z_m, asset.size_m
-                    ),
+                    "scene_position": scene_pos,
+                    "scene_quat_wxyz": (1.0, 0.0, 0.0, 0.0),
                 }
             )
-        return LiftedAssetBundle(lifter_id=self.capability.plugin_id, assets=assets)
+        return LiftedAssetBundle(
+            lifter_id=self.capability.plugin_id,
+            provides_scene_pose=has_metric_poses,
+            assets=assets,
+        )
 
 
 @dataclass

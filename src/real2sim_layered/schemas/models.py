@@ -112,6 +112,9 @@ class InstanceTrackBundle(BaseModel):
     anomalous_occlusion_pairs: list[tuple[str, str]] = Field(default_factory=list)
     centroids_px_by_instance: dict[str, list[tuple[float, float]]] = Field(default_factory=dict)
     cropped_rgba_paths: dict[str, Path] = Field(default_factory=dict)
+    labels_by_instance: dict[str, str] = Field(default_factory=dict)
+    mask_paths_by_instance: dict[str, dict[int, Path]] = Field(default_factory=dict)
+    best_frame_by_instance: dict[str, int] = Field(default_factory=dict)
     tracker_id: str = "unspecified"
 
 
@@ -126,6 +129,9 @@ class CameraDepthBundle(BaseModel):
         default_factory=lambda: CameraSpec(name="input", position=(0.0, -1.2, 0.55))
     )
     depth_stats_m: dict[str, tuple[float, float]] = Field(default_factory=dict)
+    positions_3d_by_instance: dict[str, list[tuple[int, Vec3]]] = Field(default_factory=dict)
+    sizes_3d_by_instance: dict[str, Vec3] = Field(default_factory=dict)
+    pointcloud_paths_by_instance: dict[str, Path] = Field(default_factory=dict)
 
 
 class LiftedAssetRecord(BaseModel):

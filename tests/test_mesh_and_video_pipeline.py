@@ -765,3 +765,101 @@ def test_hollow_shell_with_mesh_renders_textured_visual_and_invisible_walls(
     ]
     assert wall_groups
     assert all(g == 3 for g in wall_groups)
+
+
+def test_align_mesh_orientation_to_pointcloud_recovers_long_axis() -> None:
+    from real2sim_layered.tools import align_mesh_orientation_to_pointcloud
+
+    # Mesh elongated along Y_w, observed point cloud elongated along X_w (90-deg yaw offset).
+    raw = trimesh.creation.box(extents=(0.04, 0.20, 0.04))
+    rng = np.random.default_rng(7)
+    obs = np.column_stack(
+        (
+            rng.uniform(-0.10, 0.10, 400),
+            rng.uniform(-0.02, 0.0, 400),
+            rng.uniform(-0.02, 0.02, 400),
+        )
+    )
+    aligned = align_mesh_orientation_to_pointcloud(raw, obs)
+    assert aligned.extents[0] > aligned.extents[1] * 2.5
+
+
+def test_vlm_grounding_locks_moge2_metric_3d_trajectories() -> None:
+    from real2sim_layered.schemas import CameraDepthBundle
+    from real2sim_layered.tools.vlm import _preserve_part_geometry
+
+    ir = _scene(PartSpec(part_id="entity_0_body", label="block"))
+    ir.entities[0].entity_id = "entity_0"
+    ir.entities[0].keyframes = [
+        KeyframePose(frame_idx=0, position=(0.25, 0.25, 0.25)),
+        KeyframePose(frame_idx=11, position=(-0.25, -0.25, 0.25)),
+    ]
+    depth = CameraDepthBundle(
+        estimator_id="moge2_metric",
+        floor_z_m=0.0,
+        positions_3d_by_instance={"entity_0": [(0, (0.02, 0.01, 0.22)), (11, (0.02, 0.01, 0.05))]},
+    )
+    grounded = _preserve_part_geometry(ir, {}, depth=depth)
+    kfs = grounded.entities[0].keyframes
+    assert len(kfs) == 2
+    assert kfs[0].position == pytest.approx((0.02, 0.01, 0.22), abs=1e-4)
+    assert kfs[1].position == pytest.approx((0.02, 0.01, 0.05), abs=1e-4)
+
+
+def test_autonomous_unsupported_drop_activates_l3_autonomous() -> None:
+    from real2sim_layered.agent import execute_factorized_scene
+    from real2sim_layered.schemas import (
+        ActivationMode,
+        ForcingKind,
+        PipelineProfile,
+        ReasonerProfile,
+    )
+    from real2sim_layered.sim import build_backend_registry
+    from real2sim_layered.tools import build_slot_capabilities
+
+    ir = FactorizedSceneIR(
+        case_token="drop_test",
+        num_frames=20,
+        fps=10.0,
+        floor_z_m=0.0,
+        entities=[
+            EntitySpec(
+                entity_id="block",
+                label="falling_block",
+                forcing=ForcingKind.AUTONOMOUS,
+                is_kinematic_carrier=False,
+                parts=[PartSpec(part_id="block_body", label="body", size_m=(0.08, 0.08, 0.08))],
+                keyframes=[
+                    KeyframePose(frame_idx=0, position=(0.0, 0.0, 0.25)),
+                    KeyframePose(frame_idx=19, position=(0.0, 0.0, 0.05)),
+                ],
+            )
+        ],
+    )
+    profile = PipelineProfile(
+        profile_name="test_l3",
+        mask_tracker="alpha_cc",
+        depth_camera="canonical_floor",
+        asset_lifter="procedural_proxy",
+        part_decomposer="passthrough",
+        reasoner=ReasonerProfile(plugin_id="heuristic_factorized", max_refinement_rounds=0),
+        physics_backend="mujoco",
+        visual_renderer="mujoco_egl",
+    )
+    caps = build_slot_capabilities()
+    active = {
+        "mask_tracker": caps["alpha_cc"],
+        "depth_camera": caps["canonical_floor"],
+        "asset_lifter": caps["procedural_proxy"],
+        "part_decomposer": caps["passthrough"],
+        "reasoner": caps["heuristic_factorized"],
+        "visual_renderer": caps["mujoco_egl"],
+    }
+    result = execute_factorized_scene(
+        ir,
+        profile,
+        build_backend_registry(),
+        slot_caps=active,
+        num_steps=200,
+    )
+    assert result.committed_modes["block"] == ActivationMode.L3_AUTONOMOUS

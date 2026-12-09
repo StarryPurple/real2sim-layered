@@ -28,6 +28,7 @@ from real2sim_layered.schemas import (
     StiffnessTier,
     TopologyKind,
 )
+from real2sim_layered.tools.depth_moge import MoGe2DepthEstimator
 from real2sim_layered.tools.geometry import (
     CanonicalFloorDepthEstimator,
     Hunyuan3DLifter,
@@ -38,6 +39,7 @@ from real2sim_layered.tools.geometry import (
     Sam3DObjectsLifter,
 )
 from real2sim_layered.tools.mvoik4d import anonymize_case_token
+from real2sim_layered.tools.sam2_tracker import GroundedSam2Tracker
 from real2sim_layered.tools.trackers import (
     AlphaConnectedComponentTracker,
     Sam2BidirectionalTracker,
@@ -327,12 +329,15 @@ def build_slot_capabilities() -> dict[str, SlotCapabilitySpec]:
     """Return canonical capability declarations for all built-in tool plugin IDs."""
     specs = [
         AlphaConnectedComponentTracker().capability,
+        GroundedSam2Tracker().capability,
         Sam2BidirectionalTracker(plugin_name="sam2_bidir").capability,
         Sam2BidirectionalTracker(plugin_name="sam3").capability,
         CanonicalFloorDepthEstimator().capability,
         MoGeMetricDepthEstimator().capability,
+        MoGe2DepthEstimator().capability,
         ProceduralProxyLifter().capability,
         Hunyuan3DLifter().capability,
+        Hunyuan3DLifter(model_variant="full", enable_paint=True).capability,
         Sam3DObjectsLifter().capability,
         PassthroughPartDecomposer().capability,
         PartFieldDecomposer().capability,

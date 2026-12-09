@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from real2sim_layered.tools.depth_moge import MoGe2DepthEstimator
 from real2sim_layered.tools.geometry import (
     CanonicalFloorDepthEstimator,
     Hunyuan3DLifter,
@@ -10,6 +11,7 @@ from real2sim_layered.tools.geometry import (
     PassthroughPartDecomposer,
     ProceduralProxyLifter,
     Sam3DObjectsLifter,
+    align_mesh_orientation_to_pointcloud,
 )
 from real2sim_layered.tools.mvoik4d import (
     DEFAULT_PROBE_MANIFEST,
@@ -27,6 +29,7 @@ from real2sim_layered.tools.reasoners import (
     VlmFactorizedReasoner,
     build_slot_capabilities,
 )
+from real2sim_layered.tools.sam2_tracker import GroundedSam2Tracker
 from real2sim_layered.tools.trackers import (
     AlphaConnectedComponentTracker,
     Sam2BidirectionalTracker,
@@ -45,8 +48,10 @@ __all__ = [
     "AlphaConnectedComponentTracker",
     "CanonicalFloorDepthEstimator",
     "ChatCompletionsClient",
+    "GroundedSam2Tracker",
     "HeuristicFactorizedReasoner",
     "Hunyuan3DLifter",
+    "MoGe2DepthEstimator",
     "MoGeMetricDepthEstimator",
     "OpenAICompatVlmClient",
     "PartFieldDecomposer",
@@ -55,6 +60,7 @@ __all__ = [
     "Sam2BidirectionalTracker",
     "Sam3DObjectsLifter",
     "VlmFactorizedReasoner",
+    "align_mesh_orientation_to_pointcloud",
     "anonymize_case_token",
     "build_slot_capabilities",
     "compute_union_alpha_bbox",

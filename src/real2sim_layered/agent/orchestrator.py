@@ -7,6 +7,7 @@ than claiming a visual reconstruction loss. Calibrated callers can use the publi
 
 from __future__ import annotations
 
+import itertools
 import math
 from dataclasses import dataclass, field
 
@@ -26,8 +27,10 @@ from real2sim_layered.schemas.ir import (
     DiagnosticRevision,
     EntitySpec,
     FactorizedSceneIR,
+    ForcingKind,
     HandoverState,
     HandoverWindow,
+    InterfaceKind,
     ObservabilityKind,
     PhysicsDiagnostics,
     WorthinessVerdict,
@@ -382,6 +385,96 @@ def execute_factorized_scene(
     return result
 
 
+def _entity_box_at_frame(entity: EntitySpec, frame_idx: float) -> tuple[Vec3, Vec3] | None:
+    if not entity.keyframes or not entity.parts:
+        return None
+    ordered = sorted(entity.keyframes, key=lambda pose: pose.frame_idx)
+    if frame_idx <= ordered[0].frame_idx:
+        pos = ordered[0].position
+    elif frame_idx >= ordered[-1].frame_idx:
+        pos = ordered[-1].position
+    else:
+        pos = ordered[-1].position
+        for left, right in itertools.pairwise(ordered):
+            if left.frame_idx <= frame_idx <= right.frame_idx:
+                span = max(1, right.frame_idx - left.frame_idx)
+                t = (frame_idx - left.frame_idx) / float(span)
+                pos = (
+                    left.position[0] + t * (right.position[0] - left.position[0]),
+                    left.position[1] + t * (right.position[1] - left.position[1]),
+                    left.position[2] + t * (right.position[2] - left.position[2]),
+                )
+                break
+    half = (
+        max(part.size_m[0] for part in entity.parts) * 0.5,
+        max(part.size_m[1] for part in entity.parts) * 0.5,
+        max(part.size_m[2] for part in entity.parts) * 0.5,
+    )
+    return pos, half
+
+
+def _kinematic_physical_violations(ir: FactorizedSceneIR) -> tuple[float, float]:
+    """Measure unsupported floating and inter-body overlap of pure kinematic playback."""
+    autonomous = [
+        entity
+        for entity in ir.entities
+        if entity.forcing == ForcingKind.AUTONOMOUS and not entity.is_kinematic_carrier
+    ]
+    if not autonomous:
+        return 0.0, 0.0
+    sample_frames = sorted(
+        {pose.frame_idx for entity in ir.entities for pose in entity.keyframes}
+    ) or [0]
+    hollow_owners = {
+        entity.entity_id
+        for entity in ir.entities
+        if any(part.interface == InterfaceKind.HOLLOW_CAVITY for part in entity.parts)
+    }
+
+    floating_checks = 0
+    floating_hits = 0
+    max_norm_overlap = 0.0
+    for frame in sample_frames:
+        boxes = {
+            entity.entity_id: box
+            for entity in ir.entities
+            if (box := _entity_box_at_frame(entity, float(frame))) is not None
+        }
+        for entity in autonomous:
+            box = boxes.get(entity.entity_id)
+            if box is None:
+                continue
+            floating_checks += 1
+            pos, half = box
+            bottom_z = pos[2] - half[2]
+            if bottom_z > ir.floor_z_m + 0.028:
+                supported = any(
+                    oid != entity.entity_id
+                    and abs(opos[0] - pos[0]) <= (ohalf[0] + half[0])
+                    and abs(opos[1] - pos[1]) <= (ohalf[1] + half[1])
+                    and abs((opos[2] + ohalf[2]) - bottom_z) <= 0.03
+                    for oid, (opos, ohalf) in boxes.items()
+                )
+                if not supported:
+                    floating_hits += 1
+        entity_ids = list(boxes)
+        for i, aid in enumerate(entity_ids):
+            for bid in entity_ids[i + 1 :]:
+                if aid in hollow_owners or bid in hollow_owners:
+                    continue
+                (pa, ha), (pb, hb) = boxes[aid], boxes[bid]
+                ox = (ha[0] + hb[0]) - abs(pa[0] - pb[0])
+                oy = (ha[1] + hb[1]) - abs(pa[1] - pb[1])
+                oz = (ha[2] + hb[2]) - abs(pa[2] - pb[2])
+                if ox > 0.006 and oy > 0.006 and oz > 0.006:
+                    pen = min(ox, oy, oz)
+                    scale = max(0.03, min(*ha, *hb) * 2.0)
+                    max_norm_overlap = max(max_norm_overlap, min(0.5, pen / scale))
+
+    floating_ratio = floating_hits / float(floating_checks) if floating_checks > 0 else 0.0
+    return floating_ratio, max_norm_overlap
+
+
 def _run_replay(
     ir: FactorizedSceneIR, backend: PhysicsBackendProtocol, num_steps: int
 ) -> PhysicsDiagnostics:
@@ -391,4 +484,11 @@ def _run_replay(
         entity.is_kinematic_carrier = True
     session = backend.compile(replay)
     session.step(num_steps)
-    return session.read_diagnostics(num_steps)
+    diag = session.read_diagnostics(num_steps)
+    floating_ratio, norm_overlap = _kinematic_physical_violations(ir)
+    return diag.model_copy(
+        update={
+            "floating_ratio": max(diag.floating_ratio, floating_ratio),
+            "scale_normalized_max_pen": max(diag.scale_normalized_max_pen, norm_overlap),
+        }
+    )

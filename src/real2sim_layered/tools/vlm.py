@@ -24,6 +24,7 @@ from real2sim_layered.schemas import (
     HollowShellSpec,
     InstanceTrackBundle,
     InterfaceKind,
+    KeyframePose,
     MechanicsConstraintKind,
     MultiGranularityPartGraph,
     MvoikCase,
@@ -167,12 +168,44 @@ def _normalize_ir_mechanics(ir: FactorizedSceneIR) -> FactorizedSceneIR:
     return revised
 
 
-def _preserve_part_geometry(
-    ir: FactorizedSceneIR, sources: Mapping[str, PartGeometryNode | PartSpec]
+def _ground_keyframes_from_depth(
+    ir: FactorizedSceneIR, depth: CameraDepthBundle | None
 ) -> FactorizedSceneIR:
-    """Restore lifted 3D meshes/textures and normalize omitted mechanics specs."""
+    """Lock tracked entities to real MoGe-2 metric 3D trajectories so VLM never hallucinates poses."""
+    if depth is None or not depth.positions_3d_by_instance:
+        return ir
+    revised = ir.model_copy(deep=True)
+    for entity in revised.entities:
+        traj = depth.positions_3d_by_instance.get(entity.entity_id)
+        if not traj and entity.split_parent_id:
+            traj = depth.positions_3d_by_instance.get(entity.split_parent_id)
+        if not traj:
+            continue
+        # Subsample to at most 8 evenly spaced real 3D keyframes while keeping exact endpoints.
+        if len(traj) > 8:
+            picks = sorted({round(i * (len(traj) - 1) / 7) for i in range(8)})
+            traj = [traj[p] for p in picks]
+        entity.keyframes = [
+            KeyframePose(
+                frame_idx=int(frame_idx),
+                position=(float(pos[0]), float(pos[1]), max(depth.floor_z_m + 0.01, float(pos[2]))),
+                quat_wxyz=(1.0, 0.0, 0.0, 0.0),
+                scale=(1.0, 1.0, 1.0),
+            )
+            for frame_idx, pos in traj
+        ]
+    return revised
+
+
+def _preserve_part_geometry(
+    ir: FactorizedSceneIR,
+    sources: Mapping[str, PartGeometryNode | PartSpec],
+    *,
+    depth: CameraDepthBundle | None = None,
+) -> FactorizedSceneIR:
+    """Restore lifted 3D meshes/textures, ground real MoGe-2 3D trajectories, and normalize IR."""
     if not sources:
-        return _normalize_ir_mechanics(ir)
+        return _normalize_ir_mechanics(_ground_keyframes_from_depth(ir, depth))
     revised = ir.model_copy(deep=True)
     by_entity: dict[str, list[PartGeometryNode | PartSpec]] = {}
     for source in sources.values():
@@ -194,7 +227,7 @@ def _preserve_part_geometry(
             geometry = source.model_dump(include=set(_GEOMETRY_FIELDS))
             geometry["rgba"] = source.rgba if isinstance(source, PartSpec) else source.mean_rgba
             entity.parts[index] = PartSpec.model_validate(part.model_dump() | geometry)
-    return _normalize_ir_mechanics(revised)
+    return _normalize_ir_mechanics(_ground_keyframes_from_depth(revised, depth))
 
 
 def _perception_context(
@@ -206,6 +239,8 @@ def _perception_context(
     context: dict[str, Any] = {}
     if tracks is not None:
         context["detected_entity_ids"] = tracks.instance_ids
+        if tracks.labels_by_instance:
+            context["detected_labels_by_instance"] = tracks.labels_by_instance
         context["centroids_px_by_instance"] = {
             entity_id: [
                 {"frame_idx": frame, "centroid_px": centroid}
@@ -228,7 +263,10 @@ def _perception_context(
         }
         context["internal_adjacency"] = parts.internal_adjacency
     if depth is not None:
-        context["camera_depth"] = depth.model_dump(mode="json", exclude={"estimator_id"})
+        context["camera_depth"] = depth.model_dump(
+            mode="json",
+            exclude={"estimator_id", "pointcloud_paths_by_instance"},
+        )
     return json.dumps(context)
 
 
@@ -343,9 +381,9 @@ Required JSON schema (output ONLY valid JSON, no markdown, no explanation):
   "notes": []
 }
 Rules:
-- Keep JSON compact: emit at most 4 keyframes per entity (evenly spaced across [0, num_frames-1]).
-- Keep coordinates within tabletop workspace: x in [-0.28, 0.28], y in [-0.20, 0.20], z >= floor_z_m + size_m[2]/2 + 0.005 (z <= 0.45).
-- For gravity/free-fall/dropping/toppling/bouncing scenes without continuous grasping, set forcing="autonomous" so L3 physics activates.
+- Keep JSON compact: emit at most 4 keyframes per entity (if positions_3d_by_instance is provided in Perception, mirror those metric coordinates directly).
+- Distinguish active kinematic tools / hand-held drivers (e.g. knife, pressing rod, lifted cup) with is_kinematic_carrier=true and forcing="agent_grasp" or "tool_mediated", vs physical targets (e.g. falling block, squished ball, uncovered ball, cut apple) with is_kinematic_carrier=false and forcing="autonomous".
+- For gravity/free-fall/dropping/toppling/bouncing/compression targets, set forcing="autonomous" and is_kinematic_carrier=false so L3 physics activates.
 - For fluid/combustion/syringe/pouring scenes outside solid mechanics, set part constitutive="fluid_or_multiphysics" so the engine routes to L0_OOD.
 - For hollow container containment (cups/lids covering objects), set constitutive="rigid", interface="hollow_cavity", and include hollow_shell={"container_part_id": "...", "occupant_entity_id": "...", "open_face": "-z"}.
 - For cutting/splitting into 2 halves, emit 2 entities with topology="fission_split", split_parent_id="parent", and a cohesive_interface constraint with release_frame.
@@ -458,7 +496,7 @@ class OpenAICompatVlmClient:
             for nodes in (parts.parts_by_entity.values() if parts is not None else [])
             for node in nodes
         }
-        return _preserve_part_geometry(ir, sources)
+        return _preserve_part_geometry(ir, sources, depth=depth)
 
     def refine_ir(
         self,
