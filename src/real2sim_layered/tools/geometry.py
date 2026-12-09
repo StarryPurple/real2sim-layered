@@ -427,11 +427,21 @@ def _hunyuan_import_shims() -> Iterator[None]:
 
     model_class = cast(Any, Dinov2Model)
     original = model_class._load_from_state_dict
+    diff_cls: Any = None
+    orig_from_pretrained: Any = None
+    if importlib.util.find_spec("diffusers") is not None:
+        diff_cls = cast(Any, importlib.import_module("diffusers").DiffusionPipeline)
+        orig_from_pretrained = diff_cls.from_pretrained.__func__
 
     def load(model: Any, state: dict[str, Any], prefix: str, *args: Any, **kwargs: Any) -> Any:
         if any(".attention.q_proj." in name for name in model.state_dict()):
             _remap_dino_state(state, prefix)
         return original(model, state, prefix, *args, **kwargs)
+
+    def trust_local_custom(cls: Any, *args: Any, **kwargs: Any) -> Any:
+        if "custom_pipeline" in kwargs:
+            kwargs.setdefault("trust_remote_code", True)
+        return orig_from_pretrained(cls, *args, **kwargs)
 
     replacements = {
         "pymeshlab": {"MeshSet": _UnavailableMeshFilter, "Mesh": _UnavailableMeshFilter},
@@ -439,6 +449,8 @@ def _hunyuan_import_shims() -> Iterator[None]:
     }
     installed = []
     model_class._load_from_state_dict = load
+    if diff_cls is not None:
+        diff_cls.from_pretrained = classmethod(trust_local_custom)
     try:
         for name, attributes in replacements.items():
             if name not in sys.modules:
@@ -449,6 +461,8 @@ def _hunyuan_import_shims() -> Iterator[None]:
         yield
     finally:
         model_class._load_from_state_dict = original
+        if diff_cls is not None and orig_from_pretrained is not None:
+            diff_cls.from_pretrained = classmethod(orig_from_pretrained)
         for name in installed:
             del sys.modules[name]
 
