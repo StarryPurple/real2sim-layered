@@ -5,7 +5,6 @@ from __future__ import annotations
 from pathlib import Path
 from typing import Any
 
-import pytest
 from PIL import Image
 
 from real2sim_layered.schemas import (
@@ -182,7 +181,7 @@ def test_normalize_part_scales_continuum_spacing_and_depth_ray_snap() -> None:
     assert float(world[~fg, 2].std()) < 0.015
 
 
-def test_mask_bbox_backprojection_contact_closure_and_bilateral_weld() -> None:
+def test_mask_bbox_backprojection_and_bilateral_weld_preservation() -> None:
     import numpy as np
 
     from real2sim_layered.agent.orchestrator import SceneExecutionResult
@@ -198,11 +197,7 @@ def test_mask_bbox_backprojection_contact_closure_and_bilateral_weld() -> None:
         PreflightOutcome,
         PreflightReport,
     )
-    from real2sim_layered.tools.depth_moge import (
-        MoGe2DepthEstimator,
-        _mask_bbox_3d,
-        _WorldCalibration,
-    )
+    from real2sim_layered.tools.depth_moge import _mask_bbox_3d, _WorldCalibration
     from real2sim_layered.tools.vlm import _normalize_ir_mechanics
 
     calib = _WorldCalibration(
@@ -220,17 +215,10 @@ def test_mask_bbox_backprojection_contact_closure_and_bilateral_weld() -> None:
     assert res is not None
     center, (w_m, d_m, h_m) = res
     assert abs(center[0]) < 1e-4
-    # Full 3D thickness must never choke image-plane width/height.
     assert d_m >= max(w_m, h_m) - 1e-6
     assert h_m > w_m * 1.8
 
-    # Residual 20mm vertical gap between touching tongs and cup closes to zero.
-    shift = MoGe2DepthEstimator._close_residual_aabb_gap(
-        (0.0, 0.0, 0.05), (0.06, 0.06, 0.08), (0.0, 0.0, 0.15), (0.06, 0.04, 0.08)
-    )
-    assert shift[2] < -0.02
-
-    # Bilateral coupling keeps carried target dynamic and adds contact exclusion during grasp.
+    # Bilateral coupling keeps carried target dynamic without silently muting collisions.
     ir = FactorizedSceneIR(
         case_token="clip_0029",
         num_frames=20,
@@ -262,7 +250,7 @@ def test_mask_bbox_backprojection_contact_closure_and_bilateral_weld() -> None:
     )
     norm = _normalize_ir_mechanics(ir)
     assert norm.entities[1].is_kinematic_carrier is False
-    assert any(
+    assert not any(
         c.kind == MechanicsConstraintKind.PAIRWISE_CONTACT_EXCLUSION for c in norm.constraints
     )
     exec_res = SceneExecutionResult(
@@ -277,63 +265,115 @@ def test_mask_bbox_backprojection_contact_closure_and_bilateral_weld() -> None:
     assert render_ir.entities[1].is_kinematic_carrier is False
 
 
-def test_seat_touching_meshes_closes_exact_3d_surface_gap(tmp_path: Path) -> None:
+def test_ray_contact_invariant_non_circular_and_non_penetrating() -> None:
     import numpy as np
-    import trimesh
 
+    from real2sim_layered.agent import resolve_ray_consistent_contacts
     from real2sim_layered.schemas import (
         CameraDepthBundle,
         CameraSpec,
-        InstanceTrackBundle,
-        LiftedAssetBundle,
-        LiftedAssetRecord,
+        EntitySpec,
+        FactorizedSceneIR,
+        KeyframePose,
+        MechanicsConstraintKind,
+        MechanicsConstraintSpec,
+        PartSpec,
     )
-    from real2sim_layered.tools import seat_touching_meshes_in_depth
+    from real2sim_layered.sim.backends import MuJoCoBackend
 
-    cup_path = tmp_path / "cup.obj"
-    tongs_path = tmp_path / "tongs.obj"
-    far_path = tmp_path / "far.obj"
-    trimesh.creation.cylinder(radius=0.04, height=0.10, sections=16).export(str(cup_path))
-    trimesh.creation.box(extents=(0.04, 0.02, 0.08)).export(str(tongs_path))
-    trimesh.creation.box(extents=(0.05, 0.05, 0.05)).export(str(far_path))
-
-    # Masks: cup and tongs share exact 1-px touching boundary; far is 10px away (not touching).
-    m_cup = np.zeros((64, 64), dtype=np.uint8)
-    m_cup[30:55, 20:40] = 255
-    m_tongs = np.zeros((64, 64), dtype=np.uint8)
-    m_tongs[10:30, 24:36] = 255
-    m_far = np.zeros((64, 64), dtype=np.uint8)
-    m_far[30:50, 50:62] = 255
-    p_cup, p_tongs, p_far = tmp_path / "mc.png", tmp_path / "mt.png", tmp_path / "mf.png"
-    for arr, path in ((m_cup, p_cup), (m_tongs, p_tongs), (m_far, p_far)):
-        Image.fromarray(arr, mode="L").save(path)
-
-    tracks = InstanceTrackBundle(
-        cutoff_frame=2,
-        frame_indices=[0, 1],
-        instance_ids=["cup", "tongs", "far"],
-        mask_paths_by_instance={"cup": {0: p_cup}, "tongs": {0: p_tongs}, "far": {0: p_far}},
-    )
-    # Cup top z = 0.05 + 0.05 = 0.10; tongs bottom z = 0.15 - 0.04 = 0.11 -> 10mm empty gap!
+    cam_pos = np.array([0.0, -1.0, 0.15])
     depth = CameraDepthBundle(
         estimator_id="moge2_metric",
-        camera=CameraSpec(name="input", position=(0.0, -1.0, 0.2)),
-        positions_3d_by_instance={
-            "cup": [(0, (0.0, 0.0, 0.05)), (1, (0.0, 0.0, 0.08))],
-            "tongs": [(0, (0.0, 0.0, 0.15)), (1, (0.0, 0.0, 0.18))],
-            "far": [(0, (0.12, 0.0, 0.05)), (1, (0.12, 0.0, 0.05))],
-        },
+        camera=CameraSpec(name="input", position=(0.0, -1.0, 0.15)),
     )
-    assets = LiftedAssetBundle(
-        lifter_id="hunyuan3d_2_full",
-        assets={
-            "cup": LiftedAssetRecord(entity_id="cup", mesh_path=cup_path),
-            "tongs": LiftedAssetRecord(entity_id="tongs", mesh_path=tongs_path),
-            "far": LiftedAssetRecord(entity_id="far", mesh_path=far_path),
-        },
+
+    # 1. Pure 2D occlusion along the exact same ray (static rear box on floor): MUST NOT pull together.
+    occluded_ir = FactorizedSceneIR(
+        case_token="clip_occ",
+        num_frames=10,
+        fps=10.0,
+        entities=[
+            EntitySpec(
+                entity_id="front_hand_tool",
+                label="tool",
+                is_kinematic_carrier=True,
+                parts=[PartSpec(part_id="tool", label="tool", size_m=(0.06, 0.06, 0.06))],
+                keyframes=[
+                    KeyframePose(frame_idx=0, position=(0.0, -0.20, 0.06)),
+                    KeyframePose(frame_idx=5, position=(0.05, -0.20, 0.06)),
+                ],
+            ),
+            EntitySpec(
+                entity_id="static_bg_box",
+                label="box",
+                is_kinematic_carrier=False,
+                parts=[PartSpec(part_id="box", label="box", size_m=(0.06, 0.06, 0.06))],
+                keyframes=[
+                    KeyframePose(frame_idx=0, position=(0.0, 0.0, 0.03)),
+                    KeyframePose(frame_idx=5, position=(0.0, 0.0, 0.03)),
+                ],
+            ),
+        ],
     )
-    seated = seat_touching_meshes_in_depth(tracks, depth, assets, seat_margin_m=0.004)
-    # Tongs should shift downward by 14mm (10mm gap + 4mm seat) across all frames; far untouched!
-    assert seated.positions_3d_by_instance["tongs"][0][1][2] == pytest.approx(0.136, abs=1e-3)
-    assert seated.positions_3d_by_instance["tongs"][1][1][2] == pytest.approx(0.166, abs=1e-3)
-    assert seated.positions_3d_by_instance["far"][0][1] == (0.12, 0.0, 0.05)
+    occ_res = resolve_ray_consistent_contacts(occluded_ir, depth)
+    assert occ_res.resolved_pairs == ()
+    assert occ_res.ir.entities[0].keyframes[0].position == (0.0, -0.20, 0.06)
+
+    # 2. Newtonian anti-gravity lift with bilateral_coupling: MUST solve strictly on-ray with d >= 0.
+    lifted_ir = FactorizedSceneIR(
+        case_token="clip_lift",
+        num_frames=10,
+        fps=10.0,
+        entities=[
+            EntitySpec(
+                entity_id="tongs",
+                label="tongs",
+                is_kinematic_carrier=True,
+                parts=[PartSpec(part_id="tongs", label="tongs", size_m=(0.06, 0.06, 0.06))],
+                keyframes=[
+                    KeyframePose(frame_idx=0, position=(0.0, -0.15, 0.0735)),
+                    KeyframePose(frame_idx=5, position=(0.0, -0.15, 0.14)),
+                ],
+            ),
+            EntitySpec(
+                entity_id="cup",
+                label="cup",
+                is_kinematic_carrier=False,
+                parts=[PartSpec(part_id="cup", label="cup", size_m=(0.06, 0.06, 0.06))],
+                keyframes=[
+                    KeyframePose(frame_idx=0, position=(0.0, 0.0, 0.03)),
+                    KeyframePose(frame_idx=5, position=(0.0, 0.0, 0.095)),
+                ],
+            ),
+        ],
+        constraints=[
+            MechanicsConstraintSpec(
+                constraint_id="grasp",
+                kind=MechanicsConstraintKind.BILATERAL_COUPLING,
+                part_a="tongs",
+                part_b="cup",
+                persistent=True,
+            )
+        ],
+    )
+    old_p = np.asarray(lifted_ir.entities[0].keyframes[0].position)
+    lift_res = resolve_ray_consistent_contacts(lifted_ir, depth)
+    assert len(lift_res.resolved_pairs) == 1
+    new_p = np.asarray(lift_res.ir.entities[0].keyframes[0].position)
+    # Strictly on calibrated camera ray (zero off-ray translation).
+    assert float(np.linalg.norm(np.cross(new_p - cam_pos, old_p - cam_pos))) < 1e-8
+    # Strictly non-penetrating tangent contact verified in MuJoCo.
+    sess = MuJoCoBackend().compile(lift_res.ir)
+    dist = sess.pair_signed_distance("tongs", "cup")
+    assert 0.0 <= dist <= 0.001
+
+    # 3. Unresolvable lateral mismatch (rays 10cm apart in X): NEVER teleport off-ray; emit diagnostic.
+    miss_ir = lifted_ir.model_copy(deep=True)
+    miss_ir.entities[0].keyframes[0].position = (0.14, -0.10, 0.08)
+    miss_ir.entities[0].keyframes[1].position = (0.14, -0.10, 0.14)
+    old_miss = np.asarray(miss_ir.entities[0].keyframes[0].position)
+    miss_res = resolve_ray_consistent_contacts(miss_ir, depth)
+    new_miss = np.asarray(miss_res.ir.entities[0].keyframes[0].position)
+    assert float(np.linalg.norm(np.cross(new_miss - cam_pos, old_miss - cam_pos))) < 1e-8
+    assert miss_res.residual_diagnostics
+    assert "ray_contact_residual" in miss_res.residual_diagnostics[0]

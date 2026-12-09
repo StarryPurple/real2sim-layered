@@ -11,7 +11,7 @@ from typing import Any, cast
 import cv2
 import numpy as np
 from PIL import Image
-from scipy.ndimage import binary_dilation, binary_erosion
+from scipy.ndimage import binary_erosion
 
 from real2sim_layered.schemas import (
     CameraDepthBundle,
@@ -174,17 +174,6 @@ def _mask_bbox_3d(
     pt_w = _camera_to_world_points(pt_cam, calib.z_ref, calib.z_floor, calib.pitch_rad)[0, 0]
     center: Vec3 = (float(pt_w[0]), float(pt_w[1]), max(0.012, float(pt_w[2])))
     return center, (w_m, d_m, h_m)
-
-
-def _boxes_overlap_2d_x(mask_a: np.ndarray, mask_b: np.ndarray) -> bool:
-    _, xa = np.nonzero(mask_a)
-    _, xb = np.nonzero(mask_b)
-    if xa.size == 0 or xb.size == 0:
-        return False
-    a0, a1 = int(xa.min()), int(xa.max()) + 1
-    b0, b1 = int(xb.min()), int(xb.max()) + 1
-    overlap = max(0, min(a1, b1) - max(a0, b0))
-    return overlap >= 0.25 * min(a1 - a0, b1 - b0)
 
 
 @dataclass
@@ -422,163 +411,6 @@ class MoGe2DepthEstimator:
             np.save(pc_path, centered.astype(np.float32))
         return _smooth_trajectory(traj), best_extents or _robust_extents(best_pts), pc_path
 
-    def _is_comoving_pair(
-        self,
-        eid_a: str,
-        eid_b: str,
-        indices: list[int],
-        tracks: InstanceTrackBundle,
-        shape: tuple[int, int],
-    ) -> bool:
-        c_a = tracks.centroids_px_by_instance.get(eid_a, [])
-        c_b = tracks.centroids_px_by_instance.get(eid_b, [])
-        m_a_map = tracks.mask_paths_by_instance.get(eid_a, {})
-        m_b_map = tracks.mask_paths_by_instance.get(eid_b, {})
-        offsets: list[tuple[float, float]] = []
-        touch_hits = 0
-        both_vis = 0
-        for k, fidx in enumerate(indices):
-            if k >= len(c_a) or k >= len(c_b):
-                continue
-            pa, pb = m_a_map.get(fidx), m_b_map.get(fidx)
-            if pa is None or pb is None or not pa.is_file() or not pb.is_file():
-                continue
-            ma = self._load_instance_mask(pa, shape, np.zeros(shape, dtype=bool))
-            mb = self._load_instance_mask(pb, shape, np.zeros(shape, dtype=bool))
-            if int(ma.sum()) < 25 or int(mb.sum()) < 25:
-                continue
-            both_vis += 1
-            offsets.append((c_b[k][0] - c_a[k][0], c_b[k][1] - c_a[k][1]))
-            if (np.asarray(binary_dilation(ma, iterations=7), dtype=bool) & mb).any():
-                touch_hits += 1
-        if both_vis < 3 or touch_hits / both_vis < 0.70:
-            return False
-        arr = np.asarray(offsets, dtype=float)
-        return float(np.linalg.norm(np.std(arr, axis=0))) < 0.04 * max(shape)
-
-    @staticmethod
-    def _close_residual_aabb_gap(
-        pos_a: Vec3, size_a: Vec3, pos_b: Vec3, size_b: Vec3
-    ) -> tuple[float, float, float]:
-        shift = [0.0, 0.0, 0.0]
-        for axis in (0, 2):
-            diff = float(pos_b[axis]) - float(pos_a[axis])
-            half_sum = 0.5 * (float(size_a[axis]) + float(size_b[axis]))
-            gap = abs(diff) - half_sum
-            if 0.0 < gap <= 0.032:
-                sign = 1.0 if diff >= 0.0 else -1.0
-                shift[axis] = -sign * (gap + 0.002)
-        return (shift[0], shift[1], shift[2])
-
-    @staticmethod
-    def _lock_comoving_trajectory(
-        anchor_traj: list[tuple[int, Vec3]], other_traj: list[tuple[int, Vec3]]
-    ) -> list[tuple[int, Vec3]]:
-        a_by_f = dict(anchor_traj)
-        ref_a = anchor_traj[0][1]
-        ref_b = other_traj[0][1]
-        rel0 = (ref_b[0] - ref_a[0], ref_b[1] - ref_a[1], ref_b[2] - ref_a[2])
-        locked: list[tuple[int, Vec3]] = []
-        for fidx, pb in other_traj:
-            pa = a_by_f.get(fidx)
-            if pa is None:
-                locked.append((fidx, pb))
-                continue
-            target_p = (pa[0] + rel0[0], pa[1] + rel0[1], max(0.012, pa[2] + rel0[2]))
-            locked.append(
-                (
-                    fidx,
-                    (
-                        0.9 * target_p[0] + 0.1 * pb[0],
-                        0.9 * target_p[1] + 0.1 * pb[1],
-                        max(0.012, 0.9 * target_p[2] + 0.1 * pb[2]),
-                    ),
-                )
-            )
-        return locked
-
-    def _align_touching_pair(
-        self,
-        anchor: str,
-        other: str,
-        masks0: dict[str, np.ndarray],
-        positions_by_inst: dict[str, list[tuple[int, Vec3]]],
-        sizes_by_inst: dict[str, Vec3],
-        cam_pos: Vec3,
-    ) -> None:
-        pos_a, size_a = positions_by_inst[anchor][0][1], sizes_by_inst[anchor]
-        pos_b, size_b = positions_by_inst[other][0][1], sizes_by_inst[other]
-        same_plane = _boxes_overlap_2d_x(masks0[anchor], masks0[other])
-        contact_dist = 0.0 if same_plane else 0.5 * (float(size_a[1]) + float(size_b[1]))
-        depth_diff = float(pos_b[1]) - float(pos_a[1])
-        delta = [0.0, 0.0, 0.0]
-        if abs(depth_diff) > contact_dist + 0.008:
-            sign = 1.0 if depth_diff >= 0.0 else -1.0
-            target_y = (
-                float(pos_a[1])
-                if same_plane
-                else float(pos_a[1]) + sign * max(0.005, contact_dist - 0.002)
-            )
-            new_pos_b, lam = _ray_slide_to_y(pos_b, cam_pos, target_y)
-            delta = [new_pos_b[k] - pos_b[k] for k in range(3)]
-            pos_b = new_pos_b
-            size_b = (
-                float(np.clip(size_b[0] * lam, 0.02, 0.55)),
-                float(np.clip(size_b[1] * lam, 0.02, 0.55)),
-                float(np.clip(size_b[2] * lam, 0.02, 0.55)),
-            )
-            sizes_by_inst[other] = size_b
-        close_d = self._close_residual_aabb_gap(pos_a, size_a, pos_b, size_b)
-        total_d = (delta[0] + close_d[0], delta[1] + close_d[1], delta[2] + close_d[2])
-        positions_by_inst[other] = [
-            (
-                fidx,
-                (p[0] + total_d[0], p[1] + total_d[1], max(0.012, p[2] + total_d[2])),
-            )
-            for fidx, p in positions_by_inst[other]
-        ]
-
-    def _snap_touching_instances_along_rays(
-        self,
-        indices: list[int],
-        tracks: InstanceTrackBundle,
-        raw_fgs: dict[int, np.ndarray],
-        positions_by_inst: dict[str, list[tuple[int, Vec3]]],
-        sizes_by_inst: dict[str, Vec3],
-        cam_pos: Vec3,
-    ) -> None:
-        """Align 2D-touching instances in depth/contact and lock co-moving coupled pairs."""
-        eids = [eid for eid in tracks.instance_ids if eid in positions_by_inst]
-        if len(eids) < 2:
-            return
-        idx0 = indices[0]
-        shape = raw_fgs[idx0].shape
-        masks0: dict[str, np.ndarray] = {}
-        areas0: dict[str, int] = {}
-        for eid in eids:
-            mpath = tracks.mask_paths_by_instance.get(eid, {}).get(idx0)
-            if mpath is None or not mpath.is_file():
-                continue
-            m = self._load_instance_mask(mpath, shape, np.zeros(shape, dtype=bool))
-            if (area := int(m.sum())) >= 25:
-                masks0[eid] = m
-                areas0[eid] = area
-        ordered = sorted(masks0, key=lambda eid: areas0[eid], reverse=True)
-        snapped: set[str] = set()
-        for i, anchor in enumerate(ordered):
-            dilated_a = np.asarray(binary_dilation(masks0[anchor], iterations=7), dtype=bool)
-            for other in ordered[i + 1 :]:
-                if other in snapped or not (dilated_a & masks0[other]).any():
-                    continue
-                self._align_touching_pair(
-                    anchor, other, masks0, positions_by_inst, sizes_by_inst, cam_pos
-                )
-                if self._is_comoving_pair(anchor, other, indices, tracks, shape):
-                    positions_by_inst[other] = self._lock_comoving_trajectory(
-                        positions_by_inst[anchor], positions_by_inst[other]
-                    )
-                snapped.add(other)
-
     def estimate(
         self,
         case: MvoikCase,
@@ -640,9 +472,6 @@ class MoGe2DepthEstimator:
                 sizes_by_inst[eid] = extents
                 if pc_path is not None:
                     pc_paths_by_inst[eid] = pc_path
-            self._snap_touching_instances_along_rays(
-                indices, tracks, raw_fgs, positions_by_inst, sizes_by_inst, calib.cam_pos
-            )
 
         return CameraDepthBundle(
             estimator_id=self.capability.plugin_id,

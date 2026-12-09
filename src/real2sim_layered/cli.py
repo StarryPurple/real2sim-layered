@@ -18,6 +18,7 @@ from real2sim_layered.agent import (
     SceneExecutionResult,
     execute_factorized_scene,
     load_pipeline_profile,
+    resolve_ray_consistent_contacts,
     run_preflight_checks,
 )
 from real2sim_layered.eval import (
@@ -69,7 +70,6 @@ from real2sim_layered.tools import (
     load_case,
     load_rgba_frame,
     sample_frame_indices,
-    seat_touching_meshes_in_depth,
     truncate_case_prefix,
 )
 
@@ -242,10 +242,11 @@ def _execute_stages(
         else depth_est.estimate(case)
     )
     assets = _make_lifter(profile, options, out_dir).lift(case, tracks, depth)
-    depth = seat_touching_meshes_in_depth(tracks, depth, assets)
     parts = PassthroughPartDecomposer().decompose(assets)
     reasoner = _make_reasoner(profile, options)
     initial = reasoner.propose(case, tracks, parts, depth=depth)
+    ray_res = resolve_ray_consistent_contacts(initial, depth)
+    initial = ray_res.ir
     result = execute_factorized_scene(
         initial,
         profile,
@@ -254,6 +255,8 @@ def _execute_stages(
         reasoner=reasoner,
         num_steps=options.num_steps,
     )
+    if ray_res.residual_diagnostics:
+        result.preflight.warnings.extend(ray_res.residual_diagnostics)
     return CaseStageArtifacts(
         tracks=tracks,
         depth=depth,

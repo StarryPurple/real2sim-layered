@@ -26,7 +26,6 @@ from real2sim_layered.schemas import (
     InterfaceKind,
     KeyframePose,
     MechanicsConstraintKind,
-    MechanicsConstraintSpec,
     MultiGranularityPartGraph,
     MvoikCase,
     PartGeometryNode,
@@ -195,34 +194,13 @@ def _normalize_ir_mechanics(ir: FactorizedSceneIR) -> FactorizedSceneIR:
         seen_ids.add(constraint.constraint_id)
         valid_constraints.append(constraint)
     revised.constraints = valid_constraints
-    # Keep welded targets dynamic and pair bilateral welds with contact exclusion during grasp.
-    existing_exclusions = {
-        frozenset((c.part_a, c.part_b))
-        for c in valid_constraints
-        if c.kind == MechanicsConstraintKind.PAIRWISE_CONTACT_EXCLUSION
-    }
-    extra_exclusions: list[MechanicsConstraintSpec] = []
+    # Keep welded targets dynamic so MuJoCo compiles a physical weld without muting collisions.
     for constraint in valid_constraints:
         if constraint.kind == MechanicsConstraintKind.BILATERAL_COUPLING:
             ent_a, _ = parts_by_id[constraint.part_a]
             ent_b, _ = parts_by_id[constraint.part_b]
             if ent_a.is_kinematic_carrier and ent_b.is_kinematic_carrier:
                 ent_b.is_kinematic_carrier = False
-            pair_key = frozenset((constraint.part_a, constraint.part_b))
-            if pair_key not in existing_exclusions:
-                existing_exclusions.add(pair_key)
-                extra_exclusions.append(
-                    MechanicsConstraintSpec(
-                        constraint_id=f"{constraint.constraint_id}_no_collide",
-                        kind=MechanicsConstraintKind.PAIRWISE_CONTACT_EXCLUSION,
-                        part_a=constraint.part_a,
-                        part_b=constraint.part_b,
-                        persistent=constraint.persistent,
-                        active_from_frame=constraint.active_from_frame,
-                        release_frame=constraint.release_frame,
-                    )
-                )
-    revised.constraints.extend(extra_exclusions)
     rigid_entities = {
         entity.entity_id
         for entity in revised.entities
