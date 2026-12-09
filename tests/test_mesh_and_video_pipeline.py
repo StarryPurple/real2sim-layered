@@ -730,3 +730,38 @@ def test_canonical_cameras_scale_match_input_foreground(tmp_path: Path) -> None:
     # At 40% height fill and 0.12 m height, distance should be ~0.33 m (not hardcoded 1.15 m)
     assert 0.30 <= dist <= 0.50
     assert cam.target == pytest.approx((0.0, 0.0, 0.3), abs=1e-4)
+
+
+def test_hollow_shell_with_mesh_renders_textured_visual_and_invisible_walls(
+    mesh_asset: LiftedAssetRecord,
+) -> None:
+    from real2sim_layered.schemas import HollowShellSpec, InterfaceKind
+
+    part = _mesh_part(mesh_asset).model_copy(
+        update={
+            "interface": InterfaceKind.HOLLOW_CAVITY,
+            "hollow_shell": HollowShellSpec(
+                container_part_id="ring",
+                occupant_entity_id="ring",
+                outer_half_extents_m=(0.06, 0.06, 0.06),
+                wall_thickness_m=0.008,
+                open_face="-z",
+            ),
+        }
+    )
+    session = MuJoCoBackend().compile(_scene(part))
+    assert session.model.nmesh == 1
+    assert session.model.ntex == 1
+    vis_id = session.model.geom("ring_vis").id
+    assert session.model.geom_group[vis_id] == 1
+    assert session.model.geom_contype[vis_id] == 0
+    wall_groups = [
+        int(session.model.geom_group[gid])
+        for gid in range(session.model.ngeom)
+        if session.model.geom(gid).name.startswith("ring_wall_")
+        or session.model.geom(gid).name.startswith("ring_cap")
+        or session.model.geom(gid).name.startswith("ring_top")
+        or session.model.geom(gid).name.startswith("ring_bottom")
+    ]
+    assert wall_groups
+    assert all(g == 3 for g in wall_groups)

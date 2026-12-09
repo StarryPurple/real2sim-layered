@@ -129,7 +129,9 @@ def _parent_constraints(ir: FactorizedSceneIR) -> dict[str, MechanicsConstraintS
     return parents
 
 
-def _mesh_geoms(body: ET.Element, part: PartSpec, asset: ET.Element) -> None:
+def _visual_mesh_geom(
+    body: ET.Element, part: PartSpec, asset: ET.Element, *, visual_only: bool
+) -> str:
     if part.mesh_path is None:
         raise ValueError("Mesh geometry requires a visual mesh path")
     visual_name = f"{part.part_id}_vis"
@@ -152,7 +154,21 @@ def _mesh_geoms(body: ET.Element, part: PartSpec, asset: ET.Element) -> None:
             shininess="0.2",
         )
         appearance = {"material": f"{part.part_id}_mat"}
-    if not part.collision_mesh_paths:
+    if visual_only:
+        ET.SubElement(
+            body,
+            "geom",
+            {},
+            name=visual_name,
+            type="mesh",
+            mesh=visual_name,
+            contype="0",
+            conaffinity="0",
+            group="1",
+            mass="0",
+            **appearance,
+        )
+    else:
         ET.SubElement(
             body,
             "geom",
@@ -164,20 +180,14 @@ def _mesh_geoms(body: ET.Element, part: PartSpec, asset: ET.Element) -> None:
             friction="0.8 0.005 0.0001",
             **appearance,
         )
+    return visual_name
+
+
+def _mesh_geoms(body: ET.Element, part: PartSpec, asset: ET.Element) -> None:
+    if not part.collision_mesh_paths:
+        _visual_mesh_geom(body, part, asset, visual_only=False)
         return
-    ET.SubElement(
-        body,
-        "geom",
-        {},
-        name=visual_name,
-        type="mesh",
-        mesh=visual_name,
-        contype="0",
-        conaffinity="0",
-        group="1",
-        mass="0",
-        **appearance,
-    )
+    _visual_mesh_geom(body, part, asset, visual_only=True)
     for index, path in enumerate(part.collision_mesh_paths):
         name = f"{part.part_id}_col_{index}"
         ET.SubElement(asset, "mesh", name=name, file=str(path.resolve()))
@@ -197,6 +207,11 @@ def _mesh_geoms(body: ET.Element, part: PartSpec, asset: ET.Element) -> None:
 def _add_geoms(body: ET.Element, part: PartSpec, asset: ET.Element) -> None:
     common = {"rgba": _numbers(part.rgba), "friction": "0.8 0.005 0.0001"}
     if part.hollow_shell is not None:
+        if part.mesh_path is not None:
+            _visual_mesh_geom(body, part, asset, visual_only=True)
+            wall_attrs = {"group": "3", "rgba": "0 0 0 0", "friction": "0.8 0.005 0.0001"}
+        else:
+            wall_attrs = common
         for name, position, size in build_hollow_container_boxes(part.hollow_shell):
             ET.SubElement(
                 body,
@@ -207,7 +222,7 @@ def _add_geoms(body: ET.Element, part: PartSpec, asset: ET.Element) -> None:
                 pos=_numbers(position),
                 size=_numbers(size),
                 mass=str(part.mass_kg / 5),
-                **common,
+                **wall_attrs,
             )
         return
     if any(not np.isfinite(size) or size <= 0 for size in part.size_m):
