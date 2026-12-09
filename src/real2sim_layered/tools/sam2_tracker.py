@@ -371,11 +371,11 @@ class GroundedSam2Tracker:
             with torch.no_grad():
                 outputs = model(**inputs, multimask_output=True)
             masks = proc.post_process_masks(
-                outputs.pred_masks.detach().cpu(),
+                outputs.pred_masks.detach().float().cpu(),
                 inputs["original_sizes"].detach().cpu(),
                 binarize=False,
             )[0]
-            iou_scores = outputs.iou_scores.detach().cpu().numpy().reshape(-1)
+            iou_scores = outputs.iou_scores.detach().float().cpu().numpy().reshape(-1)
             best_k = int(np.argmax(iou_scores))
             logits = masks[0, best_k].float().numpy()
             if logits.shape != (height, width):
