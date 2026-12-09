@@ -69,6 +69,7 @@ from real2sim_layered.tools import (
     load_case,
     load_rgba_frame,
     sample_frame_indices,
+    seat_touching_meshes_in_depth,
     truncate_case_prefix,
 )
 
@@ -241,6 +242,7 @@ def _execute_stages(
         else depth_est.estimate(case)
     )
     assets = _make_lifter(profile, options, out_dir).lift(case, tracks, depth)
+    depth = seat_touching_meshes_in_depth(tracks, depth, assets)
     parts = PassthroughPartDecomposer().decompose(assets)
     reasoner = _make_reasoner(profile, options)
     initial = reasoner.propose(case, tracks, parts, depth=depth)

@@ -12,6 +12,7 @@ from real2sim_layered.tools.geometry import (
     ProceduralProxyLifter,
     Sam3DObjectsLifter,
     align_mesh_orientation_to_pointcloud,
+    seat_touching_meshes_in_depth,
 )
 from real2sim_layered.tools.mvoik4d import (
     DEFAULT_PROBE_MANIFEST,
@@ -71,5 +72,6 @@ __all__ = [
     "load_probe_cases",
     "load_rgba_frame",
     "sample_frame_indices",
+    "seat_touching_meshes_in_depth",
     "truncate_case_prefix",
 ]

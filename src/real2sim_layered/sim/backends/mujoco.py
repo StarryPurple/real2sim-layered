@@ -408,6 +408,8 @@ class _SceneLowering:
                 body1=constraint.part_a,
                 body2=constraint.part_b,
                 active=str(active).lower(),
+                solref="0.005 1",
+                solimp="0.99 0.995 0.001",
             )
 
 

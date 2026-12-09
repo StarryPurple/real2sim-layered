@@ -19,7 +19,7 @@ from typing import Any, cast
 import numpy as np
 import trimesh
 from PIL import Image
-from scipy.ndimage import binary_erosion, distance_transform_edt
+from scipy.ndimage import binary_dilation, binary_erosion, distance_transform_edt
 from scipy.spatial import KDTree
 from scipy.spatial.transform import Rotation
 from trimesh.visual.texture import TextureVisuals
@@ -232,6 +232,111 @@ def align_mesh_orientation_to_pointcloud(
     aligned = mesh.copy()
     aligned.vertices = np.asarray(aligned.vertices, dtype=np.float64) @ best_rot.T
     return aligned
+
+
+def _load_mask_bool(path: Path) -> np.ndarray | None:
+    if not path.is_file():
+        return None
+    with Image.open(path) as img:
+        return np.asarray(img.convert("L")) >= 128
+
+
+def _mesh_vertices_subsampled(mesh_path: Path, max_verts: int = 4096) -> np.ndarray | None:
+    if not mesh_path.is_file():
+        return None
+    loaded = trimesh.load(str(mesh_path), process=False)
+    if isinstance(loaded, trimesh.Scene):
+        geoms = list(loaded.geometry.values())
+        if not geoms:
+            return None
+        mesh = trimesh.util.concatenate(geoms)
+    else:
+        mesh = loaded
+    if not isinstance(mesh, trimesh.Trimesh) or mesh.is_empty:
+        return None
+    if len(mesh.faces) > 0:
+        sampled = np.asarray(
+            trimesh.sample.sample_surface(mesh, max_verts, seed=0)[0], dtype=np.float64
+        )
+        return sampled
+    verts = np.asarray(mesh.vertices, dtype=np.float64)
+    if verts.ndim != 2 or verts.shape[1] != 3 or len(verts) < 4:
+        return None
+    if len(verts) > max_verts:
+        verts = verts[:: max(1, len(verts) // max_verts)][:max_verts]
+    return verts
+
+
+def seat_touching_meshes_in_depth(
+    tracks: InstanceTrackBundle,
+    depth: CameraDepthBundle,
+    assets: LiftedAssetBundle,
+    *,
+    seat_margin_m: float = 0.004,
+    max_gap_m: float = 0.12,
+) -> CameraDepthBundle:
+    """Close residual 3D mesh-to-mesh surface gaps for pixel-adjacent touching pairs at frame 0."""
+    if not tracks.frame_indices or len(tracks.instance_ids) < 2:
+        return depth
+    idx0 = tracks.frame_indices[0]
+    masks0: dict[str, np.ndarray] = {}
+    areas0: dict[str, int] = {}
+    verts_local: dict[str, np.ndarray] = {}
+    for eid in tracks.instance_ids:
+        if eid not in depth.positions_3d_by_instance or not depth.positions_3d_by_instance[eid]:
+            continue
+        record = assets.assets.get(eid)
+        if record is None or record.mesh_path is None:
+            continue
+        mpath = tracks.mask_paths_by_instance.get(eid, {}).get(idx0)
+        mask = _load_mask_bool(mpath) if mpath is not None else None
+        if mask is None or (area := int(mask.sum())) < 25:
+            continue
+        verts = _mesh_vertices_subsampled(record.mesh_path)
+        if verts is None:
+            continue
+        masks0[eid] = mask
+        areas0[eid] = area
+        verts_local[eid] = verts
+
+    if len(masks0) < 2:
+        return depth
+    updated_positions = {eid: list(traj) for eid, traj in depth.positions_3d_by_instance.items()}
+    ordered = sorted(masks0, key=lambda eid: areas0[eid], reverse=True)
+    seated: set[str] = set()
+    for i, anchor in enumerate(ordered):
+        # Use strict 2-pixel adjacency so only genuinely touching SAM2 masks are seated.
+        dilated_a = np.asarray(binary_dilation(masks0[anchor], iterations=2), dtype=bool)
+        pos_a = np.asarray(updated_positions[anchor][0][1], dtype=np.float64)
+        tree_a = KDTree(verts_local[anchor] + pos_a)
+        for other in ordered[i + 1 :]:
+            if other in seated or not (dilated_a & masks0[other]).any():
+                continue
+            pos_b = np.asarray(updated_positions[other][0][1], dtype=np.float64)
+            v_b = verts_local[other] + pos_b
+            dists, idxs = tree_a.query(v_b)
+            dists_arr = np.asarray(dists, dtype=np.float64)
+            idxs_arr = np.asarray(idxs, dtype=np.int64)
+            best_b = int(np.argmin(dists_arr))
+            d_min = float(dists_arr[best_b])
+            if 0.0005 < d_min <= max_gap_m:
+                p_a = verts_local[anchor][int(idxs_arr[best_b])] + pos_a
+                p_b = v_b[best_b]
+                v_gap = p_a - p_b
+                shift = v_gap * ((d_min + seat_margin_m) / d_min)
+                updated_positions[other] = [
+                    (
+                        fidx,
+                        (
+                            float(p[0] + shift[0]),
+                            float(p[1] + shift[1]),
+                            max(0.008, float(p[2] + shift[2])),
+                        ),
+                    )
+                    for fidx, p in updated_positions[other]
+                ]
+            seated.add(other)
+    return depth.model_copy(update={"positions_3d_by_instance": updated_positions})
 
 
 def decompose_and_export_mesh(

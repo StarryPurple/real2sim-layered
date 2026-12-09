@@ -5,6 +5,7 @@ from __future__ import annotations
 from pathlib import Path
 from typing import Any
 
+import pytest
 from PIL import Image
 
 from real2sim_layered.schemas import (
@@ -274,3 +275,65 @@ def test_mask_bbox_backprojection_contact_closure_and_bilateral_weld() -> None:
     assert render_ir is not None
     assert render_ir.entities[0].is_kinematic_carrier is True
     assert render_ir.entities[1].is_kinematic_carrier is False
+
+
+def test_seat_touching_meshes_closes_exact_3d_surface_gap(tmp_path: Path) -> None:
+    import numpy as np
+    import trimesh
+
+    from real2sim_layered.schemas import (
+        CameraDepthBundle,
+        CameraSpec,
+        InstanceTrackBundle,
+        LiftedAssetBundle,
+        LiftedAssetRecord,
+    )
+    from real2sim_layered.tools import seat_touching_meshes_in_depth
+
+    cup_path = tmp_path / "cup.obj"
+    tongs_path = tmp_path / "tongs.obj"
+    far_path = tmp_path / "far.obj"
+    trimesh.creation.cylinder(radius=0.04, height=0.10, sections=16).export(str(cup_path))
+    trimesh.creation.box(extents=(0.04, 0.02, 0.08)).export(str(tongs_path))
+    trimesh.creation.box(extents=(0.05, 0.05, 0.05)).export(str(far_path))
+
+    # Masks: cup and tongs share exact 1-px touching boundary; far is 10px away (not touching).
+    m_cup = np.zeros((64, 64), dtype=np.uint8)
+    m_cup[30:55, 20:40] = 255
+    m_tongs = np.zeros((64, 64), dtype=np.uint8)
+    m_tongs[10:30, 24:36] = 255
+    m_far = np.zeros((64, 64), dtype=np.uint8)
+    m_far[30:50, 50:62] = 255
+    p_cup, p_tongs, p_far = tmp_path / "mc.png", tmp_path / "mt.png", tmp_path / "mf.png"
+    for arr, path in ((m_cup, p_cup), (m_tongs, p_tongs), (m_far, p_far)):
+        Image.fromarray(arr, mode="L").save(path)
+
+    tracks = InstanceTrackBundle(
+        cutoff_frame=2,
+        frame_indices=[0, 1],
+        instance_ids=["cup", "tongs", "far"],
+        mask_paths_by_instance={"cup": {0: p_cup}, "tongs": {0: p_tongs}, "far": {0: p_far}},
+    )
+    # Cup top z = 0.05 + 0.05 = 0.10; tongs bottom z = 0.15 - 0.04 = 0.11 -> 10mm empty gap!
+    depth = CameraDepthBundle(
+        estimator_id="moge2_metric",
+        camera=CameraSpec(name="input", position=(0.0, -1.0, 0.2)),
+        positions_3d_by_instance={
+            "cup": [(0, (0.0, 0.0, 0.05)), (1, (0.0, 0.0, 0.08))],
+            "tongs": [(0, (0.0, 0.0, 0.15)), (1, (0.0, 0.0, 0.18))],
+            "far": [(0, (0.12, 0.0, 0.05)), (1, (0.12, 0.0, 0.05))],
+        },
+    )
+    assets = LiftedAssetBundle(
+        lifter_id="hunyuan3d_2_full",
+        assets={
+            "cup": LiftedAssetRecord(entity_id="cup", mesh_path=cup_path),
+            "tongs": LiftedAssetRecord(entity_id="tongs", mesh_path=tongs_path),
+            "far": LiftedAssetRecord(entity_id="far", mesh_path=far_path),
+        },
+    )
+    seated = seat_touching_meshes_in_depth(tracks, depth, assets, seat_margin_m=0.004)
+    # Tongs should shift downward by 14mm (10mm gap + 4mm seat) across all frames; far untouched!
+    assert seated.positions_3d_by_instance["tongs"][0][1][2] == pytest.approx(0.136, abs=1e-3)
+    assert seated.positions_3d_by_instance["tongs"][1][1][2] == pytest.approx(0.166, abs=1e-3)
+    assert seated.positions_3d_by_instance["far"][0][1] == (0.12, 0.0, 0.05)
