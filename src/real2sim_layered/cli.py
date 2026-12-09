@@ -81,6 +81,7 @@ class ReconstructionOptions:
     vlm_model: str | None = None
     no_render: bool = False
     prefix_only: bool = False
+    skip_track_b: bool = False
 
 
 @dataclass
@@ -548,7 +549,11 @@ def reconstruct_case_pipeline(
     )
     gt = _load_gt(visible, indices, include_input=True) if predicted else {}
     eval_gt = {name: frames for name, frames in gt.items() if name != "input"}
-    forecast = None if options.prefix_only else _forecast_metrics(case, profile, options, out_dir)
+    forecast = (
+        None
+        if (options.prefix_only or options.skip_track_b)
+        else _forecast_metrics(case, profile, options, out_dir)
+    )
     warnings = list(result.preflight.warnings)
     if xml is None:
         warnings.append(
@@ -626,6 +631,7 @@ def _cmd_reconstruct(args: argparse.Namespace, profile: PipelineProfile) -> None
         vlm_model=args.vlm_model,
         no_render=args.no_render,
         prefix_only=args.prefix_only,
+        skip_track_b=args.skip_track_b,
     )
     reports = []
     for case_id in case_ids:
@@ -654,6 +660,11 @@ def _add_execution_arguments(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--vlm-url")
     parser.add_argument("--vlm-model")
     parser.add_argument("--no-render", action="store_true")
+    parser.add_argument(
+        "--skip-track-b",
+        action="store_true",
+        help="Skip 80%%-prefix Track B rollout for 2x faster visual/physics iteration.",
+    )
     parser.set_defaults(prefix_only=False, probe=False)
 
 
