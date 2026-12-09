@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import importlib
 import math
+from collections.abc import Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, cast
@@ -19,6 +20,8 @@ from real2sim_layered.schemas import (
     InstanceTrackBundle,
     MvoikCase,
     SlotCapabilitySpec,
+    SupportEvidence,
+    SupportState,
 )
 from real2sim_layered.schemas.models import Vec3
 from real2sim_layered.tools.mvoik4d import sample_frame_indices
@@ -28,6 +31,19 @@ _MIN_TABLE_INLIERS = 40
 _MIN_TABLE_INLIER_RATIO = 0.25
 _MIN_VERIFIED_FLOOR_CONF = 0.25
 _MIN_BEST_FRAME_POINTS = 16
+_SUPPORT_TABLE_CONF_MIN = 0.4
+_SUPPORT_TABLE_Z_LO_M = -0.04
+_SUPPORT_TABLE_Z_HI_M = 0.035
+_SUPPORT_ENTITY_Z_TOL_M = 0.035
+_SUPPORT_LOCAL_BG_MIN_INLIERS = 30
+_SUPPORT_LOCAL_BG_Z_TOL_M = 0.035
+_SUPPORT_LOCAL_BG_MAD_MAX_M = 0.015
+_SUPPORT_LOCAL_BG_MIN_NZ = 0.75
+_SUPPORT_LOCAL_BG_MAX_FRAMES = 3
+_SUPPORT_FREE_FALL_MED_AZ_MPS2 = -5.0
+_SUPPORT_FREE_FALL_SEG_AZ_MPS2 = -3.0
+_SUPPORT_FREE_FALL_DROP_MIN_M = 0.04
+_SUPPORT_FREE_FALL_SPAN_MIN_M = 0.01
 
 
 @dataclass(frozen=True)
@@ -567,6 +583,362 @@ def _mask_bbox_3d(
     return center, (w_m, d_m, h_m)
 
 
+def _tabletop_support_evidence(
+    valid_traj: list[tuple[int, Vec3]],
+    extents: Vec3,
+    calib: _WorldCalibration,
+) -> SupportEvidence | None:
+    if not calib.floor_verified or calib.floor_confidence < _SUPPORT_TABLE_CONF_MIN:
+        return None
+    half_z = 0.5 * float(extents[2])
+    supported = sum(
+        1
+        for _, pos in valid_traj
+        if _SUPPORT_TABLE_Z_LO_M <= (pos[2] - half_z) <= _SUPPORT_TABLE_Z_HI_M
+    )
+    if supported * 2 < len(valid_traj):
+        return None
+    return SupportEvidence(
+        state=SupportState.OBSERVED,
+        source="tabletop_plane",
+        confidence=float(np.clip(calib.floor_confidence, 0.0, 1.0)),
+        surface_z_m=0.0,
+    )
+
+
+def _entity_pair_support_stats(
+    valid_traj: list[tuple[int, Vec3]],
+    extents: Vec3,
+    other_traj: list[tuple[int, Vec3]],
+    other_extents: Vec3,
+) -> tuple[float, float, float] | None:
+    other_by_frame = {
+        fidx: pos for fidx, pos in other_traj if all(math.isfinite(val) for val in pos)
+    }
+    if not other_by_frame:
+        return None
+    hx, hy, hz = 0.5 * float(extents[0]), 0.5 * float(extents[1]), 0.5 * float(extents[2])
+    ohx, ohy, ohz = (
+        0.5 * float(other_extents[0]),
+        0.5 * float(other_extents[1]),
+        0.5 * float(other_extents[2]),
+    )
+    common = 0
+    matched_tops: list[float] = []
+    matched_gaps: list[float] = []
+    for fidx, pos in valid_traj:
+        o_pos = other_by_frame.get(fidx)
+        if o_pos is None:
+            continue
+        common += 1
+        z_bottom = pos[2] - hz
+        o_top = o_pos[2] + ohz
+        gap = abs(o_top - z_bottom)
+        xy_overlap = (
+            o_pos[0] + ohx >= pos[0] - hx
+            and pos[0] + hx >= o_pos[0] - ohx
+            and o_pos[1] + ohy >= pos[1] - hy
+            and pos[1] + hy >= o_pos[1] - ohy
+        )
+        if o_pos[2] < pos[2] and gap <= _SUPPORT_ENTITY_Z_TOL_M and xy_overlap:
+            matched_tops.append(o_top)
+            matched_gaps.append(gap)
+    if common == 0 or len(matched_tops) * 2 < common:
+        return None
+    return (
+        len(matched_tops) / common,
+        float(np.median(matched_gaps)),
+        float(np.median(matched_tops)),
+    )
+
+
+def _tracked_entity_support_evidence(
+    eid: str,
+    valid_traj: list[tuple[int, Vec3]],
+    extents: Vec3,
+    all_trajs: Mapping[str, list[tuple[int, Vec3]]],
+    all_extents: Mapping[str, Vec3],
+) -> SupportEvidence | None:
+    best: tuple[float, float, str, float] | None = None
+    for other_id, other_traj in all_trajs.items():
+        if other_id == eid or not other_traj or other_id not in all_extents:
+            continue
+        stats = _entity_pair_support_stats(valid_traj, extents, other_traj, all_extents[other_id])
+        if stats is None:
+            continue
+        ratio, med_gap, med_top = stats
+        candidate = (ratio, -med_gap, other_id, med_top)
+        if best is None or (candidate[0], candidate[1], other_id < best[2]) > (
+            best[0],
+            best[1],
+            False,
+        ):
+            best = candidate
+    if best is None:
+        return None
+    return SupportEvidence(
+        state=SupportState.OBSERVED,
+        source="tracked_entity_support",
+        confidence=0.8,
+        supporting_entity_id=best[2],
+        surface_z_m=best[3],
+    )
+
+
+def _local_bg_neighborhood_z(
+    fr: _FrameData,
+    pos: Vec3,
+    extents: Vec3,
+    calib: _WorldCalibration,
+) -> np.ndarray | None:
+    if not fr.has_real_bg:
+        return None
+    height, width = fr.fg.shape
+    step = max(1, math.isqrt((height * width) // 70_000))
+    pts_view = fr.points_cam[::step, ::step]
+    norm_view = fr.normals_cam[::step, ::step]
+    bg_x = (~fr.fg[::step, ::step]) & fr.valid[::step, ::step]
+    radius = max(float(extents[0]), float(extents[1])) * 0.75 + 0.03
+    x_mask = bg_x & (np.abs(pts_view[..., 0] - float(pos[0])) <= radius)
+    ys, xs = np.nonzero(x_mask)
+    if ys.size < _SUPPORT_LOCAL_BG_MIN_INLIERS:
+        return None
+
+    pts_cand = pts_view[ys, xs]
+    cos_p = math.cos(calib.pitch_rad)
+    sin_p = math.sin(calib.pitch_rad)
+    wy = -pts_cand[:, 1] * sin_p + pts_cand[:, 2] * cos_p - calib.z_ref * cos_p
+    dx = pts_cand[:, 0] - float(pos[0])
+    dy = wy - float(pos[1])
+    in_xy = (dx * dx + dy * dy) <= (radius * radius)
+    if int(in_xy.sum()) < _SUPPORT_LOCAL_BG_MIN_INLIERS:
+        return None
+
+    pts_xy = pts_cand[in_xy]
+    norms_xy = norm_view[ys[in_xy], xs[in_xy]]
+    finite = (
+        np.isfinite(pts_xy).all(axis=1) & (pts_xy[:, 2] > 1e-3) & np.isfinite(norms_xy).all(axis=1)
+    )
+    if int(finite.sum()) < _SUPPORT_LOCAL_BG_MIN_INLIERS:
+        return None
+    pts_xy = pts_xy[finite]
+    norms_xy = norms_xy[finite]
+
+    n_sq = np.sum(norms_xy * norms_xy, axis=1)
+    world_nz = -norms_xy[:, 1] * cos_p - norms_xy[:, 2] * sin_p
+    upward = (n_sq > 1e-16) & ((world_nz * world_nz) >= (_SUPPORT_LOCAL_BG_MIN_NZ**2) * n_sq)
+    if int(upward.sum()) < _SUPPORT_LOCAL_BG_MIN_INLIERS:
+        return None
+    pts_up = pts_xy[upward]
+    return -pts_up[:, 1] * cos_p - pts_up[:, 2] * sin_p - calib.z_floor
+
+
+def _query_local_bg_plane(
+    fr: _FrameData,
+    pos: Vec3,
+    extents: Vec3,
+    calib: _WorldCalibration,
+) -> tuple[float, int, float] | None:
+    z_nbr = _local_bg_neighborhood_z(fr, pos, extents, calib)
+    if z_nbr is None:
+        return None
+    z_bottom = float(pos[2]) - 0.5 * float(extents[2])
+    subsets = [z_nbr]
+    if z_bottom > _SUPPORT_TABLE_Z_HI_M and calib.floor_verified:
+        z_elev = z_nbr[z_nbr > 0.025]
+        if z_elev.size >= _SUPPORT_LOCAL_BG_MIN_INLIERS:
+            subsets.append(z_elev)
+    for z_vals in subsets:
+        local_z = float(np.median(z_vals))
+        mad = float(np.median(np.abs(z_vals - local_z)))
+        if (
+            abs(local_z - z_bottom) <= _SUPPORT_LOCAL_BG_Z_TOL_M
+            and mad <= _SUPPORT_LOCAL_BG_MAD_MAX_M
+        ):
+            return local_z, int(z_vals.size), mad
+    return None
+
+
+def _local_background_support_evidence(
+    valid_traj: list[tuple[int, Vec3]],
+    extents: Vec3,
+    frames: Mapping[int, _FrameData],
+    calib: _WorldCalibration,
+) -> SupportEvidence | None:
+    real_bg_entries = [
+        (fidx, pos) for fidx, pos in valid_traj if fidx in frames and frames[fidx].has_real_bg
+    ]
+    if not real_bg_entries:
+        return None
+    if len(real_bg_entries) <= _SUPPORT_LOCAL_BG_MAX_FRAMES:
+        sampled = real_bg_entries
+    else:
+        sampled = [
+            real_bg_entries[0],
+            real_bg_entries[len(real_bg_entries) // 2],
+            real_bg_entries[-1],
+        ]
+
+    matches: list[tuple[float, int, float]] = []
+    for fidx, pos in sampled:
+        hit = _query_local_bg_plane(frames[fidx], pos, extents, calib)
+        if hit is not None:
+            matches.append(hit)
+    if not matches or len(matches) * 2 < len(sampled):
+        return None
+
+    med_z = float(np.median([m[0] for m in matches]))
+    med_count = float(np.median([m[1] for m in matches]))
+    med_mad = float(np.median([m[2] for m in matches]))
+    count_term = min(1.0, med_count / 120.0)
+    resid_term = float(np.clip(1.0 - med_mad / _SUPPORT_LOCAL_BG_MAD_MAX_M, 0.0, 1.0))
+    frame_term = float(len(matches)) / float(len(sampled))
+    confidence = float(
+        np.clip(0.50 + 0.20 * count_term + 0.15 * resid_term + 0.10 * frame_term, 0.50, 0.95)
+    )
+    return SupportEvidence(
+        state=SupportState.OBSERVED,
+        source="local_background_surface",
+        confidence=confidence,
+        surface_z_m=med_z,
+        notes=f"inliers={round(med_count)},mad={med_mad:.4f}m",
+    )
+
+
+def _sustained_downward_fall_accel(
+    zs: np.ndarray,
+    z_bottoms: np.ndarray,
+    velocities: np.ndarray,
+    accels: np.ndarray,
+) -> float | None:
+    n = int(zs.size)
+    idx = 0
+    best_az: float | None = None
+    while idx < n - 1:
+        if zs[idx + 1] >= zs[idx]:
+            idx += 1
+            continue
+        start = idx
+        while idx < n - 1 and zs[idx + 1] < zs[idx]:
+            idx += 1
+        end = idx
+        sub_ends = [end]
+        if end - start >= 3 and z_bottoms[end] <= _SUPPORT_TABLE_Z_HI_M:
+            sub_ends.append(end - 1)
+        for cand_end in sub_ends:
+            if (
+                cand_end - start < 2
+                or float(zs[cand_end] - zs[start]) > -_SUPPORT_FREE_FALL_DROP_MIN_M
+                or not bool(np.any(z_bottoms[start : cand_end + 1] > _SUPPORT_TABLE_Z_HI_M))
+            ):
+                continue
+            seg_med_az = float(np.median(accels[start : cand_end - 1]))
+            if seg_med_az <= _SUPPORT_FREE_FALL_SEG_AZ_MPS2 and float(
+                velocities[cand_end - 1]
+            ) < float(velocities[start]):
+                best_az = seg_med_az if best_az is None else min(best_az, seg_med_az)
+    return best_az
+
+
+def _free_fall_support_evidence(
+    valid_traj: list[tuple[int, Vec3]],
+    extents: Vec3,
+    fps: float,
+) -> SupportEvidence | None:
+    ordered = sorted(
+        {fidx: pos for fidx, pos in valid_traj}.items(),
+        key=lambda item: item[0],
+    )
+    if len(ordered) < 3 or fps <= 0.0:
+        return None
+    half_z = 0.5 * float(extents[2])
+    times = np.asarray([fidx / fps for fidx, _ in ordered], dtype=np.float64)
+    zs = np.asarray([pos[2] for _, pos in ordered], dtype=np.float64)
+    z_bottoms = zs - half_z
+    if not bool(np.any(z_bottoms > _SUPPORT_TABLE_Z_HI_M)):
+        return None
+    dt = np.diff(times)
+    if bool(np.any(dt <= 0.0)):
+        return None
+    velocities = np.diff(zs) / dt
+    accels = np.diff(velocities) / ((times[2:] - times[:-2]) * 0.5)
+    median_az = float(np.median(accels))
+    z_span = float(np.max(zs) - np.min(zs))
+    if median_az <= _SUPPORT_FREE_FALL_MED_AZ_MPS2 and z_span >= _SUPPORT_FREE_FALL_SPAN_MIN_M:
+        return SupportEvidence(
+            state=SupportState.DISPROVED,
+            source="observed_free_fall",
+            confidence=0.85,
+            notes=f"median_az={median_az:.2f}mps2",
+        )
+    seg_az = _sustained_downward_fall_accel(zs, z_bottoms, velocities, accels)
+    if seg_az is None and (
+        float(zs[-1] - zs[0]) <= -_SUPPORT_FREE_FALL_DROP_MIN_M
+        and median_az <= _SUPPORT_FREE_FALL_SEG_AZ_MPS2
+        and float(velocities[-1]) < float(velocities[0])
+    ):
+        seg_az = median_az
+    if seg_az is not None:
+        return SupportEvidence(
+            state=SupportState.DISPROVED,
+            source="observed_free_fall",
+            confidence=0.85,
+            notes=f"sustained_fall_az={seg_az:.2f}mps2",
+        )
+    return None
+
+
+def _estimate_instance_support_evidence(
+    eid: str,
+    traj: list[tuple[int, Vec3]],
+    extents: Vec3,
+    all_trajs: Mapping[str, list[tuple[int, Vec3]]],
+    all_extents: Mapping[str, Vec3],
+    frames: Mapping[int, _FrameData],
+    calib: _WorldCalibration,
+    fps: float = 10.0,
+) -> SupportEvidence:
+    """Extract observation-backed tri-state support evidence without modifying 3D trajectories."""
+    valid_traj = [(fidx, pos) for fidx, pos in traj if all(math.isfinite(val) for val in pos)]
+    if not valid_traj:
+        return SupportEvidence(
+            state=SupportState.UNKNOWN,
+            source="unobserved_support_region",
+            confidence=0.0,
+            notes="no_3d_observations",
+        )
+
+    free_fall = _free_fall_support_evidence(valid_traj, extents, fps)
+    if free_fall is not None:
+        return free_fall
+
+    tabletop = _tabletop_support_evidence(valid_traj, extents, calib)
+    if tabletop is not None:
+        return tabletop
+
+    entity_sup = _tracked_entity_support_evidence(eid, valid_traj, extents, all_trajs, all_extents)
+    if entity_sup is not None:
+        return entity_sup
+
+    local_bg = _local_background_support_evidence(valid_traj, extents, frames, calib)
+    if local_bg is not None:
+        return local_bg
+
+    has_bg = any(frames[fidx].has_real_bg for fidx, _ in valid_traj if fidx in frames)
+    med_z_bottom = float(np.median([pos[2] - 0.5 * float(extents[2]) for _, pos in valid_traj]))
+    note = (
+        "no_real_background_observation"
+        if not has_bg
+        else f"elevated_z_bottom={med_z_bottom:.3f}m_unobserved_support"
+    )
+    return SupportEvidence(
+        state=SupportState.UNKNOWN,
+        source="unobserved_support_region",
+        confidence=0.0,
+        notes=note,
+    )
+
+
 @dataclass
 class MoGe2DepthEstimator:
     """Metric 3D point-cloud, intrinsics, floor-plane, and trajectory estimator using MoGe-2."""
@@ -980,6 +1352,7 @@ class MoGe2DepthEstimator:
         positions_by_inst: dict[str, list[tuple[int, Vec3]]] = {}
         sizes_by_inst: dict[str, Vec3] = {}
         pc_paths_by_inst: dict[str, Path] = {}
+        support_evidence_by_inst: dict[str, SupportEvidence] = {}
         if tracks is not None and tracks.instance_ids:
             for eid in tracks.instance_ids:
                 traj, extents, pc_path = self._extract_instance_3d(
@@ -990,6 +1363,17 @@ class MoGe2DepthEstimator:
                 sizes_by_inst[eid] = extents
                 if pc_path is not None:
                     pc_paths_by_inst[eid] = pc_path
+            for eid in tracks.instance_ids:
+                support_evidence_by_inst[eid] = _estimate_instance_support_evidence(
+                    eid,
+                    positions_by_inst.get(eid, []),
+                    sizes_by_inst[eid],
+                    positions_by_inst,
+                    sizes_by_inst,
+                    frames,
+                    calib,
+                    fps=case.fps,
+                )
 
         return CameraDepthBundle(
             estimator_id=self.capability.plugin_id,
@@ -1019,4 +1403,5 @@ class MoGe2DepthEstimator:
             pointcloud_paths_by_instance=pc_paths_by_inst,
             depth_map_paths_by_frame=depth_map_paths,
             normal_map_paths_by_frame=normal_map_paths,
+            support_evidence_by_instance=support_evidence_by_inst,
         )

@@ -5,6 +5,7 @@ from __future__ import annotations
 import copy
 import hashlib
 import math
+from bisect import bisect_left
 from collections import OrderedDict, deque
 from collections.abc import Callable, Iterable, Mapping
 from contextlib import AbstractContextManager
@@ -74,8 +75,10 @@ from real2sim_layered.sim.cavity import (
     carve_container_mesh_walls_bounded,
 )
 from real2sim_layered.sim.diagnostics import (
+    StepDiagnosticSample,
     _contact_metrics,
-    capture_mujoco_diagnostics,
+    build_diagnostics_model_cache,
+    capture_mujoco_step_sample,
     summarize_diagnostics,
 )
 from real2sim_layered.sim.registry import CapabilityMismatchError
@@ -710,7 +713,7 @@ class _Snapshot:
     state: dict[str, Any]
     muted_pairs: frozenset[tuple[int, int]]
     manual_constraints: frozenset[str] = frozenset()
-    telemetry: tuple[PhysicsDiagnostics, ...] = ()
+    telemetry: tuple[StepDiagnosticSample, ...] = ()
 
 
 def _continuum_grid(part: PartSpec) -> tuple[int, tuple[int, int, int]]:
@@ -731,7 +734,7 @@ class MuJoCoSession:
         }
         self._muted_pairs: set[tuple[int, int]] = set()
         self._manual_constraints: set[str] = set()
-        self._telemetry: deque[PhysicsDiagnostics] = deque(maxlen=100000)
+        self._telemetry: deque[StepDiagnosticSample] = deque(maxlen=100000)
         self._owners = {
             part.part_id: (entity.entity_id, max(float(np.linalg.norm(part.size_m)), 1e-6))
             for entity in self._ir.entities
@@ -740,41 +743,110 @@ class MuJoCoSession:
         self._entity_support_states = {
             entity.entity_id: entity.support_state for entity in self._ir.entities
         }
+        self._diag_cache = build_diagnostics_model_cache(self.model, self._owners)
+        self._scheduled_constraints = self._build_scheduled_constraints()
+        self._weld_eq_bodies = self._build_weld_eq_bodies()
         self._kinematic_trajectories = self._build_kinematic_trajectories()
-        self._entity_obs_trajectories = self._build_entity_obs_trajectories()
+        self._entity_obs_trajectories, self._all_obs_times = self._build_entity_obs_trajectories()
         self._apply_timeline_at_time(0.0)
         self._initialize_velocities()
         self._forward()
         self._verify_flex_clearance()
-        initial_sample = capture_mujoco_diagnostics(
+        initial_sample = capture_mujoco_step_sample(
             self.model,
             self.data,
-            self._owners,
+            self._diag_cache,
             floor_z_m=self._ir.floor_z_m,
-            entity_meta=self._entity_support_states,
         )
         self._attach_traj_errors(initial_sample)
         self._telemetry.append(initial_sample)
         self._flex_syncer = FlexVisualSyncer(self.model, self.data, self._ir, _continuum_grid)
         self._initial_snapshot = self.snapshot()
 
+    def _build_scheduled_constraints(
+        self,
+    ) -> tuple[
+        tuple[str, int, bool, int | None, tuple[int, int] | None, int | None],
+        ...,
+    ]:
+        resolved: list[tuple[str, int, bool, int | None, tuple[int, int] | None, int | None]] = []
+        for constraint in self._ir.constraints:
+            cid = constraint.constraint_id
+            if constraint.kind == MechanicsConstraintKind.PAIRWISE_CONTACT_EXCLUSION:
+                body_a, body_b = self._body(constraint.part_a), self._body(constraint.part_b)
+                pair = (min(body_a, body_b), max(body_a, body_b))
+                resolved.append(
+                    (
+                        cid,
+                        constraint.active_from_frame,
+                        constraint.persistent,
+                        constraint.release_frame,
+                        pair,
+                        None,
+                    )
+                )
+            elif constraint.kind in _WELDS:
+                eq_id = eq_name_id(self.model, cid)
+                if eq_id is not None:
+                    resolved.append(
+                        (
+                            cid,
+                            constraint.active_from_frame,
+                            constraint.persistent,
+                            constraint.release_frame,
+                            None,
+                            eq_id,
+                        )
+                    )
+        return tuple(resolved)
+
+    def _build_weld_eq_bodies(self) -> tuple[tuple[int, tuple[int, ...]], ...]:
+        welds: list[tuple[int, tuple[int, ...]]] = []
+        for constraint in self._constraints.values():
+            if constraint.kind not in _WELDS:
+                continue
+            eq = eq_name_id(self.model, constraint.constraint_id)
+            if eq is None:
+                continue
+            bodies = tuple(
+                int(body)
+                for body in (self.model.eq_obj1id[eq], self.model.eq_obj2id[eq])
+                if body > 0
+            )
+            welds.append((eq, bodies))
+        return tuple(welds)
+
     def _build_entity_obs_trajectories(
         self,
-    ) -> dict[
-        str,
-        tuple[int | None, list[int], np.ndarray, float, list[tuple[float, np.ndarray, Rotation]]],
+    ) -> tuple[
+        dict[
+            str,
+            tuple[
+                int | None,
+                list[int],
+                float,
+                tuple[float, ...],
+                list[tuple[np.ndarray, Rotation]],
+            ],
+        ],
+        tuple[float, ...],
     ]:
         tracked: dict[
             str,
             tuple[
-                int | None, list[int], np.ndarray, float, list[tuple[float, np.ndarray, Rotation]]
+                int | None,
+                list[int],
+                float,
+                tuple[float, ...],
+                list[tuple[np.ndarray, Rotation]],
             ],
         ] = {}
+        all_times: set[float] = set()
         for entity in self._ir.entities:
             if len(entity.keyframes) < 2 or not entity.parts:
                 continue
             keys = sorted(entity.keyframes, key=lambda key: key.frame_idx)
-            obs_samples = [
+            raw_obs = [
                 (
                     key.frame_idx / self._ir.fps,
                     np.asarray(key.position, dtype=float),
@@ -783,7 +855,7 @@ class MuJoCoSession:
                 for key in keys[1:]
                 if key.frame_idx > keys[0].frame_idx
             ]
-            if not obs_samples:
+            if not raw_obs:
                 continue
             primary_body: int | None = None
             primary_offset = np.zeros(3, dtype=float)
@@ -801,42 +873,50 @@ class MuJoCoSession:
                 if fid >= 0:
                     flex_ids.append(fid)
             if primary_body is not None or flex_ids:
+                obs_times = tuple(kf_t for kf_t, _, _ in raw_obs)
+                obs_samples = [
+                    (
+                        obs_origin + obs_rot.apply(primary_offset)
+                        if primary_body is not None
+                        else obs_origin,
+                        obs_rot,
+                    )
+                    for _, obs_origin, obs_rot in raw_obs
+                ]
                 tracked[entity.entity_id] = (
                     primary_body,
                     flex_ids,
-                    primary_offset,
                     max(scale_m, 0.08),
+                    obs_times,
                     obs_samples,
                 )
-        return tracked
+                all_times.update(obs_times)
+        return tracked, tuple(sorted(all_times))
 
-    def _attach_traj_errors(self, sample: PhysicsDiagnostics) -> None:
-        if not self._entity_obs_trajectories:
+    def _attach_traj_errors(self, sample: StepDiagnosticSample) -> None:
+        if not self._all_obs_times:
             return
-        sim_t = self.time_s
+        sim_t = sample.time_s
         tol_s = max(float(self.model.opt.timestep) * 0.55, 1e-4)
+        lo_t = sim_t - tol_s
+        hi_t = sim_t + tol_s
+        global_idx = bisect_left(self._all_obs_times, lo_t)
+        if global_idx >= len(self._all_obs_times) or self._all_obs_times[global_idx] > hi_t:
+            return
         for entity_id, (
             primary_body,
             flex_ids,
-            primary_offset,
             scale_m,
+            obs_times,
             obs_samples,
         ) in self._entity_obs_trajectories.items():
-            matched = next(
-                (
-                    (obs_origin, obs_rot)
-                    for kf_t, obs_origin, obs_rot in obs_samples
-                    if abs(sim_t - kf_t) <= tol_s
-                ),
-                None,
-            )
-            if matched is None:
+            idx = bisect_left(obs_times, lo_t)
+            if idx >= len(obs_times) or obs_times[idx] > hi_t:
                 continue
-            obs_origin, obs_rot = matched
+            obs_pos, obs_rot = obs_samples[idx]
             rot_err_rad: float | None = None
             if primary_body is not None:
                 sim_pos = np.asarray(self.data.xpos[primary_body], dtype=float)
-                obs_pos = obs_origin + obs_rot.apply(primary_offset)
                 sim_quat = np.asarray(self.data.xquat[primary_body], dtype=float)
                 if np.isfinite(sim_quat).all() and float(np.linalg.norm(sim_quat)) > 1e-12:
                     sim_rot = Rotation.from_quat(sim_quat, scalar_first=True)
@@ -855,19 +935,13 @@ class MuJoCoSession:
                 if not verts:
                     continue
                 sim_pos = np.mean(np.concatenate(verts, axis=0), axis=0)
-                obs_pos = obs_origin
             pos_err = float(np.linalg.norm(sim_pos - obs_pos) / scale_m)
             if not math.isfinite(pos_err):
                 continue
-            sample.per_entity_traj_err_norm[entity_id] = pos_err
+            sample.per_entity_traj_err[entity_id] = pos_err
             if rot_err_rad is not None:
-                sample.per_entity_rot_err_rad[entity_id] = rot_err_rad
+                sample.per_entity_rot_err[entity_id] = rot_err_rad
             sample.per_entity_obs_samples[entity_id] = 1
-            local = sample.per_entity_diagnostics.get(entity_id)
-            if local is not None:
-                local.pos_err_norm = pos_err
-                local.rot_err_rad = rot_err_rad
-                local.observed_samples = 1
 
     def _verify_flex_clearance(self) -> None:
         for entity, part in self._ir.part_map().values():
@@ -959,7 +1033,10 @@ class MuJoCoSession:
         return body_id
 
     def _forward(self) -> None:
-        with ScopedContactFilter.mute(self.data, self._muted_pairs):
+        if self._muted_pairs:
+            with ScopedContactFilter.mute(self.data, self._muted_pairs):
+                mj_forward(self.model, self.data)
+        else:
             mj_forward(self.model, self.data)
 
     def _build_kinematic_trajectories(
@@ -993,31 +1070,37 @@ class MuJoCoSession:
                 self.data.mocap_quat[mocap_id] = quat_wxyz
 
     def _apply_scheduled_constraints(self, frame_f: float) -> None:
-        for constraint in self._ir.constraints:
-            cid = constraint.constraint_id
+        if not self._scheduled_constraints:
+            return
+        for (
+            cid,
+            active_from,
+            persistent,
+            release_frame,
+            pair,
+            eq_id,
+        ) in self._scheduled_constraints:
             if cid in self._manual_constraints:
                 continue
-            active = frame_f >= constraint.active_from_frame and (
-                constraint.persistent
-                or constraint.release_frame is None
-                or frame_f < constraint.release_frame
+            active = frame_f >= active_from and (
+                persistent or release_frame is None or frame_f < release_frame
             )
-            if constraint.kind == MechanicsConstraintKind.PAIRWISE_CONTACT_EXCLUSION:
-                body_a, body_b = self._body(constraint.part_a), self._body(constraint.part_b)
-                pair = (min(body_a, body_b), max(body_a, body_b))
+            if pair is not None:
                 if active:
                     self._muted_pairs.add(pair)
                 else:
                     self._muted_pairs.discard(pair)
-            elif constraint.kind in _WELDS:
-                eq_id = eq_name_id(self.model, cid)
-                if eq_id is not None:
-                    self.data.eq_active[eq_id] = active
+            elif eq_id is not None:
+                self.data.eq_active[eq_id] = active
 
     def _apply_timeline_at_time(self, sim_time_s: float) -> None:
+        if not self._kinematic_trajectories and not self._scheduled_constraints:
+            return
         frame_f = sim_time_s * self._ir.fps
-        self._apply_kinematic_poses(frame_f)
-        self._apply_scheduled_constraints(frame_f)
+        if self._kinematic_trajectories:
+            self._apply_kinematic_poses(frame_f)
+        if self._scheduled_constraints:
+            self._apply_scheduled_constraints(frame_f)
 
     def advance_to(self, time_s: float) -> AdvanceResult:
         """Advance simulation forward to `time_s` using timeline-synced stepping."""
@@ -1053,54 +1136,66 @@ class MuJoCoSession:
     def step(self, num_steps: int = 1) -> None:
         if num_steps < 0:
             raise ValueError("num_steps must be nonnegative")
+        floor_z = self._ir.floor_z_m
+        diag_cache = self._diag_cache
+        has_timeline = bool(self._kinematic_trajectories or self._scheduled_constraints)
+        has_welds = bool(self._weld_eq_bodies)
         for _ in range(num_steps):
-            before = self._active_weld_velocities()
-            self._apply_timeline_at_time(float(self.data.time))
-            with ScopedContactFilter.mute(self.data, self._muted_pairs):
+            before = self._active_weld_velocities() if has_welds else {}
+            if has_timeline:
+                self._apply_timeline_at_time(float(self.data.time))
+            if self._muted_pairs:
+                with ScopedContactFilter.mute(self.data, self._muted_pairs):
+                    mj_step(self.model, self.data)
+            else:
                 mj_step(self.model, self.data)
-            self._apply_timeline_at_time(self.time_s)
-            released = {
-                body: velocity
-                for eq, velocities in before.items()
-                if not self.data.eq_active[eq]
-                for body, velocity in velocities.items()
-            }
-            impulse = _contact_metrics(self.model, self.data, set(released))[1]
+            if has_timeline:
+                self._apply_timeline_at_time(float(self.data.time))
+            released = (
+                {
+                    body: velocity
+                    for eq, velocities in before.items()
+                    if not self.data.eq_active[eq]
+                    for body, velocity in velocities.items()
+                }
+                if before
+                else {}
+            )
+            impulse = _contact_metrics(self.model, self.data, set(released))[1] if released else 0.0
             self._forward()
-            sample = capture_mujoco_diagnostics(
+            sample = capture_mujoco_step_sample(
                 self.model,
                 self.data,
-                self._owners,
-                floor_z_m=self._ir.floor_z_m,
-                entity_meta=self._entity_support_states,
+                diag_cache,
+                floor_z_m=floor_z,
             )
             self._attach_traj_errors(sample)
-            sample.handover_impulse_ns = impulse
-            sample.handover_max_vel_jump_mps = max(
-                (
-                    float(
-                        np.linalg.norm(
-                            _body_linear_velocity(self.model, self.data, body) - velocity
+            if released:
+                sample.handover_impulse_ns = impulse
+                sample.handover_max_vel_jump_mps = max(
+                    (
+                        float(
+                            np.linalg.norm(
+                                _body_linear_velocity(self.model, self.data, body) - velocity
+                            )
                         )
-                    )
-                    for body, velocity in released.items()
-                ),
-                default=0.0,
-            )
+                        for body, velocity in released.items()
+                    ),
+                    default=0.0,
+                )
             self._telemetry.append(sample)
-        self._apply_scheduled_constraints(self.time_s * self._ir.fps)
+        if self._scheduled_constraints:
+            self._apply_scheduled_constraints(self.time_s * self._ir.fps)
 
     def _active_weld_velocities(self) -> dict[int, dict[int, np.ndarray]]:
-        velocities = {}
-        for constraint in self._constraints.values():
-            if constraint.kind not in _WELDS:
-                continue
-            eq = eq_name_id(self.model, constraint.constraint_id)
-            if eq is not None and self.data.eq_active[eq]:
+        if not self._weld_eq_bodies:
+            return {}
+        eq_active = self.data.eq_active
+        velocities: dict[int, dict[int, np.ndarray]] = {}
+        for eq, bodies in self._weld_eq_bodies:
+            if eq_active[eq]:
                 velocities[eq] = {
-                    int(body): _body_linear_velocity(self.model, self.data, int(body))
-                    for body in (self.model.eq_obj1id[eq], self.model.eq_obj2id[eq])
-                    if body > 0
+                    body: _body_linear_velocity(self.model, self.data, body) for body in bodies
                 }
         return velocities
 
@@ -1290,7 +1385,7 @@ class MuJoCoSession:
             raise ValueError("A rollout requires at least one step")
         start = self.time_s
         self.step(num_steps)
-        samples = [sample for sample in self._telemetry if sample.interval_end_s > start]
+        samples = [sample for sample in self._telemetry if sample.time_s > start]
         return summarize_diagnostics(
             samples,
             start,
@@ -1306,14 +1401,14 @@ class MuJoCoSession:
             raise ValueError("Diagnostics interval must be finite and ordered")
         if (
             interval.end_s > self.time_s + 1e-9
-            or interval.start_s < self._telemetry[0].interval_end_s - 1e-9
+            or interval.start_s < self._telemetry[0].time_s - 1e-9
         ):
             raise ValueError("Diagnostics interval lies outside recorded history")
         return summarize_diagnostics(
             (
                 sample
                 for sample in self._telemetry
-                if interval.start_s - 1e-12 <= sample.interval_end_s <= interval.end_s + 1e-12
+                if interval.start_s - 1e-12 <= sample.time_s <= interval.end_s + 1e-12
             ),
             interval.start_s,
             interval.end_s,

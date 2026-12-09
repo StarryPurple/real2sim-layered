@@ -11,7 +11,12 @@ from PIL import Image
 from scipy.ndimage import distance_transform_edt
 from scipy.optimize import linear_sum_assignment
 
-from real2sim_layered.schemas import InstanceTrackBundle, MvoikCase, SlotCapabilitySpec
+from real2sim_layered.schemas import (
+    InstanceProvenance,
+    InstanceTrackBundle,
+    MvoikCase,
+    SlotCapabilitySpec,
+)
 from real2sim_layered.tools.mvoik4d import load_rgba_frame, sample_frame_indices
 
 
@@ -243,6 +248,7 @@ def _track_instances(
         "first_visible_frame_by_instance": first_visible,
         "crop_occlusion_ratio_by_instance": dict.fromkeys(names, 0.0),
         "multi_crop_paths_by_instance": {name: [path] for name, path in cropped.items()},
+        "provenance_by_instance": dict.fromkeys(names, InstanceProvenance.SEEDED),
     }
 
 

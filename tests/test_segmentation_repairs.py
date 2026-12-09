@@ -11,11 +11,12 @@ import pytest
 import torch
 from PIL import Image
 
-from real2sim_layered.schemas import MvoikCase, PhysicalRegime
+from real2sim_layered.schemas import InstanceProvenance, MvoikCase, PhysicalRegime
 from real2sim_layered.tools.sam2_tracker import (
     GroundedSam2Tracker,
     _resolve_exclusive_masks,
     _save_isolated_crop,
+    admit_residual_candidates,
     compute_crop_occlusion_ratio,
     deduplicate_ghost_tracks,
     detect_topological_split_for_instance,
@@ -317,6 +318,10 @@ def test_strict_two_cc_split_detection_vs_transient_gap(
     assert bundle.split_parent_by_instance == {"entity_0_split_1": "entity_0"}
     assert bundle.first_visible_frame_by_instance["entity_0_split_1"] == 3
     assert bundle.visibility_by_instance["entity_0_split_1"] == [0.0, 0.0, 0.0, 1.0, 1.0, 1.0]
+    assert bundle.provenance_by_instance == {
+        "entity_0": InstanceProvenance.SEEDED,
+        "entity_0_split_1": InstanceProvenance.SPLIT_CHILD,
+    }
 
     # Transient 1-frame gap (frame 2 only, then re-merged on frames 3..4) -> NO false split!
     transient_masks = [
@@ -560,3 +565,274 @@ def test_narrow_occluding_strip_does_not_trigger_false_split_and_transient_glitc
     case = _make_case(tmp_path / "late_split", frames, case_id="late_split")
     alpha_bundle = AlphaConnectedComponentTracker(crop_out_dir=tmp_path / "late_crops").track(case)
     assert alpha_bundle.detected_split_frame == 3
+    assert alpha_bundle.provenance_by_instance == {"entity_0": InstanceProvenance.SEEDED}
+
+
+def test_last_frame_single_flash_rejected_into_unconfirmed_candidates(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A 1-frame last-frame residual flash must stay unconfirmed and never become an entity."""
+    h, w = 80, 120
+    frames = []
+    cup_scores = []
+    for t in range(6):
+        rgba = np.zeros((h, w, 4), dtype=np.uint8)
+        rgba[15:55, 15:55] = (230, 130, 40, 255)
+        if t == 5:
+            rgba[55:71, 80:96] = (240, 160, 50, 255)  # 1-frame last-frame flash (256 px)
+        frames.append(rgba)
+        cup_scores.append([_rect_score(h, w, 15, 55, 15, 55, 0.92)])
+
+    fg_alphas = [f[..., 3] >= 100 for f in frames]
+    tracked = [[_rect_mask(h, w, 15, 55, 15, 55)] for _ in range(6)]
+    confirmed, provs, unconfirmed = admit_residual_candidates(
+        fg_alphas, tracked, existing_instance_ids=["entity_0"]
+    )
+    assert confirmed == []
+    assert provs == []
+    assert len(unconfirmed) == 1
+    assert unconfirmed[0].confirmed is False
+    assert unconfirmed[0].reason == "single_frame_unconfirmed"
+    assert unconfirmed[0].visible_frame_count == 1
+    assert unconfirmed[0].first_frame == 5
+    assert unconfirmed[0].last_frame == 5
+
+    case = _make_case(tmp_path, frames, case_id="0029_last_frame_flash")
+    tracker = GroundedSam2Tracker(device="cpu")
+    seeds = [
+        {
+            "label": "orange cup",
+            "sampled_pos": 0,
+            "box_px": (15.0, 15.0, 55.0, 55.0),
+            "confidence": 0.9,
+        }
+    ]
+    monkeypatch.setattr(tracker, "_discover_objects_vlm", lambda *_a, **_k: list(seeds))
+    monkeypatch.setattr(tracker, "_refine_seeds", lambda s, *_a, **_k: s)
+    monkeypatch.setattr(tracker, "_propagate_scores_video", lambda *_a, **_k: cup_scores)
+
+    bundle = tracker.track(case)
+    assert bundle.instance_ids == ["entity_0"]
+    assert bundle.provenance_by_instance == {"entity_0": InstanceProvenance.SEEDED}
+    assert len(bundle.unconfirmed_candidates) == 1
+    assert bundle.unconfirmed_candidates[0].confirmed is False
+    assert bundle.unconfirmed_candidates[0].reason == "single_frame_unconfirmed"
+
+
+def test_co_moving_border_sliver_rejected_including_trailing_edge_lag(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Thin co-moving slivers glued to a parent edge (leading or trailing lag) stay unconfirmed."""
+    h, w = 100, 160
+    frames = []
+    parent_scores = []
+    for t in range(5):
+        shift = 6 * t
+        rgba = np.zeros((h, w, 4), dtype=np.uint8)
+        # Moving peeler/toy parent (50x50 = 2500 px).
+        rgba[20:70, 24 + shift : 74 + shift] = (180, 180, 190, 255)
+        # Leading-edge glued sliver (40x4 = 160 px, 6.4% of parent area, contact ~0.476 >= 0.45).
+        rgba[25:65, 74 + shift : 78 + shift] = (180, 180, 190, 255)
+        # Trailing-edge SAM2 lag sliver on t>=1 (overlaps previous frame's parent mask).
+        if t >= 1:
+            rgba[25:65, 20 + shift : 24 + shift] = (180, 180, 190, 255)
+        frames.append(rgba)
+        parent_scores.append([_rect_score(h, w, 20, 70, 24 + shift, 74 + shift, 0.92)])
+
+    case = _make_case(tmp_path, frames, case_id="0010_peeler_sliver")
+    tracker = GroundedSam2Tracker(device="cpu")
+    seeds = [
+        {
+            "label": "peeler",
+            "sampled_pos": 0,
+            "box_px": (24.0, 20.0, 74.0, 70.0),
+            "confidence": 0.9,
+        }
+    ]
+    monkeypatch.setattr(tracker, "_discover_objects_vlm", lambda *_a, **_k: list(seeds))
+    monkeypatch.setattr(tracker, "_refine_seeds", lambda s, *_a, **_k: s)
+    monkeypatch.setattr(tracker, "_propagate_scores_video", lambda *_a, **_k: parent_scores)
+
+    bundle = tracker.track(case)
+    assert bundle.instance_ids == ["entity_0"]
+    assert bundle.provenance_by_instance == {"entity_0": InstanceProvenance.SEEDED}
+    assert len(bundle.unconfirmed_candidates) == 2
+    for cand in bundle.unconfirmed_candidates:
+        assert cand.confirmed is False
+        assert cand.reason == "co_moving_border_sliver"
+        assert cand.boundary_contact_ratio >= 0.45
+        assert cand.parent_entity_id == "entity_0"
+
+
+def test_small_revealed_object_from_under_moved_occluder_admitted_as_revealed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A tiny revealed object (49 px < min_area_px=120) uncovered by a lifted cup is confirmed as REVEALED."""
+    h, w = 120, 160
+    frames = []
+    raw_scores = []
+    for t in range(6):
+        rgba = np.zeros((h, w, 4), dtype=np.uint8)
+        # White cup covers [45:95, 20:60] (2000 px) on frames 0..2, lifts to [5:55, 20:60] on 3..5.
+        cup_y0, cup_y1 = (45, 95) if t < 3 else (5, 55)
+        rgba[cup_y0:cup_y1, 20:60] = (235, 235, 235, 255)
+        # Stationary second cup [45:95, 100:140] (2000 px) makes total fg ~4049 px.
+        rgba[45:95, 100:140] = (230, 120, 30, 255)
+        # Tiny green ball (7x7 = 49 px < 120 px and < 1.5% of 4049 px) revealed on frames 3..5.
+        if t >= 3:
+            rgba[72:79, 36:43] = (40, 200, 70, 255)
+        frames.append(rgba)
+        raw_scores.append(
+            [
+                _rect_score(h, w, cup_y0, cup_y1, 20, 60, 0.92),
+                _rect_score(h, w, 45, 95, 100, 140, 0.90),
+            ]
+        )
+
+    case = _make_case(tmp_path, frames, case_id="0029_revealed_green_ball")
+    tracker = GroundedSam2Tracker(device="cpu")
+    seeds = [
+        {
+            "label": "white cup",
+            "sampled_pos": 0,
+            "box_px": (20.0, 45.0, 60.0, 95.0),
+            "confidence": 0.9,
+        },
+        {
+            "label": "orange cup",
+            "sampled_pos": 0,
+            "box_px": (100.0, 45.0, 140.0, 95.0),
+            "confidence": 0.9,
+        },
+    ]
+    monkeypatch.setattr(tracker, "_discover_objects_vlm", lambda *_a, **_k: list(seeds))
+    monkeypatch.setattr(tracker, "_refine_seeds", lambda s, *_a, **_k: s)
+    monkeypatch.setattr(tracker, "_propagate_scores_video", lambda *_a, **_k: raw_scores)
+
+    bundle = tracker.track(case)
+    assert bundle.instance_ids == ["entity_0", "entity_1", "entity_2"]
+    assert bundle.provenance_by_instance == {
+        "entity_0": InstanceProvenance.SEEDED,
+        "entity_1": InstanceProvenance.SEEDED,
+        "entity_2": InstanceProvenance.REVEALED,
+    }
+    assert bundle.first_visible_frame_by_instance["entity_2"] == 3
+    assert bundle.visibility_by_instance["entity_2"] == [0.0, 0.0, 0.0, 1.0, 1.0, 1.0]
+    assert bundle.unconfirmed_candidates == []
+
+
+def test_deduplicate_preserves_distinct_touching_objects_but_merges_ghost_cups() -> None:
+    """Distinct specific labels with low box IoU resist containment merging, while ghost cups still merge."""
+    h, w = 90, 110
+    # Large outer mask (60x60 = 3600 px) and smaller enclosed/touching mask (30x34 = 1020 px)
+    # with 900 px overlap -> containment = 0.882 >= 0.80, IoU = 0.242 < 0.65.
+    large_score = _rect_score(h, w, 10, 70, 10, 70, 0.92)
+    small_score = _rect_score(h, w, 25, 55, 40, 74, 0.88)
+    iou, cont = raw_prob_iou(large_score, small_score)
+    assert cont >= 0.85
+    assert iou == pytest.approx(900 / 3720, abs=1e-3)
+    raw_scores = [[large_score, small_score] for _ in range(4)]
+
+    # 1. 0023 gripper + card deck: distinct specific labels and low box IoU (0.1875 < 0.35) -> keep 2.
+    gripper_deck_seeds = [
+        {
+            "label": "gripper",
+            "sampled_pos": 0,
+            "box_px": (10.0, 10.0, 90.0, 70.0),
+            "confidence": 0.9,
+        },
+        {
+            "label": "card deck",
+            "sampled_pos": 0,
+            "box_px": (35.0, 25.0, 65.0, 55.0),
+            "confidence": 0.85,
+        },
+    ]
+    kept_gd, _ = deduplicate_ghost_tracks(gripper_deck_seeds, raw_scores)
+    assert [s["label"] for s in kept_gd] == ["gripper", "card deck"]
+
+    # 2. 0014 green stick + green wire ball: distinct specific labels and low box IoU -> keep 2.
+    stick_ball_seeds = [
+        {
+            "label": "green stick",
+            "sampled_pos": 0,
+            "box_px": (10.0, 15.0, 60.0, 45.0),
+            "confidence": 0.9,
+        },
+        {
+            "label": "green wire ball",
+            "sampled_pos": 0,
+            "box_px": (55.0, 25.0, 85.0, 55.0),
+            "confidence": 0.85,
+        },
+    ]
+    kept_sb, _ = deduplicate_ghost_tracks(stick_ball_seeds, raw_scores)
+    assert [s["label"] for s in kept_sb] == ["green stick", "green wire ball"]
+
+    # 3. Same label ghost duplicate cup -> still merges via containment >= 0.80.
+    same_label_ghost = [
+        {
+            "label": "white cup",
+            "sampled_pos": 0,
+            "box_px": (10.0, 10.0, 90.0, 70.0),
+            "confidence": 0.9,
+        },
+        {
+            "label": "white cup",
+            "sampled_pos": 0,
+            "box_px": (35.0, 25.0, 65.0, 55.0),
+            "confidence": 0.6,
+        },
+    ]
+    kept_same, _ = deduplicate_ghost_tracks(same_label_ghost, raw_scores)
+    assert len(kept_same) == 1
+    assert kept_same[0]["label"] == "white cup"
+
+    # 4. Different specific labels with HIGH box IoU (>= 0.35) on same cup -> still merges.
+    high_box_iou_ghost = [
+        {
+            "label": "white cup",
+            "sampled_pos": 0,
+            "box_px": (10.0, 10.0, 70.0, 70.0),
+            "confidence": 0.9,
+        },
+        {
+            "label": "plastic cup",
+            "sampled_pos": 0,
+            "box_px": (14.0, 14.0, 68.0, 68.0),
+            "confidence": 0.7,
+        },
+    ]
+    kept_high_iou, _ = deduplicate_ghost_tracks(high_box_iou_ghost, raw_scores)
+    assert len(kept_high_iou) == 1
+    assert kept_high_iou[0]["label"] == "white cup"
+
+    # 5. Distinct specific labels + low box IoU that truly collapse to the same mask (IoU >= 0.65) -> merges.
+    collapsed_scores = [[large_score, _rect_score(h, w, 12, 68, 12, 68, 0.88)] for _ in range(4)]
+    kept_collapsed, _ = deduplicate_ghost_tracks(stick_ball_seeds, collapsed_scores)
+    assert len(kept_collapsed) == 1
+
+
+def test_slowly_moving_occluder_admits_stationary_narrow_revealed_object() -> None:
+    """A stationary newly uncovered object next to a slowly moving occluder (2 px/frame) is REVEALED."""
+    h, w = 100, 140
+    fg_alphas: list[np.ndarray] = []
+    tracked: list[list[np.ndarray]] = []
+    # Stationary narrow object at [30:60, 20:24] (30x4 = 120 px) uncovered as parent moves +2 px/frame.
+    for t in range(4):
+        shift = 2 * t
+        parent = _rect_mask(h, w, 20, 75, 20 + shift, 70 + shift)
+        fg = parent.copy()
+        if t >= 1:
+            # Stationary revealed object touching parent's left boundary at t=1 (contact >= 0.45).
+            fg[30:60, 20:24] = True
+            parent[30:60, 20:24] = False
+        fg_alphas.append(fg)
+        tracked.append([parent])
+
+    confirmed, provs, unconfirmed = admit_residual_candidates(
+        fg_alphas, tracked, existing_instance_ids=["entity_0"]
+    )
+    assert len(confirmed) == 1
+    assert provs == [InstanceProvenance.REVEALED]
+    assert unconfirmed == []

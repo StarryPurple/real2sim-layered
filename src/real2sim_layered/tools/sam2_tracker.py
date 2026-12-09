@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import base64
 import io
+import itertools
 import json
 import re
 from dataclasses import dataclass, field
@@ -17,7 +18,14 @@ from PIL import Image
 from scipy.ndimage import distance_transform_edt
 from scipy.optimize import linear_sum_assignment
 
-from real2sim_layered.schemas import InstanceTrackBundle, MvoikCase, SlotCapabilitySpec, VlmConfig
+from real2sim_layered.schemas import (
+    CandidateTrackEvidence,
+    InstanceProvenance,
+    InstanceTrackBundle,
+    MvoikCase,
+    SlotCapabilitySpec,
+    VlmConfig,
+)
 from real2sim_layered.tools.mvoik4d import load_rgba_frame, sample_frame_indices
 
 _THINK_RE = re.compile(r"<think\b[^>]*>.*?</think\s*>", re.DOTALL | re.IGNORECASE)
@@ -199,12 +207,36 @@ def _pairwise_track_overlap(
     return float(np.mean(ious)), float(np.mean(containments)), len(ious)
 
 
+def _normalize_seed_label(label: Any) -> str:
+    return " ".join(str(label or "").strip().lower().split())
+
+
+def _is_distinct_seeded_pair(
+    seed_a: dict[str, Any],
+    seed_b: dict[str, Any],
+    *,
+    max_box_iou: float = 0.35,
+) -> bool:
+    """Return True when two seeds have distinct specific labels and separated prompt boxes."""
+    label_a = _normalize_seed_label(seed_a.get("label", ""))
+    label_b = _normalize_seed_label(seed_b.get("label", ""))
+    if label_a in _GENERIC_LABELS or label_b in _GENERIC_LABELS or label_a == label_b:
+        return False
+    box_a = seed_a.get("box_px")
+    box_b = seed_b.get("box_px")
+    if box_a is None or box_b is None:
+        return False
+    return _box_iou(box_a, box_b) < max_box_iou
+
+
 def deduplicate_ghost_tracks(
     seeds: list[dict[str, Any]],
     raw_scores_per_frame: list[list[np.ndarray]],
     *,
     iou_threshold: float = 0.55,
     containment_threshold: float = 0.80,
+    distinct_iou_threshold: float = 0.65,
+    distinct_box_iou_threshold: float = 0.35,
 ) -> tuple[list[dict[str, Any]], list[list[np.ndarray]]]:
     """Suppress duplicate overlapping ghost tracks before exclusive argmax assignment."""
     n_inst = len(seeds)
@@ -224,7 +256,19 @@ def deduplicate_ghost_tracks(
         merged_into: int | None = None
         for kept_pos, existing_scores in enumerate(merged_per_inst):
             mean_iou, mean_cont, co_active = _pairwise_track_overlap(existing_scores, cand_scores)
-            if co_active > 0 and (mean_iou >= iou_threshold or mean_cont >= containment_threshold):
+            if co_active <= 0:
+                continue
+            distinct_pair = _is_distinct_seeded_pair(
+                seeds[kept_indices[kept_pos]],
+                seeds[idx],
+                max_box_iou=distinct_box_iou_threshold,
+            )
+            should_merge = (
+                mean_iou >= distinct_iou_threshold
+                if distinct_pair
+                else (mean_iou >= iou_threshold or mean_cont >= containment_threshold)
+            )
+            if should_merge:
                 merged_into = kept_pos
                 break
         if merged_into is not None:
@@ -353,52 +397,57 @@ def _resolve_exclusive_masks(
     return masks
 
 
+def _mask_centroid(mask: np.ndarray) -> tuple[float, float] | None:
+    ys, xs = np.nonzero(mask)
+    if ys.size == 0:
+        return None
+    return (float(xs.mean()), float(ys.mean()))
+
+
 def _extract_residual_components(
     fg: np.ndarray, tracked_masks: list[np.ndarray], min_area_px: int, min_fg_fraction: float
-) -> list[tuple[np.ndarray, int, tuple[float, float]]]:
+) -> list[tuple[np.ndarray, int, tuple[float, float], bool]]:
     fg_bool = np.asarray(fg, dtype=bool)
     fg_total = max(1, int(fg_bool.sum()))
     tracked_union = (
         np.logical_or.reduce(tracked_masks) if tracked_masks else np.zeros_like(fg_bool, dtype=bool)
     )
     residual = fg_bool & ~tracked_union
-    if int(residual.sum()) < 36:
+    if int(residual.sum()) < _MIN_VISIBLE_AREA_PX:
         return []
     num_labels, labels, stats, centroids = cv2.connectedComponentsWithStats(
         residual.astype(np.uint8), connectivity=8
     )
-    out: list[tuple[np.ndarray, int, tuple[float, float]]] = []
+    out: list[tuple[np.ndarray, int, tuple[float, float], bool]] = []
     for lbl in range(1, num_labels):
         area = int(stats[lbl, cv2.CC_STAT_AREA])
-        is_large = area >= min_area_px or (area >= 36 and area >= min_fg_fraction * fg_total)
-        if not is_large:
+        if area < _MIN_VISIBLE_AREA_PX:
             continue
         comp_mask = labels == lbl
+        eroded_px = int(cv2.erode(comp_mask.astype(np.uint8), _KERNEL_3X3, iterations=1).sum())
         # Filter 1-2 px border slivers around already-tracked objects.
-        if int(cv2.erode(comp_mask.astype(np.uint8), _KERNEL_3X3, iterations=1).sum()) < 16:
+        if eroded_px < 4:
             continue
-        out.append((comp_mask, area, (float(centroids[lbl][0]), float(centroids[lbl][1]))))
+        is_large = area >= min_area_px or (area >= 36 and area >= min_fg_fraction * fg_total)
+        meets_size = is_large and eroded_px >= 16
+        out.append(
+            (comp_mask, area, (float(centroids[lbl][0]), float(centroids[lbl][1])), meets_size)
+        )
     out.sort(key=lambda item: item[1], reverse=True)
-    return out
+    return out[:16]
 
 
-def discover_residual_foreground(
+def _link_residual_tracks(
     fg_alphas: list[np.ndarray],
     masks_per_frame: list[list[np.ndarray]],
-    *,
-    min_area_px: int = 120,
-    min_fg_fraction: float = 0.015,
-    max_new_instances: int = 3,
-) -> list[list[np.ndarray]]:
-    """Promote persistent unexplained foreground components into new instance tracks."""
-    n_frames = len(fg_alphas)
-    if n_frames == 0 or max_new_instances <= 0:
-        return []
+    min_area_px: int,
+    min_fg_fraction: float,
+) -> list[dict[str, Any]]:
     height, width = fg_alphas[0].shape[:2]
     max_link_dist = 0.25 * float(np.hypot(width, height))
     tracks: list[dict[str, Any]] = []
 
-    for t in range(n_frames):
+    for t in range(len(fg_alphas)):
         comps = _extract_residual_components(
             fg_alphas[t], masks_per_frame[t], min_area_px, min_fg_fraction
         )
@@ -409,31 +458,330 @@ def discover_residual_foreground(
             cost = np.zeros((len(tracks), len(comps)), dtype=float)
             for ti, trk in enumerate(tracks):
                 tx, ty = trk["center"]
-                for ci, (_, _, (cx, cy)) in enumerate(comps):
+                for ci, (_, _, (cx, cy), _) in enumerate(comps):
                     cost[ti, ci] = float(np.hypot(tx - cx, ty - cy))
             rows, cols = linear_sum_assignment(cost)
             for r, c in zip(rows, cols, strict=True):
                 if cost[r, c] <= max_link_dist:
-                    tracks[r]["frames"][t] = comps[c][0]
-                    tracks[r]["area_sum"] += comps[c][1]
-                    tracks[r]["center"] = comps[c][2]
+                    comp_mask, area, center, meets_size = comps[c]
+                    tracks[r]["frames"][t] = comp_mask
+                    tracks[r]["area_sum"] += area
+                    tracks[r]["max_area"] = max(tracks[r]["max_area"], area)
+                    tracks[r]["center"] = center
+                    tracks[r]["meets_size"] = tracks[r]["meets_size"] or meets_size
                     assigned.add(c)
-        for ci, (comp_mask, area, center) in enumerate(comps):
+        for ci, (comp_mask, area, center, meets_size) in enumerate(comps):
             if ci not in assigned:
-                tracks.append({"frames": {t: comp_mask}, "area_sum": area, "center": center})
+                tracks.append(
+                    {
+                        "frames": {t: comp_mask},
+                        "area_sum": area,
+                        "max_area": area,
+                        "center": center,
+                        "meets_size": meets_size,
+                    }
+                )
+    return tracks
 
-    persistent = [
-        trk for trk in tracks if len(trk["frames"]) >= 2 or (n_frames - 1) in trk["frames"]
+
+def _compute_contact_and_parent(
+    trk_frames: dict[int, np.ndarray],
+    masks_per_frame: list[list[np.ndarray]],
+) -> tuple[float, int | None, float]:
+    vis_ts = sorted(trk_frames)
+    n_existing = len(masks_per_frame[vis_ts[0]]) if vis_ts else 0
+    if n_existing == 0:
+        return 0.0, None, 1.0
+
+    union_contacts: list[float] = []
+    per_parent_contacts: list[list[float]] = [[] for _ in range(n_existing)]
+    for t in vis_ts:
+        cand_mask = trk_frames[t]
+        existing = masks_per_frame[t]
+        union_mask = np.logical_or.reduce(existing)
+        union_contacts.append(compute_crop_occlusion_ratio(cand_mask, union_mask))
+        for j, parent_mask in enumerate(existing):
+            per_parent_contacts[j].append(compute_crop_occlusion_ratio(cand_mask, parent_mask))
+
+    mean_contact = float(np.mean(union_contacts))
+    parent_means = [float(np.mean(vals)) for vals in per_parent_contacts]
+    best_parent = int(np.argmax(parent_means))
+    if parent_means[best_parent] <= 0.0:
+        return mean_contact, None, 1.0
+
+    parent_areas = [
+        int(masks_per_frame[t][best_parent].sum())
+        for t in vis_ts
+        if int(masks_per_frame[t][best_parent].sum()) >= _MIN_VISIBLE_AREA_PX
     ]
-    persistent.sort(key=lambda trk: (len(trk["frames"]), trk["area_sum"]), reverse=True)
+    if not parent_areas:
+        return mean_contact, best_parent, 1.0
+    cand_mean_area = float(np.mean([int(trk_frames[t].sum()) for t in vis_ts]))
+    area_ratio = cand_mean_area / float(np.mean(parent_areas))
+    return mean_contact, best_parent, area_ratio
 
-    discovered: list[list[np.ndarray]] = []
-    for trk in persistent[:max_new_instances]:
-        per_frame = [
-            trk["frames"].get(t, np.zeros((height, width), dtype=bool)) for t in range(n_frames)
-        ]
-        discovered.append(per_frame)
-    return discovered
+
+def _check_co_moving_with_parent(
+    trk_frames: dict[int, np.ndarray],
+    masks_per_frame: list[list[np.ndarray]],
+    parent_idx: int | None,
+) -> tuple[bool, bool, bool]:
+    """Return (co_moving_with_parent, parent_moved_during_visibility, candidate_moved)."""
+    vis_ts = sorted(trk_frames)
+    if parent_idx is None or len(vis_ts) < 2:
+        return False, False, False
+
+    valid_pairs = 0
+    aligned_pairs = 0
+    parent_moved = False
+    cand_moved = False
+    for t_a, t_b in itertools.pairwise(vis_ts):
+        par_a = masks_per_frame[t_a][parent_idx]
+        par_b = masks_per_frame[t_b][parent_idx]
+        if int(par_a.sum()) < _MIN_VISIBLE_AREA_PX or int(par_b.sum()) < _MIN_VISIBLE_AREA_PX:
+            continue
+        c_a = _mask_centroid(trk_frames[t_a])
+        c_b = _mask_centroid(trk_frames[t_b])
+        p_a = _mask_centroid(par_a)
+        p_b = _mask_centroid(par_b)
+        if c_a is None or c_b is None or p_a is None or p_b is None:
+            continue
+        valid_pairs += 1
+        dcx, dcy = c_b[0] - c_a[0], c_b[1] - c_a[1]
+        dpx, dpy = p_b[0] - p_a[0], p_b[1] - p_a[1]
+        dc_norm = float(np.hypot(dcx, dcy))
+        dp_norm = float(np.hypot(dpx, dpy))
+        if dp_norm >= 1.5:
+            parent_moved = True
+        if dc_norm >= 1.5:
+            cand_moved = True
+        rel_err = float(np.hypot(dcx - dpx, dcy - dpy))
+        if dp_norm >= 1.5:
+            # A stationary candidate cannot be co-moving with a moving parent.
+            if dc_norm < max(1.0, 0.35 * dp_norm):
+                continue
+            step_tol = max(3.0, 0.35 * max(dp_norm, dc_norm))
+            dir_ok = ((dcx * dpx + dcy * dpy) / (dc_norm * dp_norm)) >= 0.70
+            if rel_err <= step_tol and dir_ok:
+                aligned_pairs += 1
+        elif dc_norm < 2.0 and rel_err <= 2.5:
+            aligned_pairs += 1
+
+    co_moving = valid_pairs > 0 and (aligned_pairs / valid_pairs) >= 0.75
+    if parent_moved and not cand_moved:
+        co_moving = False
+    return co_moving, parent_moved, cand_moved
+
+
+def _parent_vacated_region(
+    first_mask: np.ndarray,
+    prev_parent: np.ndarray,
+    curr_parent: np.ndarray,
+) -> bool:
+    if int(curr_parent.sum()) < _MIN_VISIBLE_AREA_PX:
+        return True
+    if compute_crop_occlusion_ratio(first_mask, curr_parent) < 0.45:
+        return True
+    c_prev = _mask_centroid(prev_parent)
+    c_curr = _mask_centroid(curr_parent)
+    if (
+        c_prev is not None
+        and c_curr is not None
+        and float(np.hypot(c_curr[0] - c_prev[0], c_curr[1] - c_prev[1])) >= 1.5
+    ):
+        return True
+    union = int((prev_parent | curr_parent).sum())
+    return bool(union > 0 and (int((prev_parent & curr_parent).sum()) / union) < 0.85)
+
+
+def _detect_revealed_interior(
+    trk_frames: dict[int, np.ndarray],
+    masks_per_frame: list[list[np.ndarray]],
+) -> int | None:
+    """Return occluder index if candidate first appeared where a moved instance previously sat."""
+    first_t = min(trk_frames)
+    if first_t <= 0 or not masks_per_frame[first_t]:
+        return None
+    first_mask = trk_frames[first_t]
+    first_area = int(first_mask.sum())
+    if first_area < _MIN_VISIBLE_AREA_PX:
+        return None
+
+    best_overlap = 0.0
+    best_parent: int | None = None
+    for j in range(len(masks_per_frame[first_t])):
+        parent_best_overlap = 0.0
+        parent_best_t = -1
+        for prev_t in range(first_t):
+            overlap = int((first_mask & masks_per_frame[prev_t][j]).sum()) / first_area
+            if overlap > parent_best_overlap:
+                parent_best_overlap = overlap
+                parent_best_t = prev_t
+        if parent_best_overlap < 0.40 or parent_best_t < 0:
+            continue
+        if not _parent_vacated_region(
+            first_mask, masks_per_frame[parent_best_t][j], masks_per_frame[first_t][j]
+        ):
+            continue
+        if parent_best_overlap > best_overlap:
+            best_overlap = parent_best_overlap
+            best_parent = j
+    return best_parent
+
+
+def _evaluate_residual_candidate(
+    candidate_id: str,
+    trk: dict[str, Any],
+    masks_per_frame: list[list[np.ndarray]],
+    frame_indices: list[int],
+    existing_ids: list[str],
+) -> CandidateTrackEvidence | None:
+    trk_frames: dict[int, np.ndarray] = trk["frames"]
+    vis_ts = sorted(trk_frames)
+    contact_ratio, adj_parent_idx, area_ratio = _compute_contact_and_parent(
+        trk_frames, masks_per_frame
+    )
+    co_moving, parent_moved, cand_moved = _check_co_moving_with_parent(
+        trk_frames, masks_per_frame, adj_parent_idx
+    )
+    reveal_parent_idx = _detect_revealed_interior(trk_frames, masks_per_frame)
+    # Trailing-edge SAM2 lag behind a moving parent is a co-moving sliver, not a revealed object.
+    if (
+        reveal_parent_idx is not None
+        and reveal_parent_idx == adj_parent_idx
+        and parent_moved
+        and cand_moved
+        and co_moving
+        and contact_ratio >= 0.45
+        and area_ratio < 0.12
+    ):
+        reveal_parent_idx = None
+
+    if not trk["meets_size"] and reveal_parent_idx is None:
+        return None
+
+    is_revealed = reveal_parent_idx is not None
+    parent_idx = reveal_parent_idx if is_revealed else adj_parent_idx
+    parent_entity_id = (
+        existing_ids[parent_idx]
+        if parent_idx is not None and 0 <= parent_idx < len(existing_ids)
+        else None
+    )
+    vis_count = len(vis_ts)
+    if vis_count < 2:
+        confirmed = False
+        provenance = (
+            InstanceProvenance.REVEALED if is_revealed else InstanceProvenance.RESIDUAL_CANDIDATE
+        )
+        reason = "single_frame_unconfirmed"
+    elif is_revealed:
+        confirmed = True
+        provenance = InstanceProvenance.REVEALED
+        reason = "revealed_from_occluder"
+    elif contact_ratio >= 0.45 and co_moving and area_ratio < 0.12:
+        confirmed = False
+        provenance = InstanceProvenance.RESIDUAL_CANDIDATE
+        reason = "co_moving_border_sliver"
+    else:
+        confirmed = True
+        provenance = InstanceProvenance.RESIDUAL_CANDIDATE
+        reason = "persistent_residual_foreground"
+
+    return CandidateTrackEvidence(
+        candidate_id=candidate_id,
+        provenance=provenance,
+        first_frame=frame_indices[vis_ts[0]],
+        last_frame=frame_indices[vis_ts[-1]],
+        visible_frame_count=vis_count,
+        max_area_px=int(trk["max_area"]),
+        boundary_contact_ratio=min(1.0, max(0.0, contact_ratio)),
+        parent_entity_id=parent_entity_id,
+        confirmed=confirmed,
+        reason=reason,
+    )
+
+
+def admit_residual_candidates(
+    fg_alphas: list[np.ndarray],
+    masks_per_frame: list[list[np.ndarray]],
+    *,
+    frame_indices: list[int] | None = None,
+    existing_instance_ids: list[str] | None = None,
+    min_area_px: int = 120,
+    min_fg_fraction: float = 0.015,
+    max_new_instances: int = 3,
+) -> tuple[list[list[np.ndarray]], list[InstanceProvenance], list[CandidateTrackEvidence]]:
+    """Evaluate residual foreground candidates and admit only confirmed new instances."""
+    n_frames = len(fg_alphas)
+    if n_frames == 0 or max_new_instances <= 0:
+        return [], [], []
+    height, width = fg_alphas[0].shape[:2]
+    resolved_indices = frame_indices if frame_indices is not None else list(range(n_frames))
+    n_existing = len(masks_per_frame[0]) if masks_per_frame else 0
+    resolved_ids = (
+        existing_instance_ids
+        if existing_instance_ids is not None
+        else [f"entity_{i}" for i in range(n_existing)]
+    )
+
+    tracks = _link_residual_tracks(fg_alphas, masks_per_frame, min_area_px, min_fg_fraction)
+    admitted: list[tuple[dict[str, Any], CandidateTrackEvidence]] = []
+    unconfirmed: list[CandidateTrackEvidence] = []
+    cand_seq = 0
+    for trk in tracks:
+        evidence = _evaluate_residual_candidate(
+            f"cand_{cand_seq}", trk, masks_per_frame, resolved_indices, resolved_ids
+        )
+        if evidence is None:
+            continue
+        cand_seq += 1
+        if evidence.confirmed:
+            admitted.append((trk, evidence))
+        else:
+            unconfirmed.append(evidence)
+
+    admitted.sort(
+        key=lambda item: (
+            int(item[1].provenance == InstanceProvenance.REVEALED),
+            item[1].visible_frame_count,
+            int(item[0]["area_sum"]),
+        ),
+        reverse=True,
+    )
+
+    confirmed_tracks: list[list[np.ndarray]] = []
+    confirmed_provenances: list[InstanceProvenance] = []
+    for idx, (trk, evidence) in enumerate(admitted):
+        if idx < max_new_instances:
+            per_frame = [
+                trk["frames"].get(t, np.zeros((height, width), dtype=bool)) for t in range(n_frames)
+            ]
+            confirmed_tracks.append(per_frame)
+            confirmed_provenances.append(evidence.provenance)
+        else:
+            unconfirmed.append(
+                evidence.model_copy(update={"confirmed": False, "reason": "max_instances_cap"})
+            )
+    return confirmed_tracks, confirmed_provenances, unconfirmed
+
+
+def discover_residual_foreground(
+    fg_alphas: list[np.ndarray],
+    masks_per_frame: list[list[np.ndarray]],
+    *,
+    min_area_px: int = 120,
+    min_fg_fraction: float = 0.015,
+    max_new_instances: int = 3,
+) -> list[list[np.ndarray]]:
+    """Promote confirmed persistent or revealed residual foreground into new instance tracks."""
+    confirmed_tracks, _, _ = admit_residual_candidates(
+        fg_alphas,
+        masks_per_frame,
+        min_area_px=min_area_px,
+        min_fg_fraction=min_fg_fraction,
+        max_new_instances=max_new_instances,
+    )
+    return confirmed_tracks
 
 
 def _mask_components(
@@ -1318,13 +1666,21 @@ class GroundedSam2Tracker:
         seeds = self._refine_seeds(seeds, rgb_pils, fg_alphas)
 
         seeds, masks_per_frame = self._propagate_masks(seeds, rgb_pils, fg_alphas, width, height)
-        residual_tracks = discover_residual_foreground(
+        seeded_ids = [f"entity_{i}" for i in range(len(seeds))]
+        provenance_by_instance: dict[str, InstanceProvenance] = dict.fromkeys(
+            seeded_ids, InstanceProvenance.SEEDED
+        )
+        residual_tracks, residual_provenances, unconfirmed_candidates = admit_residual_candidates(
             fg_alphas,
             masks_per_frame,
+            frame_indices=indices,
+            existing_instance_ids=seeded_ids,
             max_new_instances=max(0, self.max_instances - len(seeds)),
         )
-        for res_seq in residual_tracks:
+        for res_seq, res_prov in zip(residual_tracks, residual_provenances, strict=True):
+            new_id = f"entity_{len(seeds)}"
             seeds.append({"label": "discovered_object", "sampled_pos": 0, "confidence": 0.5})
+            provenance_by_instance[new_id] = res_prov
             for t in range(len(indices)):
                 masks_per_frame[t].append(res_seq[t])
 
@@ -1337,6 +1693,8 @@ class GroundedSam2Tracker:
             split_parent_by_inst,
             split_frame,
         ) = detect_topological_splits(instance_ids, labels_by_instance, masks_per_frame, indices)
+        for child_id in split_parent_by_inst:
+            provenance_by_instance[child_id] = InstanceProvenance.SPLIT_CHILD
 
         centroids_by_inst, areas_by_inst, mask_paths_by_inst, first_vis_by_inst = (
             self._export_masks_and_stats(instance_ids, indices, masks_per_frame, width, height)
@@ -1382,5 +1740,7 @@ class GroundedSam2Tracker:
             split_parent_by_instance=split_parent_by_inst,
             crop_occlusion_ratio_by_instance=occ_ratio_by_inst,
             multi_crop_paths_by_instance=multi_crop_paths,
+            provenance_by_instance=provenance_by_instance,
+            unconfirmed_candidates=unconfirmed_candidates,
             tracker_id=self.capability.plugin_id,
         )

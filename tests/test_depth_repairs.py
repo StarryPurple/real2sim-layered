@@ -11,10 +11,17 @@ import pytest
 import torch
 from PIL import Image
 
-from real2sim_layered.schemas import CameraSpec, InstanceTrackBundle, MvoikCase, PhysicalRegime
+from real2sim_layered.schemas import (
+    CameraSpec,
+    InstanceTrackBundle,
+    MvoikCase,
+    PhysicalRegime,
+    SupportState,
+)
 from real2sim_layered.tools.depth_moge import (
     MoGe2DepthEstimator,
     _camera_to_world_points,
+    _estimate_instance_support_evidence,
     _estimate_normals_from_points,
     _estimate_tabletop_plane,
     _extract_masked_points,
@@ -667,3 +674,386 @@ def test_occluded_continuous_slope_retains_both_sides() -> None:
     filtered = _filter_foreground_depth(pts_cam, valid, mask)
     assert int(filtered[20:60, 10:30].sum()) > 500
     assert int(filtered[20:60, 90:110].sum()) > 500
+
+
+def _world_to_camera_points(
+    points_world: np.ndarray, z_ref: float, z_floor: float, pitch_rad: float = 0.0
+) -> np.ndarray:
+    """Exact inverse of _camera_to_world_points for synthetic support-plane tests."""
+    cos_p = math.cos(pitch_rad)
+    sin_p = math.sin(pitch_rad)
+    a = points_world[..., 1] + z_ref * cos_p
+    b = points_world[..., 2] + z_floor
+    cam = np.empty_like(points_world, dtype=np.float32)
+    cam[..., 0] = points_world[..., 0]
+    cam[..., 1] = -a * sin_p - b * cos_p
+    cam[..., 2] = a * cos_p - b * sin_p
+    return cam
+
+
+def _make_support_calib(
+    *,
+    floor_verified: bool = True,
+    floor_confidence: float = 0.85,
+    pitch_deg: float = 20.0,
+) -> _WorldCalibration:
+    pitch_rad = math.radians(pitch_deg)
+    z_ref = 1.0
+    z_floor = -0.45
+    return _WorldCalibration(
+        z_ref=z_ref,
+        z_floor=z_floor,
+        depth_lo=0.85,
+        depth_hi=1.15,
+        pitch_rad=pitch_rad,
+        cam_pos=(0.0, -z_ref * math.cos(pitch_rad), -z_floor),
+        fov_y_deg=45.0,
+        floor_confidence=floor_confidence,
+        floor_verified=floor_verified,
+    )
+
+
+def _make_raised_platform_frame(
+    calib: _WorldCalibration,
+    *,
+    platform_z_m: float = 0.09,
+    has_real_bg: bool = True,
+    include_platform: bool = True,
+) -> _FrameData:
+    """Build a synthetic frame with tabletop z=0.0 and optional horizontal platform at platform_z_m."""
+    height, width = 80, 80
+    # Dense world grid around object center (0.0, 0.0) covering [-0.16, +0.16] in X and Y.
+    xs = np.linspace(-0.16, 0.16, width, dtype=np.float32)
+    ys = np.linspace(-0.16, 0.16, height, dtype=np.float32)
+    gx, gy = np.meshgrid(xs, ys)
+    gz = np.zeros((height, width), dtype=np.float32)
+
+    fg = np.zeros((height, width), dtype=bool)
+    fg[34:46, 34:46] = True  # Central object footprint (~0.05 m x 0.05 m)
+
+    if include_platform:
+        # Raised horizontal platform (~0.14 m x 0.14 m) surrounding the object footprint.
+        platform = (np.abs(gx) <= 0.07) & (np.abs(gy) <= 0.07) & (~fg)
+        gz[platform] = platform_z_m
+    gz[fg] = platform_z_m + 0.04  # Object center above platform
+
+    world_pts = np.stack((gx, gy, gz), axis=-1)
+    pts_cam = _world_to_camera_points(world_pts, calib.z_ref, calib.z_floor, calib.pitch_rad)
+
+    # Exact upward world normal (0, 0, +1) rotated into camera coords: (0, -cos(p), -sin(p)).
+    cos_p = math.cos(calib.pitch_rad)
+    sin_p = math.sin(calib.pitch_rad)
+    normals_cam = np.broadcast_to(
+        np.array([0.0, -cos_p, -sin_p], dtype=np.float32),
+        (height, width, 3),
+    ).copy()
+    return _FrameData(
+        points_cam=pts_cam,
+        valid=np.ones((height, width), dtype=bool),
+        fg=fg,
+        normals_cam=normals_cam,
+        fov_y_deg=45.0,
+        has_real_bg=has_real_bg,
+    )
+
+
+def test_support_evidence_tabletop_plane_observed() -> None:
+    """Entity resting on a verified tabletop returns OBSERVED with source='tabletop_plane'."""
+    calib = _make_support_calib(floor_verified=True, floor_confidence=0.85)
+    extents = (0.08, 0.08, 0.10)  # half_z = 0.05 -> z_bottom = 0.005 m
+    traj = [(f, (0.02, -0.01, 0.055)) for f in range(5)]
+
+    evidence = _estimate_instance_support_evidence(
+        "box_a",
+        traj,
+        extents,
+        {"box_a": traj},
+        {"box_a": extents},
+        {},
+        calib,
+        fps=10.0,
+    )
+    assert evidence.state == SupportState.OBSERVED
+    assert evidence.source == "tabletop_plane"
+    assert evidence.confidence == pytest.approx(0.85)
+    assert evidence.surface_z_m == pytest.approx(0.0)
+
+
+def test_support_evidence_tracked_entity_support_observed() -> None:
+    """Stacked entity resting on top of another tracked entity returns tracked_entity_support."""
+    calib = _make_support_calib(floor_verified=True, floor_confidence=0.85)
+    base_ext = (0.12, 0.12, 0.10)  # z in [0.00, 0.10]
+    top_ext = (0.06, 0.06, 0.08)  # z in [0.105, 0.185] -> 5 mm above base top
+    base_traj = [(f, (0.0, 0.0, 0.05)) for f in range(5)]
+    top_traj = [(f, (0.01, -0.01, 0.145)) for f in range(5)]
+    all_trajs = {"base_box": base_traj, "top_box": top_traj}
+    all_extents = {"base_box": base_ext, "top_box": top_ext}
+
+    top_ev = _estimate_instance_support_evidence(
+        "top_box", top_traj, top_ext, all_trajs, all_extents, {}, calib, fps=10.0
+    )
+    base_ev = _estimate_instance_support_evidence(
+        "base_box", base_traj, base_ext, all_trajs, all_extents, {}, calib, fps=10.0
+    )
+    assert base_ev.state == SupportState.OBSERVED
+    assert base_ev.source == "tabletop_plane"
+    assert top_ev.state == SupportState.OBSERVED
+    assert top_ev.source == "tracked_entity_support"
+    assert top_ev.supporting_entity_id == "base_box"
+    assert top_ev.confidence == pytest.approx(0.8)
+    assert top_ev.surface_z_m == pytest.approx(0.10, abs=1e-4)
+
+
+def test_support_evidence_local_background_raised_platform_observed() -> None:
+    """Stationary object on a real-background z=0.09 m platform returns local_background_surface."""
+    calib = _make_support_calib(floor_verified=True, floor_confidence=0.90, pitch_deg=20.0)
+    extents = (0.06, 0.06, 0.08)  # half_z = 0.04 -> z_bottom = 0.09 m
+    traj = [(f, (0.0, 0.0, 0.13)) for f in range(6)]
+    frames = {
+        f: _make_raised_platform_frame(
+            calib, platform_z_m=0.09, has_real_bg=True, include_platform=True
+        )
+        for f in range(6)
+    }
+
+    evidence = _estimate_instance_support_evidence(
+        "gingerbread",
+        traj,
+        extents,
+        {"gingerbread": traj},
+        {"gingerbread": extents},
+        frames,
+        calib,
+        fps=10.0,
+    )
+    assert evidence.state == SupportState.OBSERVED
+    assert evidence.source == "local_background_surface"
+    assert evidence.confidence >= 0.5
+    assert evidence.surface_z_m is not None
+    assert abs(evidence.surface_z_m - 0.09) < 0.01
+
+
+def test_support_evidence_elevated_stationary_without_observed_surface_is_unknown() -> None:
+    """Hovering stationary object without real horizontal background support must stay UNKNOWN."""
+    calib = _make_support_calib(floor_verified=True, floor_confidence=0.85, pitch_deg=20.0)
+    extents = (0.06, 0.06, 0.08)  # z_bottom = 0.16 m
+    traj = [(f, (0.0, 0.0, 0.20)) for f in range(5)]
+
+    # Case 1: Real background shows only the far-below tabletop at z=0.0 m (no platform under object).
+    frames_no_platform = {
+        f: _make_raised_platform_frame(
+            calib, platform_z_m=0.09, has_real_bg=True, include_platform=False
+        )
+        for f in range(5)
+    }
+    ev_occluded = _estimate_instance_support_evidence(
+        "pear",
+        traj,
+        extents,
+        {"pear": traj},
+        {"pear": extents},
+        frames_no_platform,
+        calib,
+        fps=10.0,
+    )
+    assert ev_occluded.state == SupportState.UNKNOWN
+    assert ev_occluded.source == "unobserved_support_region"
+    assert ev_occluded.confidence == 0.0
+
+    # Case 2: No real background RGBA (has_real_bg=False) must NOT fabricate a local bg plane.
+    frames_synthetic_bg = {
+        f: _make_raised_platform_frame(
+            calib, platform_z_m=0.16, has_real_bg=False, include_platform=True
+        )
+        for f in range(5)
+    }
+    ev_no_bg = _estimate_instance_support_evidence(
+        "pear",
+        traj,
+        extents,
+        {"pear": traj},
+        {"pear": extents},
+        frames_synthetic_bg,
+        calib,
+        fps=10.0,
+    )
+    assert ev_no_bg.state == SupportState.UNKNOWN
+    assert ev_no_bg.source == "unobserved_support_region"
+    assert ev_no_bg.confidence == 0.0
+
+    # Case 3: Constant-velocity lowering (e.g., hand lowering object) is NOT free-fall -> UNKNOWN.
+    lowering_traj = [(f, (0.0, 0.0, 0.25 - 0.02 * f)) for f in range(5)]
+    ev_lowering = _estimate_instance_support_evidence(
+        "pear",
+        lowering_traj,
+        extents,
+        {"pear": lowering_traj},
+        {"pear": extents},
+        frames_no_platform,
+        calib,
+        fps=10.0,
+    )
+    assert ev_lowering.state == SupportState.UNKNOWN
+
+
+def test_support_evidence_free_fall_trajectory_disproved() -> None:
+    """Elevated trajectory with gravity free-fall acceleration returns DISPROVED."""
+    calib = _make_support_calib(floor_verified=True, floor_confidence=0.85)
+    extents = (0.06, 0.06, 0.06)
+    fps = 10.0
+
+    # Pure gravitational free-fall: z(t) = 0.60 - 0.5 * 9.81 * t^2
+    fall_traj = [(f, (0.0, 0.0, 0.60 - 0.5 * 9.81 * ((f / fps) ** 2))) for f in range(4)]
+    ev_free_fall = _estimate_instance_support_evidence(
+        "dropped_ball",
+        fall_traj,
+        extents,
+        {"dropped_ball": fall_traj},
+        {"dropped_ball": extents},
+        {},
+        calib,
+        fps=fps,
+    )
+    assert ev_free_fall.state == SupportState.DISPROVED
+    assert ev_free_fall.source == "observed_free_fall"
+    assert ev_free_fall.confidence == pytest.approx(0.85)
+
+    # Sustained downward accelerating drop with a_z = -4.0 m/s^2 and dz <= -0.04 m.
+    accel_drop_traj = [(f, (0.0, 0.0, 0.50 - 0.5 * 4.0 * ((f / fps) ** 2))) for f in range(4)]
+    ev_accel_drop = _estimate_instance_support_evidence(
+        "falling_block",
+        accel_drop_traj,
+        extents,
+        {"falling_block": accel_drop_traj},
+        {"falling_block": extents},
+        {},
+        calib,
+        fps=fps,
+    )
+    assert ev_accel_drop.state == SupportState.DISPROVED
+    assert ev_accel_drop.source == "observed_free_fall"
+    assert ev_accel_drop.confidence == pytest.approx(0.85)
+
+
+def test_support_evidence_never_mutates_3d_trajectory_coordinates(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Support evidence extraction must leave 3D trajectories strictly unmodified."""
+    calib = _make_support_calib(floor_verified=True, floor_confidence=0.85, pitch_deg=15.0)
+    extents = (0.06, 0.06, 0.08)
+    orig_traj = [(0, (0.02, -0.03, 0.14)), (1, (0.02, -0.03, 0.14)), (2, (0.02, -0.03, 0.14))]
+    traj_copy = list(orig_traj)
+    all_trajs = {"obj_0": traj_copy}
+    frames = {
+        f: _make_raised_platform_frame(
+            calib, platform_z_m=0.10, has_real_bg=True, include_platform=True
+        )
+        for f in range(3)
+    }
+
+    ev = _estimate_instance_support_evidence(
+        "obj_0", traj_copy, extents, all_trajs, {"obj_0": extents}, frames, calib, fps=10.0
+    )
+    assert ev.state == SupportState.OBSERVED
+    assert traj_copy == orig_traj
+
+    # End-to-end MoGe2DepthEstimator.estimate populates support_evidence_by_instance without
+    # altering positions_3d_by_instance or breaking exact pinhole ray consistency.
+    height, width = 80, 80
+    pts_cam = _make_tabletop_points(height, width, pitch_deg=15.0, plane_offset=0.45)
+    fg = np.zeros((height, width), dtype=bool)
+    fg[34:50, 32:48] = True
+    # Stand the foreground object upright on the tabletop at its bottom-edge depth so z_bottom ~= 0.
+    z_obj = float(pts_cam[50, 40, 2])
+    fy_px = height / (2.0 * math.tan(math.radians(45.0) * 0.5))
+    yy, xx = np.mgrid[0:height, 0:width].astype(np.float32)
+    pts_cam[fg, 0] = (xx[fg] + 0.5 - width * 0.5) * z_obj / fy_px
+    pts_cam[fg, 1] = (yy[fg] + 0.5 - height * 0.5) * z_obj / fy_px
+    pts_cam[fg, 2] = z_obj
+    normals_cam = _estimate_normals_from_points(pts_cam)
+    rng = np.random.default_rng(19)
+    rgba_frames = []
+    mask_paths: dict[int, Path] = {}
+    for fidx in range(3):
+        rgba = rng.integers(40, 210, size=(height, width, 4), dtype=np.uint8)
+        rgba[..., 3] = 0
+        rgba[fg, 3] = 255
+        rgba_frames.append(rgba)
+        mask_paths[fidx] = _save_mask(tmp_path / "masks" / f"e0_{fidx}.png", fg)
+
+    case = _make_case(tmp_path, rgba_frames)
+    tracks = InstanceTrackBundle(
+        cutoff_frame=3,
+        frame_indices=[0, 1, 2],
+        instance_ids=["entity_0"],
+        visibility_by_instance={"entity_0": [1.0, 1.0, 1.0]},
+        area_ratio_by_instance={"entity_0": [1.0, 1.0, 1.0]},
+        mask_paths_by_instance={"entity_0": mask_paths},
+        best_frame_by_instance={"entity_0": 0},
+    )
+    est = MoGe2DepthEstimator()
+    monkeypatch.setattr(
+        est,
+        "_infer_frame",
+        lambda _p: _FrameData(
+            points_cam=pts_cam.copy(),
+            valid=np.ones((height, width), dtype=bool),
+            fg=fg.copy(),
+            normals_cam=normals_cam.copy(),
+            fov_y_deg=45.0,
+            has_real_bg=True,
+        ),
+    )
+    bundle = est.estimate(case, tracks=tracks)
+    assert "entity_0" in bundle.support_evidence_by_instance
+    assert bundle.support_evidence_by_instance["entity_0"].state == SupportState.OBSERVED
+    assert bundle.support_evidence_by_instance["entity_0"].source == "tabletop_plane"
+
+    # Re-project every trajectory center back to pixel space: ray consistency stays exact!
+    for _, pos in bundle.positions_3d_by_instance["entity_0"]:
+        u_got, v_got = _project_world_to_pixel(pos, bundle.camera, height, width)
+        assert abs(u_got - 40.0) < 0.05
+        assert abs(v_got - 42.0) < 0.05
+
+
+def test_support_evidence_free_fall_followed_by_long_tabletop_rest_stays_disproved() -> None:
+    """Post-landing tabletop majority frames must never mask a preceding observed free-fall."""
+    from real2sim_layered.schemas import EntitySpec, FactorizedSceneIR, KeyframePose, PartSpec
+    from real2sim_layered.tools.vlm import infer_entity_support_state
+
+    calib = _make_support_calib(floor_verified=True, floor_confidence=0.85)
+    extents = (0.04, 0.04, 0.02)
+    zs = [0.35, 0.301, 0.154, 0.01, 0.01, 0.01, 0.01, 0.01]
+    traj = [(idx, (0.0, 0.0, z)) for idx, z in enumerate(zs)]
+
+    ev = _estimate_instance_support_evidence(
+        "falling_brick",
+        traj,
+        extents,
+        {"falling_brick": traj},
+        {"falling_brick": extents},
+        {},
+        calib,
+        fps=10.0,
+    )
+    assert ev.state == SupportState.DISPROVED
+    assert ev.source == "observed_free_fall"
+
+    entity = EntitySpec(
+        entity_id="falling_brick",
+        label="brick",
+        parts=[PartSpec(part_id="brick", label="brick", size_m=extents)],
+        keyframes=[KeyframePose(frame_idx=idx, position=(0.0, 0.0, z)) for idx, z in enumerate(zs)],
+    )
+    ir = FactorizedSceneIR(case_token="fall_rest", num_frames=len(zs), fps=10.0, entities=[entity])
+    assert (
+        infer_entity_support_state(
+            entity,
+            ir,
+            floor_z_m=0.0,
+            floor_confidence=0.85,
+            depth_evidence=ev,
+            fps=10.0,
+        )
+        == SupportState.DISPROVED
+    )

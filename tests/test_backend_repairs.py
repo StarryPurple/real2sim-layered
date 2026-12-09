@@ -674,3 +674,103 @@ def test_kinematic_probe_distance_long_horizon_is_exact_and_fast() -> None:
     assert res.distance_m == pytest.approx(0.22, abs=1e-3)
     assert dt < 0.05
     assert session.time_s == pytest.approx(0.0)
+
+
+def test_long_horizon_rollout_telemetry_is_fast() -> None:
+    """5,000-step rollout (10.0s) across 6 rigid entities must stay fast with complete telemetry."""
+    entities = [
+        EntitySpec(
+            entity_id=f"entity_rigid_{idx}",
+            label=f"rigid_{idx}",
+            support_state=SupportState.OBSERVED if idx % 2 == 0 else SupportState.UNKNOWN,
+            parts=[
+                PartSpec(
+                    part_id=f"part_rigid_{idx}",
+                    label=f"rigid_{idx}",
+                    size_m=(0.08, 0.08, 0.08),
+                )
+            ],
+            keyframes=[
+                KeyframePose(frame_idx=0, position=(idx * 0.25, 0.0, 0.04 + 0.02 * (idx % 2))),
+                KeyframePose(frame_idx=50, position=(idx * 0.25, 0.0, 0.04)),
+                KeyframePose(frame_idx=100, position=(idx * 0.25, 0.0, 0.04)),
+            ],
+        )
+        for idx in range(6)
+    ]
+    ir = FactorizedSceneIR(
+        case_token="long_horizon_perf",
+        num_frames=101,
+        fps=10.0,
+        entities=entities,
+    )
+    session = MuJoCoBackend().compile(ir)
+    t0 = time.perf_counter()
+    result = session.advance_to(10.0)
+    diagnostics = session.read_diagnostics(TimeInterval(start_s=0.0, end_s=10.0))
+    elapsed_s = time.perf_counter() - t0
+
+    assert result.stable
+    assert result.steps_taken >= 5000
+    assert elapsed_s < 5.0, f"5,000-step rollout + diagnostics took {elapsed_s:.3f}s (>= 5.0s)"
+    assert diagnostics.stable
+    assert not diagnostics.fatal_error
+    assert diagnostics.num_steps >= 5000
+    assert len(diagnostics.per_entity_diagnostics) == 6
+    for idx, entity in enumerate(entities):
+        eid = entity.entity_id
+        assert eid in diagnostics.per_entity_max_pen
+        assert eid in diagnostics.per_entity_floating_ratio
+        local = diagnostics.per_entity_diagnostics[eid]
+        assert local.max_pen_norm >= 0.0
+        assert local.flex_max_pen_norm == 0.0
+        assert 0.0 <= local.floating_ratio <= 1.0
+        assert local.observed_samples == 2
+        assert local.pos_err_norm is not None
+        assert local.pos_err_norm >= 0.0
+        assert local.rot_err_rad is not None
+        assert local.rot_err_rad >= 0.0
+        expected_support = SupportState.OBSERVED if idx % 2 == 0 else SupportState.UNKNOWN
+        assert local.support_state == expected_support
+
+
+def test_mesh_bottom_z_pruning_matches_exact_matmul_at_ulp_threshold() -> None:
+    """Mesh 6-extremum pruning must never flip floating classification near exact ULP boundaries."""
+    from typing import Any
+
+    import mujoco
+
+    from real2sim_layered.sim.diagnostics import capture_mujoco_diagnostics
+
+    mj: Any = mujoco
+    rng = np.random.default_rng(42)
+    vertices = rng.uniform(-0.07, 0.07, (40, 3))
+    vertex_text = " ".join(str(value) for value in vertices.ravel())
+    model = mj.MjModel.from_xml_string(
+        f'<mujoco><asset><mesh name="m" vertex="{vertex_text}"/></asset>'
+        f'<worldbody><body name="b" pos="0 0 1"><freejoint/>'
+        f'<geom type="mesh" mesh="m"/></body></worldbody></mujoco>'
+    )
+    data = mj.MjData(model)
+    mesh_id = int(model.geom_dataid[0])
+    v_adr = int(model.mesh_vertadr[mesh_id])
+    v_num = int(model.mesh_vertnum[mesh_id])
+    mesh_verts = np.asarray(model.mesh_vert[v_adr : v_adr + v_num], dtype=np.float64)
+    for _ in range(200):
+        q = rng.normal(size=4)
+        q /= float(np.linalg.norm(q))
+        data.qpos[3:7] = q
+        mj.mj_forward(model, data)
+        geom_id = 0
+        exact_bottom = float(data.geom_xpos[geom_id][2]) + float(
+            np.min(mesh_verts @ data.geom_xmat[geom_id][6:9])
+        )
+        for threshold in (
+            float(np.nextafter(exact_bottom, -np.inf)),
+            exact_bottom,
+            float(np.nextafter(exact_bottom, np.inf)),
+        ):
+            floor = float(threshold - 0.028)
+            expected_float = 1.0 if exact_bottom > floor + 0.028 else 0.0
+            diag = capture_mujoco_diagnostics(model, data, {"b": ("e", 0.1)}, floor_z_m=floor)
+            assert diag.per_entity_floating_ratio["e"] == expected_float
