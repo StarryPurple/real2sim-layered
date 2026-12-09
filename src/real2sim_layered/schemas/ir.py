@@ -363,6 +363,7 @@ class PhysicsDiagnostics(BaseModel):
     flex_scale_normalized_max_pen: float = Field(default=0.0, ge=0.0)
     raw_max_penetration_m: float = Field(default=0.0, ge=0.0)
     per_entity_max_pen: dict[str, float] = Field(default_factory=dict)
+    per_entity_traj_err_norm: dict[str, float] = Field(default_factory=dict)
     worst_contact_pair: str | None = None
     interval_start_s: float = Field(default=0.0, ge=0.0)
     interval_end_s: float = Field(default=0.0, ge=0.0)

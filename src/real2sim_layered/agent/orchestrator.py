@@ -128,8 +128,10 @@ def _diagnostic_loss(diag: PhysicsDiagnostics, obs: ObservabilityKind) -> float:
         + diag.floating_ratio
         + float(diag.cavity_conflict_detected)
     )
+    traj_err = max(diag.per_entity_traj_err_norm.values(), default=0.0)
+    visual_drift = 1.5 * weight * min(traj_err, 3.0)
     momentum = min(diag.handover_max_vel_jump_mps / 4.0, 1.0)
-    loss = feasibility + (1 - weight) * momentum + float(not diag.stable)
+    loss = feasibility + visual_drift + (1 - weight) * momentum + float(not diag.stable)
     return loss if math.isfinite(loss) else 1.0
 
 

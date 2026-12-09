@@ -194,6 +194,8 @@ def summarize_diagnostics(
         interval_end_s=end_s,
     )
     warnings: Counter[str] = Counter()
+    traj_err_sums: dict[str, float] = {}
+    traj_err_counts: dict[str, int] = {}
     for sample in records:
         warnings |= Counter(sample.warning_flags)
         if sample.raw_max_penetration_m > result.raw_max_penetration_m:
@@ -209,9 +211,15 @@ def summarize_diagnostics(
             result.per_entity_max_pen[entity] = max(
                 result.per_entity_max_pen.get(entity, 0.0), penetration
             )
+        for entity, traj_err in sample.per_entity_traj_err_norm.items():
+            traj_err_sums[entity] = traj_err_sums.get(entity, 0.0) + traj_err
+            traj_err_counts[entity] = traj_err_counts.get(entity, 0) + 1
         result.handover_impulse_ns += sample.handover_impulse_ns
     result.warning_flags = dict(warnings)
     result.floating_ratio = sum(sample.floating_ratio for sample in records) / len(records)
+    result.per_entity_traj_err_norm = {
+        entity: traj_err_sums[entity] / traj_err_counts[entity] for entity in traj_err_sums
+    }
     return result
 
 

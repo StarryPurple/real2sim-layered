@@ -31,12 +31,14 @@ from real2sim_layered.schemas import (
     ContinuumPartSpec,
     EntitySpec,
     FactorizedSceneIR,
+    ForcingKind,
     HandoverState,
     HandoverWindow,
     KeyframePose,
     MechanicalDomainKind,
     MechanicsConstraintKind,
     MechanicsConstraintSpec,
+    ObservabilityKind,
     PartSpec,
     PhysicsDiagnostics,
     PipelineProfile,
@@ -628,3 +630,93 @@ def test_clearance_past_handover_window_rolls_back() -> None:
     assert result.committed_modes["target"] == ActivationMode.L0_INFEASIBLE
     assert not result.handover_states
     assert not backend.sessions[0].states
+
+
+def test_worthiness_rejects_visible_l3_trajectory_collapse_and_keeps_true_fall() -> None:
+    """Hovering/hand-held entities that fall away under L3 must abstain; true falls commit L3."""
+    from real2sim_layered.sim.backends.mujoco import MuJoCoBackend
+    from real2sim_layered.sim.registry import BackendRegistry
+
+    def _run_mj(ir: FactorizedSceneIR) -> Any:
+        registry = BackendRegistry()
+        registry.register(MuJoCoBackend())
+        profile = PipelineProfile(
+            profile_name="mj_test",
+            mask_tracker="mask",
+            asset_lifter="lifter",
+            part_decomposer="parts",
+            reasoner=ReasonerProfile(plugin_id="reasoner"),
+            physics_backend="mujoco",
+            visual_renderer="renderer",
+        )
+        return execute_factorized_scene(ir, profile, registry, num_steps=10)
+
+    # Stationary object observed at z=0.25m above floor_z=0 (e.g., hand-held or raised platform).
+    hovering_ir = FactorizedSceneIR(
+        case_token="hover_case",
+        num_frames=10,
+        fps=10.0,
+        floor_z_m=0.0,
+        entities=[
+            EntitySpec(
+                entity_id="held_obj",
+                label="held object",
+                forcing=ForcingKind.AUTONOMOUS,
+                observability=ObservabilityKind.FULLY_VISIBLE,
+                is_kinematic_carrier=False,
+                parts=[
+                    PartSpec(
+                        part_id="held_obj_body",
+                        label="held object body",
+                        size_m=(0.08, 0.08, 0.08),
+                        mass_kg=0.1,
+                    )
+                ],
+                keyframes=[
+                    KeyframePose(frame_idx=0, position=(0.0, 0.0, 0.25)),
+                    KeyframePose(frame_idx=9, position=(0.0, 0.0, 0.25)),
+                ],
+            )
+        ],
+    )
+    hover_res = _run_mj(hovering_ir)
+    assert hover_res.diagnostics is not None
+    assert hover_res.diagnostics.per_entity_traj_err_norm["held_obj"] > 0.8
+    assert hover_res.committed_modes["held_obj"] == ActivationMode.L0_LOW_GAIN
+
+    # Same object observed actually falling under gravity along z(t) = max(0.04, 0.25 - 0.5*9.81*t^2).
+    falling_kfs = [
+        KeyframePose(
+            frame_idx=f,
+            position=(0.0, 0.0, max(0.04, 0.25 - 0.5 * 9.81 * (f / 10.0) ** 2)),
+        )
+        for f in range(10)
+    ]
+    falling_ir = hovering_ir.model_copy(
+        update={
+            "case_token": "fall_case",
+            "entities": [
+                hovering_ir.entities[0].model_copy(update={"keyframes": falling_kfs}),
+            ],
+        },
+        deep=True,
+    )
+    fall_res = _run_mj(falling_ir)
+    assert fall_res.diagnostics is not None
+    assert fall_res.diagnostics.per_entity_traj_err_norm["held_obj"] < 0.35
+    assert fall_res.committed_modes["held_obj"] == ActivationMode.L3_AUTONOMOUS
+
+    # Enclosed/unobserved entity (w_vis = 0) ignores visual trajectory drift and relies on physics.
+    occluded_ir = hovering_ir.model_copy(
+        update={
+            "case_token": "occ_case",
+            "entities": [
+                hovering_ir.entities[0].model_copy(
+                    update={"observability": ObservabilityKind.ENCLOSED_UNOBSERVED}
+                ),
+            ],
+        },
+        deep=True,
+    )
+    occ_res = _run_mj(occluded_ir)
+    assert occ_res.committed_modes["held_obj"] == ActivationMode.L3_AUTONOMOUS

@@ -16,20 +16,25 @@ from real2sim_layered.schemas.ir import (
 
 
 def entity_diagnostics(diag: PhysicsDiagnostics, entity: EntitySpec) -> PhysicsDiagnostics:
-    """Attribute scale-normalized per-entity penetration residuals locally when available."""
-    if not diag.per_entity_max_pen:
+    """Attribute scale-normalized per-entity penetration and trajectory drift locally."""
+    if not diag.per_entity_max_pen and not diag.per_entity_traj_err_norm:
         return diag
-    norm_pen = diag.per_entity_max_pen.get(entity.entity_id, 0.0)
-    deformable = all(
-        part.constitutive in {ConstitutiveKind.ELASTIC_SOLID, ConstitutiveKind.FLEXIBLE_1D_2D}
-        for part in entity.parts
-    )
-    return diag.model_copy(
-        update={
-            "scale_normalized_max_pen": 0.0 if deformable else norm_pen,
-            "flex_scale_normalized_max_pen": norm_pen if deformable else 0.0,
+    updates: dict[str, object] = {}
+    if diag.per_entity_max_pen:
+        norm_pen = diag.per_entity_max_pen.get(entity.entity_id, 0.0)
+        deformable = all(
+            part.constitutive in {ConstitutiveKind.ELASTIC_SOLID, ConstitutiveKind.FLEXIBLE_1D_2D}
+            for part in entity.parts
+        )
+        updates["scale_normalized_max_pen"] = 0.0 if deformable else norm_pen
+        updates["flex_scale_normalized_max_pen"] = norm_pen if deformable else 0.0
+    if entity.entity_id in diag.per_entity_traj_err_norm:
+        updates["per_entity_traj_err_norm"] = {
+            entity.entity_id: diag.per_entity_traj_err_norm[entity.entity_id]
         }
-    )
+    elif diag.per_entity_traj_err_norm:
+        updates["per_entity_traj_err_norm"] = {}
+    return diag.model_copy(update=updates)
 
 
 class _FrameInterval(TypedDict, total=False):

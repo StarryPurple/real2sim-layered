@@ -5,7 +5,8 @@ from __future__ import annotations
 import copy
 import math
 from collections import deque
-from collections.abc import Iterable, Mapping
+from collections.abc import Callable, Iterable, Mapping
+from contextlib import AbstractContextManager
 from dataclasses import dataclass
 from itertools import pairwise
 from typing import Any, Literal, cast
@@ -52,6 +53,9 @@ from real2sim_layered.sim._mujoco import (
     new_mj_data,
     restore_mj_state,
     snapshot_mj_state,
+)
+from real2sim_layered.sim.backends._mujoco_render import (
+    frame0_silhouette_renderer as _frame0_silhouette_renderer,
 )
 from real2sim_layered.sim.backends._mujoco_render import (
     render_debug_orthogonal_views as _render_debug_orthogonal_views,
@@ -695,13 +699,108 @@ class MuJoCoSession:
             for entity in self._ir.entities
             for part in entity.parts
         }
+        self._entity_obs_trajectories = self._build_entity_obs_trajectories()
         self._apply_timeline_at_time(0.0)
         self._initialize_velocities()
         self._forward()
         self._verify_flex_clearance()
-        self._telemetry.append(capture_mujoco_diagnostics(self.model, self.data, self._owners))
+        initial_sample = capture_mujoco_diagnostics(self.model, self.data, self._owners)
+        self._attach_traj_errors(initial_sample)
+        self._telemetry.append(initial_sample)
         self._flex_syncer = FlexVisualSyncer(self.model, self.data, self._ir, _continuum_grid)
         self._initial_snapshot = self.snapshot()
+
+    def _build_entity_obs_trajectories(
+        self,
+    ) -> dict[
+        str,
+        tuple[int | None, list[int], np.ndarray, float, list[tuple[float, np.ndarray, Rotation]]],
+    ]:
+        tracked: dict[
+            str,
+            tuple[
+                int | None, list[int], np.ndarray, float, list[tuple[float, np.ndarray, Rotation]]
+            ],
+        ] = {}
+        for entity in self._ir.entities:
+            if len(entity.keyframes) < 2 or not entity.parts:
+                continue
+            keys = sorted(entity.keyframes, key=lambda key: key.frame_idx)
+            obs_samples = [
+                (
+                    key.frame_idx / self._ir.fps,
+                    np.asarray(key.position, dtype=float),
+                    Rotation.from_quat(key.quat_wxyz, scalar_first=True),
+                )
+                for key in keys[1:]
+            ]
+            primary_body: int | None = None
+            primary_offset = np.zeros(3, dtype=float)
+            flex_ids: list[int] = []
+            scale_m = max(
+                (float(np.linalg.norm(part.size_m)) for part in entity.parts),
+                default=0.08,
+            )
+            for part in entity.parts:
+                bid = body_name_id(self.model, part.part_id)
+                if bid is not None and primary_body is None:
+                    primary_body = bid
+                    primary_offset = np.asarray(part.local_offset_m, dtype=float)
+                fid = int(_mj.mj_name2id(self.model, _mj.mjtObj.mjOBJ_FLEX, part.part_id))
+                if fid >= 0:
+                    flex_ids.append(fid)
+            if primary_body is not None or flex_ids:
+                tracked[entity.entity_id] = (
+                    primary_body,
+                    flex_ids,
+                    primary_offset,
+                    max(scale_m, 0.08),
+                    obs_samples,
+                )
+        return tracked
+
+    def _attach_traj_errors(self, sample: PhysicsDiagnostics) -> None:
+        if not self._entity_obs_trajectories:
+            return
+        sim_t = self.time_s
+        tol_s = max(float(self.model.opt.timestep) * 0.55, 1e-4)
+        for entity_id, (
+            primary_body,
+            flex_ids,
+            primary_offset,
+            scale_m,
+            obs_samples,
+        ) in self._entity_obs_trajectories.items():
+            matched = next(
+                (
+                    (obs_origin, obs_rot)
+                    for kf_t, obs_origin, obs_rot in obs_samples
+                    if abs(sim_t - kf_t) <= tol_s
+                ),
+                None,
+            )
+            if matched is None:
+                continue
+            obs_origin, obs_rot = matched
+            if primary_body is not None:
+                sim_pos = np.asarray(self.data.xpos[primary_body], dtype=float)
+                obs_pos = obs_origin + obs_rot.apply(primary_offset)
+            else:
+                verts = [
+                    self.data.flexvert_xpos[
+                        int(self.model.flex_vertadr[fid]) : int(self.model.flex_vertadr[fid])
+                        + int(self.model.flex_vertnum[fid])
+                    ]
+                    for fid in flex_ids
+                    if int(self.model.flex_vertnum[fid]) > 0
+                ]
+                if not verts:
+                    continue
+                sim_pos = np.mean(np.concatenate(verts, axis=0), axis=0)
+                obs_pos = obs_origin
+            sample.per_entity_traj_err_norm[entity_id] = float(
+                np.linalg.norm(sim_pos - obs_pos) / scale_m
+            )
 
     def _verify_flex_clearance(self) -> None:
         for entity, part in self._ir.part_map().values():
@@ -890,6 +989,7 @@ class MuJoCoSession:
             impulse = _contact_metrics(self.model, self.data, set(released))[1]
             self._forward()
             sample = capture_mujoco_diagnostics(self.model, self.data, self._owners)
+            self._attach_traj_errors(sample)
             sample.handover_impulse_ns = impulse
             sample.handover_max_vel_jump_mps = max(
                 (
@@ -1137,6 +1237,21 @@ class MuJoCoSession:
             self,
             cameras,
             frame_indices,
+            scheduled_handovers=scheduled_handovers,
+        )
+
+    def open_frame0_renderer(
+        self,
+        width: int,
+        height: int,
+        *,
+        scheduled_handovers: list[tuple[int, HandoverState]] | None = None,
+    ) -> AbstractContextManager[Callable[[CameraSpec], np.ndarray]]:
+        """Open a single reusable segmentation-only renderer at frame 0."""
+        return _frame0_silhouette_renderer(
+            self,
+            width,
+            height,
             scheduled_handovers=scheduled_handovers,
         )
 

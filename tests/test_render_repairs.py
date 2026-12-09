@@ -308,6 +308,13 @@ no_sh = render_mod.render_views_with_passes(session, [cameras[0]], [0], include_
 assert no_sh.shadow_transmittance == {}
 np.testing.assert_array_equal(no_sh.foreground_rgba["front"][0], bundle.foreground_rgba["front"][0])
 
+# Verify reusable segmentation-only frame-0 silhouette renderer matches foreground alpha identically.
+with session.open_frame0_renderer(cameras[0].width, cameras[0].height) as render_f0:
+    sil0 = render_f0(cameras[0])
+    sil1 = render_f0(cameras[1])
+np.testing.assert_array_equal(sil0[..., 3], bundle.foreground_rgba["front"][0][..., 3])
+np.testing.assert_array_equal(sil1[..., 3], bundle.foreground_rgba["side"][0][..., 3])
+
 # Bit-identical physics & model visual state after rendering.
 np.testing.assert_array_equal(session.data.qpos, orig_qpos)
 np.testing.assert_array_equal(session.data.qvel, orig_qvel)

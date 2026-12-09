@@ -2,8 +2,8 @@
 
 from __future__ import annotations
 
-from collections.abc import Mapping
-from contextlib import ExitStack
+from collections.abc import Callable, Iterator, Mapping
+from contextlib import ExitStack, contextmanager
 from typing import Any, Protocol, cast
 
 import mujoco
@@ -28,16 +28,13 @@ from real2sim_layered.sim.backends._mujoco_skinning import FlexVisualSyncer
 _mj = cast(Any, mujoco)
 
 _SHADOW_FLOOR_MIN = 0.35
-_SHADOW_BLUR_SIGMA = 1.0
+_SHADOW_BLUR_SIGMA = 2.2
 _SHADOW_DOME_SAMPLES: tuple[tuple[tuple[float, float, float], float], ...] = (
-    ((0.35, -0.35, -1.0), 2.5),
-    *(
-        (
-            (float(0.75 * np.cos(k * np.pi / 4.0)), float(0.75 * np.sin(k * np.pi / 4.0)), -1.0),
-            1.0,
-        )
-        for k in range(8)
-    ),
+    ((0.35, -0.35, -1.0), 3.0),
+    ((0.44, -0.35, -1.0), 1.0),
+    ((0.26, -0.35, -1.0), 1.0),
+    ((0.35, -0.26, -1.0), 1.0),
+    ((0.35, -0.44, -1.0), 1.0),
 )
 
 _ACTIVATION_RGBA: dict[ActivationMode, tuple[float, float, float, float]] = {
@@ -389,6 +386,53 @@ def _render_camera_with_renderer(
         model, session.data, renderer, camera, basis, floor_mask, floor_id
     )
     return rgba, shadow
+
+
+@contextmanager
+def frame0_silhouette_renderer(
+    session: RenderableMuJoCoSession,
+    width: int,
+    height: int,
+    *,
+    scheduled_handovers: list[tuple[int, HandoverState]] | None = None,
+) -> Iterator[Callable[[CameraSpec], np.ndarray]]:
+    """Reuse one segmentation-only EGL renderer at frame 0 for fast camera alignment."""
+    model = session.model
+    checkpoint = session.snapshot()
+    orig_offwidth, orig_offheight = model.vis.global_.offwidth, model.vis.global_.offheight
+    model.vis.global_.offwidth = max(orig_offwidth, width)
+    model.vis.global_.offheight = max(orig_offheight, height)
+    floor_id = int(_mj.mj_name2id(model, _mj.mjtObj.mjOBJ_GEOM, "__floor"))
+    options = _default_render_options()
+    try:
+        for frame_idx, state in sorted(scheduled_handovers or [], key=lambda item: item[0]):
+            if frame_idx <= 0:
+                session.inject_state(state)
+        with _mj.Renderer(model, height=height, width=width) as renderer:
+            session.flex_syncer.sync(renderer)
+
+            def _render_candidate(camera: CameraSpec) -> np.ndarray:
+                basis = camera_basis(camera)
+                renderer.enable_segmentation_rendering()
+                try:
+                    renderer.update_scene(session.data, scene_option=options)
+                    configure_renderer_camera(renderer, camera, basis[0], basis[1])
+                    segmentation = renderer.render()
+                finally:
+                    renderer.disable_segmentation_rendering()
+                is_geom = segmentation[..., 1] == _mj.mjtObj.mjOBJ_GEOM
+                foreground = (is_geom & (segmentation[..., 0] != floor_id)) | (
+                    segmentation[..., 1] == _mj.mjtObj.mjOBJ_FLEX
+                )
+                rgba = np.zeros((height, width, 4), dtype=np.float32)
+                rgba[..., 3] = foreground.astype(np.float32)
+                return rgba
+
+            yield _render_candidate
+    finally:
+        session.flex_syncer.restore()
+        model.vis.global_.offwidth, model.vis.global_.offheight = orig_offwidth, orig_offheight
+        session.restore(checkpoint)
 
 
 def render_camera_rgba(session: RenderableMuJoCoSession, camera: CameraSpec) -> np.ndarray:

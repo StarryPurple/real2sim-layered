@@ -7,10 +7,12 @@ import inspect
 import json
 import math
 import time
+from contextlib import nullcontext
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+import cv2
 import numpy as np
 import yaml
 
@@ -692,24 +694,53 @@ def _post_inference_align_eval_cameras(
     handovers: list[tuple[int, HandoverState]],
 ) -> tuple[list[CameraSpec], float | None]:
     """Post-inference frame-0-only held-out camera alignment (never touches frames t>=1)."""
+    eval_cams = [c for c in cameras if c.name != "input" and gt_eval_views.get(c.name)]
+    if not eval_cams:
+        return list(cameras), None
+
+    ref_cam = eval_cams[0]
+    align_w = min(160, ref_cam.width)
+    align_h = max(32, round(ref_cam.height * (align_w / max(1, ref_cam.width))))
+    renderer_ctx = (
+        session.open_frame0_renderer(align_w, align_h, scheduled_handovers=handovers)
+        if hasattr(session, "open_frame0_renderer")
+        else nullcontext(None)
+    )
+
     aligned_cameras: list[CameraSpec] = []
     f0_ious: list[float] = []
-    for cam in cameras:
-        gt_frames = gt_eval_views.get(cam.name)
-        if cam.name == "input" or not gt_frames:
-            aligned_cameras.append(cam)
-            continue
-        gt_f0 = gt_frames[0]
+    with renderer_ctx as fast_render_f0:
+        for cam in cameras:
+            gt_frames = gt_eval_views.get(cam.name)
+            if cam.name == "input" or not gt_frames:
+                aligned_cameras.append(cam)
+                continue
+            gt_f0 = gt_frames[0]
+            if gt_f0.shape[1] != align_w or gt_f0.shape[0] != align_h:
+                gt_f0_small = cv2.resize(
+                    gt_f0.astype(np.float32, copy=False),
+                    (align_w, align_h),
+                    interpolation=cv2.INTER_AREA,
+                )
+            else:
+                gt_f0_small = gt_f0
+            cam_small = cam.model_copy(update={"width": align_w, "height": align_h})
 
-        def _render_f0(candidate: CameraSpec) -> np.ndarray:
-            bundle = _session_render_passes(
-                session, [candidate], [0], handovers, include_shadows=False
+            if fast_render_f0 is not None:
+                render_fn = fast_render_f0
+            else:
+
+                def render_fn(candidate: CameraSpec) -> np.ndarray:
+                    bundle = _session_render_passes(
+                        session, [candidate], [0], handovers, include_shadows=False
+                    )
+                    return bundle.foreground_rgba[candidate.name][0]
+
+            aligned_small, f0_iou = align_eval_camera_frame0(gt_f0_small, render_fn, cam_small)
+            aligned_cameras.append(
+                aligned_small.model_copy(update={"width": cam.width, "height": cam.height})
             )
-            return bundle.foreground_rgba[candidate.name][0]
-
-        aligned_cam, f0_iou = align_eval_camera_frame0(gt_f0, _render_f0, cam)
-        aligned_cameras.append(aligned_cam)
-        f0_ious.append(f0_iou)
+            f0_ious.append(f0_iou)
     return aligned_cameras, (float(np.mean(f0_ious)) if f0_ious else None)
 
 
