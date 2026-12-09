@@ -15,6 +15,7 @@ from real2sim_layered.schemas.ir import (
     EntitySpec,
     FactorizedSceneIR,
     HollowShellSpec,
+    InterfaceKind,
     MechanicalDomainKind,
     MechanicalDomainSpec,
     MechanicsConstraintKind,
@@ -361,3 +362,56 @@ def test_joint_material_parameters_survive_lowering(kind: MechanicsConstraintKin
     )
     assert session.model.dof_damping[0] == pytest.approx(0.7)
     assert session.model.jnt_stiffness[0] == pytest.approx(2.5)
+
+
+def test_thin_peel_flexcomp_satisfies_spacing_gt_diameter_and_nullable_hollow_occupant() -> None:
+    """Thin 8mm deformable strips compile without MuJoCo spacing errors, and empty cups accept occupant=None."""
+    thin_part = PartSpec(
+        part_id="peel",
+        label="pear peel",
+        constitutive=ConstitutiveKind.FLEXIBLE_1D_2D,
+        size_m=(0.08, 0.008, 0.006),
+        mechanical_domain=MechanicalDomainSpec(
+            domain_kind=MechanicalDomainKind.SHELL,
+            thickness_m=0.004,
+            young_modulus_pa=1.5e4,
+        ),
+    )
+    empty_cup = PartSpec(
+        part_id="cup",
+        label="empty cup",
+        constitutive=ConstitutiveKind.RIGID,
+        interface=InterfaceKind.HOLLOW_CAVITY,
+        size_m=(0.08, 0.08, 0.10),
+        hollow_shell=HollowShellSpec(
+            container_part_id="cup",
+            occupant_entity_id=None,
+            outer_half_extents_m=(0.04, 0.04, 0.05),
+            wall_thickness_m=0.006,
+            open_face="-z",
+        ),
+    )
+    ir = FactorizedSceneIR(
+        case_token="clip_thin_and_empty_cup",
+        num_frames=8,
+        fps=10.0,
+        floor_z_m=0.0,
+        entities=[
+            EntitySpec(
+                entity_id="peel_ent",
+                label="peel",
+                parts=[thin_part],
+                keyframes=[KeyframePose(frame_idx=0, position=(0.0, 0.0, 0.05))],
+            ),
+            EntitySpec(
+                entity_id="cup_ent",
+                label="cup",
+                parts=[empty_cup],
+                keyframes=[KeyframePose(frame_idx=0, position=(0.2, 0.0, 0.05))],
+            ),
+        ],
+    )
+    session = MuJoCoBackend().compile(ir)
+    assert '<size memory="256M"' in session.mjcf_xml
+    res = session.advance_to(0.02)
+    assert res.stable

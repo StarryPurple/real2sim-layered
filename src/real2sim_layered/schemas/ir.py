@@ -120,7 +120,7 @@ class HollowShellSpec(BaseModel):
     """Envelope-bounded interior cavity collider preserving outer pushing walls (H_cav)."""
 
     container_part_id: str
-    occupant_entity_id: str
+    occupant_entity_id: str | None = None
     outer_half_extents_m: Vec3 = (0.055, 0.055, 0.065)
     wall_thickness_m: float = Field(default=0.008, gt=0.001)
     open_face: Literal["-z", "+z"] = "-z"

@@ -357,8 +357,18 @@ def _domain_continuum(part: PartSpec) -> ContinuumPartSpec:
             for count, extent in zip(counts, part.size_m, strict=True)
         ),
     )
+    # Guarantee MuJoCo's strict `spacing > 2 * radius` invariant while preserving exact outer span.
+    active_radius_caps = [
+        0.44 * extent / count
+        for extent, count in zip(part.size_m, counts, strict=True)
+        if count > 1
+    ]
+    if active_radius_caps:
+        radius = max(1e-4, min(radius, min(active_radius_caps)))
     spacing = tuple(
-        max(0.004, extent - 2 * radius) / (count - 1) if count > 1 else max(extent, 2.01 * radius)
+        max(2.05 * radius, (extent - 2 * radius) / (count - 1))
+        if count > 1
+        else max(extent, 2.05 * radius)
         for extent, count in zip(part.size_m, counts, strict=True)
     )
     return ContinuumPartSpec(
@@ -457,6 +467,7 @@ class _SceneLowering:
         self.parts = ir.part_map()
         self.parents = _parent_constraints(ir)
         self.root = ET.Element("mujoco", model=ir.case_token)
+        ET.SubElement(self.root, "size", memory="256M")
         ET.SubElement(self.root, "compiler", angle="radian", autolimits="true")
         integrator = "discrete" if hasattr(_mj.mjtIntegrator, "mjINT_DISCRETE") else "implicitfast"
         ET.SubElement(self.root, "option", timestep="0.002", integrator=integrator)
