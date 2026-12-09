@@ -79,7 +79,7 @@ from real2sim_layered.sim.diagnostics import (
     summarize_diagnostics,
 )
 from real2sim_layered.sim.registry import CapabilityMismatchError
-from real2sim_layered.sim.trajectory import interpolate_entity_pose
+from real2sim_layered.sim.trajectory import EntityPoseTrajectory
 
 _mj = cast(Any, mujoco)
 _WELDS = frozenset(
@@ -740,6 +740,7 @@ class MuJoCoSession:
         self._entity_support_states = {
             entity.entity_id: entity.support_state for entity in self._ir.entities
         }
+        self._kinematic_trajectories = self._build_kinematic_trajectories()
         self._entity_obs_trajectories = self._build_entity_obs_trajectories()
         self._apply_timeline_at_time(0.0)
         self._initialize_velocities()
@@ -961,23 +962,35 @@ class MuJoCoSession:
         with ScopedContactFilter.mute(self.data, self._muted_pairs):
             mj_forward(self.model, self.data)
 
-    def _apply_kinematic_poses(self, frame_f: float) -> None:
+    def _build_kinematic_trajectories(
+        self,
+    ) -> list[tuple[EntityPoseTrajectory, list[tuple[int, np.ndarray]]]]:
+        trajectories: list[tuple[EntityPoseTrajectory, list[tuple[int, np.ndarray]]]] = []
         for entity in self._ir.entities:
             if not entity.is_kinematic_carrier or len(entity.keyframes) < 2:
                 continue
-            pose = interpolate_entity_pose(entity, frame_f)
-            if pose is None:
-                continue
-            origin, rotation = pose
-            quat_wxyz = rotation.as_quat(scalar_first=True)
+            mocap_parts: list[tuple[int, np.ndarray]] = []
             for part in entity.parts:
                 body_id = body_name_id(self.model, part.part_id)
                 if body_id is None:
                     continue
                 mocap_id = int(self.model.body_mocapid[body_id])
                 if mocap_id >= 0:
-                    self.data.mocap_pos[mocap_id] = origin + rotation.apply(part.local_offset_m)
-                    self.data.mocap_quat[mocap_id] = quat_wxyz
+                    mocap_parts.append((mocap_id, np.asarray(part.local_offset_m, dtype=float)))
+            if mocap_parts:
+                trajectories.append((EntityPoseTrajectory.from_entity(entity), mocap_parts))
+        return trajectories
+
+    def _apply_kinematic_poses(self, frame_f: float) -> None:
+        for trajectory, mocap_parts in self._kinematic_trajectories:
+            pose = trajectory.evaluate(frame_f)
+            if pose is None:
+                continue
+            origin, rotation = pose
+            quat_wxyz = rotation.as_quat(scalar_first=True)
+            for mocap_id, local_offset in mocap_parts:
+                self.data.mocap_pos[mocap_id] = origin + rotation.apply(local_offset)
+                self.data.mocap_quat[mocap_id] = quat_wxyz
 
     def _apply_scheduled_constraints(self, frame_f: float) -> None:
         for constraint in self._ir.constraints:
@@ -1175,10 +1188,14 @@ class MuJoCoSession:
         checkpoint = self.snapshot()
         try:
             self.data = copy.copy(original)
-            if query.time_s < self.time_s - 1e-6:
-                self.restore(self._initial_snapshot)
-            if abs(query.time_s - self.time_s) > 1e-6:
-                self.advance_to(query.time_s)
+            if int(self.model.nv) == 0 and int(self.model.nflex) == 0:
+                self.data.time = float(query.time_s)
+                self._apply_timeline_at_time(float(query.time_s))
+            else:
+                if query.time_s < self.time_s - 1e-6:
+                    self.restore(self._initial_snapshot)
+                if abs(query.time_s - self.time_s) > 1e-6:
+                    self.advance_to(query.time_s)
             _mj.mj_kinematics(self.model, self.data)
             self._candidate_geometry(query, geoms_a)
             dist = min(

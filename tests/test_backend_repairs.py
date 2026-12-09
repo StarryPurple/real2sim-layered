@@ -637,3 +637,40 @@ def test_rotation_error_reports_geodesic_rad_at_same_position() -> None:
     assert full.per_entity_obs_samples["entity_rot"] == 3
     assert full.per_entity_rot_err_rad["entity_rot"] > 0.5
     assert local_full.rot_err_rad == pytest.approx(np.pi / 6, abs=0.05)
+
+
+def test_kinematic_probe_distance_long_horizon_is_exact_and_fast() -> None:
+    """Purely kinematic probe_distance at t=12s must evaluate directly without stepping 6000 steps."""
+    import time
+
+    from real2sim_layered.schemas import DistanceQuery, DistanceStatus
+
+    a = EntitySpec(
+        entity_id="kin_a",
+        label="kin_a",
+        is_kinematic_carrier=True,
+        parts=[PartSpec(part_id="part_a", label="part_a", size_m=(0.08, 0.08, 0.08))],
+        keyframes=[
+            KeyframePose(frame_idx=0, position=(0.0, 0.0, 0.2)),
+            KeyframePose(frame_idx=120, position=(0.20, 0.0, 0.2)),
+        ],
+    )
+    b = EntitySpec(
+        entity_id="kin_b",
+        label="kin_b",
+        is_kinematic_carrier=True,
+        parts=[PartSpec(part_id="part_b", label="part_b", size_m=(0.08, 0.08, 0.08))],
+        keyframes=[
+            KeyframePose(frame_idx=0, position=(0.50, 0.0, 0.2)),
+            KeyframePose(frame_idx=120, position=(0.50, 0.0, 0.2)),
+        ],
+    )
+    ir = FactorizedSceneIR(case_token="kin_probe", num_frames=121, fps=10.0, entities=[a, b])
+    session = MuJoCoBackend().compile(ir)
+    t0 = time.perf_counter()
+    res = session.probe_distance(DistanceQuery(part_a="part_a", part_b="part_b", time_s=12.0))
+    dt = time.perf_counter() - t0
+    assert res.status == DistanceStatus.EXACT
+    assert res.distance_m == pytest.approx(0.22, abs=1e-3)
+    assert dt < 0.05
+    assert session.time_s == pytest.approx(0.0)
