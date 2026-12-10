@@ -774,3 +774,74 @@ def test_mesh_bottom_z_pruning_matches_exact_matmul_at_ulp_threshold() -> None:
             expected_float = 1.0 if exact_bottom > floor + 0.028 else 0.0
             diag = capture_mujoco_diagnostics(model, data, {"b": ("e", 0.1)}, floor_z_m=floor)
             assert diag.per_entity_floating_ratio["e"] == expected_float
+
+
+def test_flexcomp_kabsch_rotation_error_detects_sideways_tipping() -> None:
+    """Flexcomp entities must compute exact Kabsch SO(3) rotation residuals instead of returning None."""
+    from scipy.spatial.transform import Rotation
+
+    from real2sim_layered.schemas import (
+        ConstitutiveKind,
+        MechanicalDomainKind,
+        MechanicalDomainSpec,
+    )
+    from real2sim_layered.sim.backends.mujoco import MuJoCoSession
+
+    # 1. Pure math sanity: vertical squish yields ~0 rad; 90-deg tip yields ~pi/2 rad.
+    grid = np.array(
+        [[x, y, z] for x in (-0.04, 0.04) for y in (-0.03, 0.03) for z in (-0.05, 0.05)],
+        dtype=np.float64,
+    )
+    squished = grid * np.array([1.1, 1.1, 0.7])
+    rot_squish = MuJoCoSession._kabsch_so3_rotation(grid, squished)
+    assert rot_squish is not None
+    assert rot_squish.magnitude() == pytest.approx(0.0, abs=1e-6)
+
+    tip_90 = Rotation.from_euler("x", 90.0, degrees=True)
+    tipped = tip_90.apply(grid)
+    rot_tip = MuJoCoSession._kabsch_so3_rotation(grid, tipped)
+    assert rot_tip is not None
+    assert rot_tip.magnitude() == pytest.approx(np.pi / 2, abs=1e-6)
+
+    # 2. Live MuJoCo flexcomp rollout must populate non-None rot_err_rad on observed keyframes.
+    ir = FactorizedSceneIR(
+        case_token="flex_kabsch_rot",
+        num_frames=6,
+        fps=10.0,
+        entities=[
+            EntitySpec(
+                entity_id="entity_flex",
+                label="soft_toy",
+                support_state=SupportState.OBSERVED,
+                parts=[
+                    PartSpec(
+                        part_id="part_flex",
+                        label="soft_toy",
+                        constitutive=ConstitutiveKind.ELASTIC_SOLID,
+                        size_m=(0.08, 0.06, 0.10),
+                        mechanical_domain=MechanicalDomainSpec(
+                            domain_kind=MechanicalDomainKind.SOLID,
+                            young_modulus_pa=4e4,
+                        ),
+                    )
+                ],
+                keyframes=[
+                    KeyframePose(
+                        frame_idx=0, position=(0.0, 0.0, 0.055), quat_wxyz=(1.0, 0.0, 0.0, 0.0)
+                    ),
+                    KeyframePose(
+                        frame_idx=4,
+                        position=(0.0, 0.0, 0.055),
+                        quat_wxyz=tuple(tip_90.as_quat(scalar_first=True).tolist()),
+                    ),
+                ],
+            )
+        ],
+    )
+    session = MuJoCoBackend().compile(ir)
+    session.advance_to(0.5)
+    diag = session.read_diagnostics(TimeInterval(start_s=0.0, end_s=0.5))
+    local = diag.per_entity_diagnostics["entity_flex"]
+    assert local.observed_samples >= 1
+    assert local.rot_err_rad is not None
+    assert local.rot_err_rad > 1.0  # upright flex vs 90-deg observed target exceeds 0.90 rad limit

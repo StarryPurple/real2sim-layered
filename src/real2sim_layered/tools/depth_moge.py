@@ -15,6 +15,7 @@ from PIL import Image
 from scipy.ndimage import binary_dilation, binary_erosion
 
 from real2sim_layered.schemas import (
+    SUPPORT_PHYSICS,
     CameraDepthBundle,
     CameraSpec,
     InstanceTrackBundle,
@@ -22,6 +23,7 @@ from real2sim_layered.schemas import (
     SlotCapabilitySpec,
     SupportEvidence,
     SupportState,
+    detect_sustained_free_fall_accel,
 )
 from real2sim_layered.schemas.models import Vec3
 from real2sim_layered.tools.mvoik4d import sample_frame_indices
@@ -31,19 +33,10 @@ _MIN_TABLE_INLIERS = 40
 _MIN_TABLE_INLIER_RATIO = 0.25
 _MIN_VERIFIED_FLOOR_CONF = 0.25
 _MIN_BEST_FRAME_POINTS = 16
-_SUPPORT_TABLE_CONF_MIN = 0.4
-_SUPPORT_TABLE_Z_LO_M = -0.04
-_SUPPORT_TABLE_Z_HI_M = 0.035
-_SUPPORT_ENTITY_Z_TOL_M = 0.035
 _SUPPORT_LOCAL_BG_MIN_INLIERS = 30
-_SUPPORT_LOCAL_BG_Z_TOL_M = 0.035
 _SUPPORT_LOCAL_BG_MAD_MAX_M = 0.015
 _SUPPORT_LOCAL_BG_MIN_NZ = 0.75
 _SUPPORT_LOCAL_BG_MAX_FRAMES = 3
-_SUPPORT_FREE_FALL_MED_AZ_MPS2 = -5.0
-_SUPPORT_FREE_FALL_SEG_AZ_MPS2 = -3.0
-_SUPPORT_FREE_FALL_DROP_MIN_M = 0.04
-_SUPPORT_FREE_FALL_SPAN_MIN_M = 0.01
 
 
 @dataclass(frozen=True)
@@ -588,13 +581,15 @@ def _tabletop_support_evidence(
     extents: Vec3,
     calib: _WorldCalibration,
 ) -> SupportEvidence | None:
-    if not calib.floor_verified or calib.floor_confidence < _SUPPORT_TABLE_CONF_MIN:
+    if not calib.floor_verified or calib.floor_confidence < SUPPORT_PHYSICS.support_confidence_min:
         return None
     half_z = 0.5 * float(extents[2])
     supported = sum(
         1
         for _, pos in valid_traj
-        if _SUPPORT_TABLE_Z_LO_M <= (pos[2] - half_z) <= _SUPPORT_TABLE_Z_HI_M
+        if SUPPORT_PHYSICS.support_table_z_lo_m
+        <= (pos[2] - half_z)
+        <= SUPPORT_PHYSICS.support_surface_tol_m
     )
     if supported * 2 < len(valid_traj):
         return None
@@ -640,7 +635,7 @@ def _entity_pair_support_stats(
             and o_pos[1] + ohy >= pos[1] - hy
             and pos[1] + hy >= o_pos[1] - ohy
         )
-        if o_pos[2] < pos[2] and gap <= _SUPPORT_ENTITY_Z_TOL_M and xy_overlap:
+        if o_pos[2] < pos[2] and gap <= SUPPORT_PHYSICS.support_surface_tol_m and xy_overlap:
             matched_tops.append(o_top)
             matched_gaps.append(gap)
     if common == 0 or len(matched_tops) * 2 < common:
@@ -744,7 +739,7 @@ def _query_local_bg_plane(
         return None
     z_bottom = float(pos[2]) - 0.5 * float(extents[2])
     subsets = [z_nbr]
-    if z_bottom > _SUPPORT_TABLE_Z_HI_M and calib.floor_verified:
+    if z_bottom > SUPPORT_PHYSICS.support_surface_tol_m and calib.floor_verified:
         z_elev = z_nbr[z_nbr > 0.025]
         if z_elev.size >= _SUPPORT_LOCAL_BG_MIN_INLIERS:
             subsets.append(z_elev)
@@ -752,7 +747,7 @@ def _query_local_bg_plane(
         local_z = float(np.median(z_vals))
         mad = float(np.median(np.abs(z_vals - local_z)))
         if (
-            abs(local_z - z_bottom) <= _SUPPORT_LOCAL_BG_Z_TOL_M
+            abs(local_z - z_bottom) <= SUPPORT_PHYSICS.support_surface_tol_m
             and mad <= _SUPPORT_LOCAL_BG_MAD_MAX_M
         ):
             return local_z, int(z_vals.size), mad
@@ -805,41 +800,6 @@ def _local_background_support_evidence(
     )
 
 
-def _sustained_downward_fall_accel(
-    zs: np.ndarray,
-    z_bottoms: np.ndarray,
-    velocities: np.ndarray,
-    accels: np.ndarray,
-) -> float | None:
-    n = int(zs.size)
-    idx = 0
-    best_az: float | None = None
-    while idx < n - 1:
-        if zs[idx + 1] >= zs[idx]:
-            idx += 1
-            continue
-        start = idx
-        while idx < n - 1 and zs[idx + 1] < zs[idx]:
-            idx += 1
-        end = idx
-        sub_ends = [end]
-        if end - start >= 3 and z_bottoms[end] <= _SUPPORT_TABLE_Z_HI_M:
-            sub_ends.append(end - 1)
-        for cand_end in sub_ends:
-            if (
-                cand_end - start < 2
-                or float(zs[cand_end] - zs[start]) > -_SUPPORT_FREE_FALL_DROP_MIN_M
-                or not bool(np.any(z_bottoms[start : cand_end + 1] > _SUPPORT_TABLE_Z_HI_M))
-            ):
-                continue
-            seg_med_az = float(np.median(accels[start : cand_end - 1]))
-            if seg_med_az <= _SUPPORT_FREE_FALL_SEG_AZ_MPS2 and float(
-                velocities[cand_end - 1]
-            ) < float(velocities[start]):
-                best_az = seg_med_az if best_az is None else min(best_az, seg_med_az)
-    return best_az
-
-
 def _free_fall_support_evidence(
     valid_traj: list[tuple[int, Vec3]],
     extents: Vec3,
@@ -852,40 +812,18 @@ def _free_fall_support_evidence(
     if len(ordered) < 3 or fps <= 0.0:
         return None
     half_z = 0.5 * float(extents[2])
-    times = np.asarray([fidx / fps for fidx, _ in ordered], dtype=np.float64)
-    zs = np.asarray([pos[2] for _, pos in ordered], dtype=np.float64)
-    z_bottoms = zs - half_z
-    if not bool(np.any(z_bottoms > _SUPPORT_TABLE_Z_HI_M)):
+    times = [fidx / fps for fidx, _ in ordered]
+    zs = [float(pos[2]) for _, pos in ordered]
+    elevated = [(z - half_z) > SUPPORT_PHYSICS.support_surface_tol_m for z in zs]
+    fall_az = detect_sustained_free_fall_accel(times, zs, elevated)
+    if fall_az is None:
         return None
-    dt = np.diff(times)
-    if bool(np.any(dt <= 0.0)):
-        return None
-    velocities = np.diff(zs) / dt
-    accels = np.diff(velocities) / ((times[2:] - times[:-2]) * 0.5)
-    median_az = float(np.median(accels))
-    z_span = float(np.max(zs) - np.min(zs))
-    if median_az <= _SUPPORT_FREE_FALL_MED_AZ_MPS2 and z_span >= _SUPPORT_FREE_FALL_SPAN_MIN_M:
-        return SupportEvidence(
-            state=SupportState.DISPROVED,
-            source="observed_free_fall",
-            confidence=0.85,
-            notes=f"median_az={median_az:.2f}mps2",
-        )
-    seg_az = _sustained_downward_fall_accel(zs, z_bottoms, velocities, accels)
-    if seg_az is None and (
-        float(zs[-1] - zs[0]) <= -_SUPPORT_FREE_FALL_DROP_MIN_M
-        and median_az <= _SUPPORT_FREE_FALL_SEG_AZ_MPS2
-        and float(velocities[-1]) < float(velocities[0])
-    ):
-        seg_az = median_az
-    if seg_az is not None:
-        return SupportEvidence(
-            state=SupportState.DISPROVED,
-            source="observed_free_fall",
-            confidence=0.85,
-            notes=f"sustained_fall_az={seg_az:.2f}mps2",
-        )
-    return None
+    return SupportEvidence(
+        state=SupportState.DISPROVED,
+        source="observed_free_fall",
+        confidence=0.85,
+        notes=f"sustained_fall_az={fall_az:.2f}mps2",
+    )
 
 
 def _estimate_instance_support_evidence(

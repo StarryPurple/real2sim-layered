@@ -2,8 +2,11 @@
 
 from __future__ import annotations
 
+from collections.abc import Sequence
+from dataclasses import dataclass
 from enum import StrEnum
 from pathlib import Path
+from statistics import median
 from typing import Literal
 
 from pydantic import BaseModel, Field
@@ -154,6 +157,77 @@ class SupportEvidence(BaseModel):
     notes: str = ""
 
 
+@dataclass(frozen=True)
+class SupportPhysicsThresholds:
+    """Single source of truth for tabletop/entity support and free-fall kinematics."""
+
+    support_confidence_min: float = 0.4
+    support_surface_tol_m: float = 0.035
+    support_table_z_lo_m: float = -0.04
+    floating_clearance_m: float = 0.028
+    free_fall_median_az_mps2: float = -5.0
+    free_fall_segment_az_mps2: float = -3.0
+    free_fall_drop_min_m: float = 0.04
+    free_fall_span_min_m: float = 0.01
+
+
+SUPPORT_PHYSICS = SupportPhysicsThresholds()
+
+
+def detect_sustained_free_fall_accel(
+    times_s: Sequence[float],
+    zs_m: Sequence[float],
+    elevated_mask: Sequence[bool],
+    *,
+    thresholds: SupportPhysicsThresholds = SUPPORT_PHYSICS,
+) -> float | None:
+    """Return representative downward acceleration (m/s^2) if a trajectory shows sustained free-fall."""
+    n = len(times_s)
+    if n < 3 or len(zs_m) != n or len(elevated_mask) != n or not any(elevated_mask):
+        return None
+    dts = [times_s[i + 1] - times_s[i] for i in range(n - 1)]
+    if any(dt <= 1e-6 for dt in dts):
+        return None
+    vels = [(zs_m[i + 1] - zs_m[i]) / dts[i] for i in range(n - 1)]
+    accels = [(vels[i + 1] - vels[i]) / ((times_s[i + 2] - times_s[i]) * 0.5) for i in range(n - 2)]
+    med_az = float(median(accels))
+    z_span = max(zs_m) - min(zs_m)
+    if med_az <= thresholds.free_fall_median_az_mps2 and z_span >= thresholds.free_fall_span_min_m:
+        return med_az
+
+    best_az: float | None = None
+    idx = 0
+    while idx < n - 1:
+        if zs_m[idx + 1] >= zs_m[idx]:
+            idx += 1
+            continue
+        start = idx
+        while idx < n - 1 and zs_m[idx + 1] < zs_m[idx]:
+            idx += 1
+        end = idx
+        sub_ends = [end]
+        if end - start >= 3 and not elevated_mask[end]:
+            sub_ends.append(end - 1)
+        for cand_end in sub_ends:
+            if (
+                cand_end - start < 2
+                or (zs_m[cand_end] - zs_m[start]) > -thresholds.free_fall_drop_min_m
+                or not any(elevated_mask[start : cand_end + 1])
+            ):
+                continue
+            seg_az = float(median(accels[start : cand_end - 1]))
+            if seg_az <= thresholds.free_fall_segment_az_mps2 and vels[cand_end - 1] < vels[start]:
+                best_az = seg_az if best_az is None else min(best_az, seg_az)
+    if (
+        best_az is None
+        and (zs_m[-1] - zs_m[0]) <= -thresholds.free_fall_drop_min_m
+        and med_az <= thresholds.free_fall_segment_az_mps2
+        and vels[-1] < vels[0]
+    ):
+        return med_az
+    return best_az
+
+
 class InstanceProvenance(StrEnum):
     """How a tracked instance entered the scene graph."""
 
@@ -161,6 +235,24 @@ class InstanceProvenance(StrEnum):
     REVEALED = "revealed"
     SPLIT_CHILD = "split_child"
     RESIDUAL_CANDIDATE = "residual_candidate"
+
+
+class TrackRelationKind(StrEnum):
+    """Logical ownership/derivation role of a tracked object in the scene graph."""
+
+    INDEPENDENT_ENTITY = "independent_entity"
+    ATTACHED_PART = "attached_part"
+    DERIVED_EVENT_OBJECT = "derived_event_object"
+
+
+class TrackRelationSpec(BaseModel):
+    """Logical relation tying a tracked object to its parent entity or birth event."""
+
+    relation_kind: TrackRelationKind = TrackRelationKind.INDEPENDENT_ENTITY
+    parent_entity_id: str | None = None
+    link_kind: str | None = None
+    event_frame: int | None = Field(default=None, ge=0)
+    notes: str = ""
 
 
 class CandidateTrackEvidence(BaseModel):
@@ -212,6 +304,7 @@ class InstanceTrackBundle(BaseModel):
     crop_occlusion_ratio_by_instance: dict[str, float] = Field(default_factory=dict)
     multi_crop_paths_by_instance: dict[str, list[Path]] = Field(default_factory=dict)
     provenance_by_instance: dict[str, InstanceProvenance] = Field(default_factory=dict)
+    relations_by_instance: dict[str, TrackRelationSpec] = Field(default_factory=dict)
     unconfirmed_candidates: list[CandidateTrackEvidence] = Field(default_factory=list)
     tracker_id: str = "unspecified"
 

@@ -747,10 +747,10 @@ class MuJoCoSession:
         self._scheduled_constraints = self._build_scheduled_constraints()
         self._weld_eq_bodies = self._build_weld_eq_bodies()
         self._kinematic_trajectories = self._build_kinematic_trajectories()
-        self._entity_obs_trajectories, self._all_obs_times = self._build_entity_obs_trajectories()
         self._apply_timeline_at_time(0.0)
         self._initialize_velocities()
         self._forward()
+        self._entity_obs_trajectories, self._all_obs_times = self._build_entity_obs_trajectories()
         self._verify_flex_clearance()
         initial_sample = capture_mujoco_step_sample(
             self.model,
@@ -816,6 +816,35 @@ class MuJoCoSession:
             welds.append((eq, bodies))
         return tuple(welds)
 
+    def _collect_flex_vertices(self, flex_ids: list[int]) -> np.ndarray | None:
+        verts = [
+            self.data.flexvert_xpos[
+                int(self.model.flex_vertadr[fid]) : int(self.model.flex_vertadr[fid])
+                + int(self.model.flex_vertnum[fid])
+            ]
+            for fid in flex_ids
+            if int(self.model.flex_vertnum[fid]) > 0
+        ]
+        if not verts:
+            return None
+        return np.asarray(np.concatenate(verts, axis=0), dtype=np.float64)
+
+    @staticmethod
+    def _kabsch_so3_rotation(ref_centered: np.ndarray, cur_centered: np.ndarray) -> Rotation | None:
+        """Compute exact Procrustes/Kabsch SO(3) rotation mapping centered ref -> cur vertices."""
+        if ref_centered.shape != cur_centered.shape or ref_centered.shape[0] < 3:
+            return None
+        cov = ref_centered.T @ cur_centered
+        if not np.isfinite(cov).all():
+            return None
+        u_mat, singular_vals, vt_mat = np.linalg.svd(cov)
+        # Require at least 2 non-degenerate axes (supports both 3D solids and 2D shells).
+        if float(singular_vals[0]) <= 1e-9 or float(singular_vals[1]) <= 1e-9:
+            return None
+        det_sign = -1.0 if float(np.linalg.det(vt_mat.T @ u_mat.T)) < 0.0 else 1.0
+        rot_mat = vt_mat.T @ np.diag([1.0, 1.0, det_sign]) @ u_mat.T
+        return Rotation.from_matrix(rot_mat)
+
     def _build_entity_obs_trajectories(
         self,
     ) -> tuple[
@@ -827,6 +856,7 @@ class MuJoCoSession:
                 float,
                 tuple[float, ...],
                 list[tuple[np.ndarray, Rotation]],
+                tuple[np.ndarray, Rotation] | None,
             ],
         ],
         tuple[float, ...],
@@ -839,6 +869,7 @@ class MuJoCoSession:
                 float,
                 tuple[float, ...],
                 list[tuple[np.ndarray, Rotation]],
+                tuple[np.ndarray, Rotation] | None,
             ],
         ] = {}
         all_times: set[float] = set()
@@ -846,6 +877,7 @@ class MuJoCoSession:
             if len(entity.keyframes) < 2 or not entity.parts:
                 continue
             keys = sorted(entity.keyframes, key=lambda key: key.frame_idx)
+            ref_rot = Rotation.from_quat(keys[0].quat_wxyz, scalar_first=True)
             raw_obs = [
                 (
                     key.frame_idx / self._ir.fps,
@@ -873,6 +905,11 @@ class MuJoCoSession:
                 if fid >= 0:
                     flex_ids.append(fid)
             if primary_body is not None or flex_ids:
+                flex_ref: tuple[np.ndarray, Rotation] | None = None
+                if primary_body is None and flex_ids:
+                    init_verts = self._collect_flex_vertices(flex_ids)
+                    if init_verts is not None and init_verts.shape[0] >= 3:
+                        flex_ref = (init_verts - np.mean(init_verts, axis=0), ref_rot)
                 obs_times = tuple(kf_t for kf_t, _, _ in raw_obs)
                 obs_samples = [
                     (
@@ -889,9 +926,42 @@ class MuJoCoSession:
                     max(scale_m, 0.08),
                     obs_times,
                     obs_samples,
+                    flex_ref,
                 )
                 all_times.update(obs_times)
         return tracked, tuple(sorted(all_times))
+
+    def _entity_pose_and_rot_err(
+        self,
+        primary_body: int | None,
+        flex_ids: list[int],
+        obs_rot: Rotation,
+        flex_ref: tuple[np.ndarray, Rotation] | None,
+    ) -> tuple[np.ndarray, float | None] | None:
+        if primary_body is not None:
+            sim_pos = np.asarray(self.data.xpos[primary_body], dtype=float)
+            sim_quat = np.asarray(self.data.xquat[primary_body], dtype=float)
+            rot_err_rad: float | None = None
+            if np.isfinite(sim_quat).all() and float(np.linalg.norm(sim_quat)) > 1e-12:
+                sim_rot = Rotation.from_quat(sim_quat, scalar_first=True)
+                rot_err = float((sim_rot.inv() * obs_rot).magnitude())
+                if math.isfinite(rot_err):
+                    rot_err_rad = rot_err
+            return sim_pos, rot_err_rad
+        cur_verts = self._collect_flex_vertices(flex_ids)
+        if cur_verts is None:
+            return None
+        sim_pos = np.mean(cur_verts, axis=0)
+        rot_err_rad = None
+        if flex_ref is not None:
+            ref_centered, ref_rot = flex_ref
+            delta_rot = self._kabsch_so3_rotation(ref_centered, cur_verts - sim_pos)
+            if delta_rot is not None:
+                sim_rot = delta_rot * ref_rot
+                rot_err = float((sim_rot.inv() * obs_rot).magnitude())
+                if math.isfinite(rot_err):
+                    rot_err_rad = rot_err
+        return sim_pos, rot_err_rad
 
     def _attach_traj_errors(self, sample: StepDiagnosticSample) -> None:
         if not self._all_obs_times:
@@ -909,32 +979,16 @@ class MuJoCoSession:
             scale_m,
             obs_times,
             obs_samples,
+            flex_ref,
         ) in self._entity_obs_trajectories.items():
             idx = bisect_left(obs_times, lo_t)
             if idx >= len(obs_times) or obs_times[idx] > hi_t:
                 continue
             obs_pos, obs_rot = obs_samples[idx]
-            rot_err_rad: float | None = None
-            if primary_body is not None:
-                sim_pos = np.asarray(self.data.xpos[primary_body], dtype=float)
-                sim_quat = np.asarray(self.data.xquat[primary_body], dtype=float)
-                if np.isfinite(sim_quat).all() and float(np.linalg.norm(sim_quat)) > 1e-12:
-                    sim_rot = Rotation.from_quat(sim_quat, scalar_first=True)
-                    rot_err = float((sim_rot.inv() * obs_rot).magnitude())
-                    if math.isfinite(rot_err):
-                        rot_err_rad = rot_err
-            else:
-                verts = [
-                    self.data.flexvert_xpos[
-                        int(self.model.flex_vertadr[fid]) : int(self.model.flex_vertadr[fid])
-                        + int(self.model.flex_vertnum[fid])
-                    ]
-                    for fid in flex_ids
-                    if int(self.model.flex_vertnum[fid]) > 0
-                ]
-                if not verts:
-                    continue
-                sim_pos = np.mean(np.concatenate(verts, axis=0), axis=0)
+            measured = self._entity_pose_and_rot_err(primary_body, flex_ids, obs_rot, flex_ref)
+            if measured is None:
+                continue
+            sim_pos, rot_err_rad = measured
             pos_err = float(np.linalg.norm(sim_pos - obs_pos) / scale_m)
             if not math.isfinite(pos_err):
                 continue

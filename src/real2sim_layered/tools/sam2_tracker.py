@@ -24,6 +24,8 @@ from real2sim_layered.schemas import (
     InstanceTrackBundle,
     MvoikCase,
     SlotCapabilitySpec,
+    TrackRelationKind,
+    TrackRelationSpec,
     VlmConfig,
 )
 from real2sim_layered.tools.mvoik4d import load_rgba_frame, sample_frame_indices
@@ -62,7 +64,30 @@ Return ONLY a JSON object with this exact schema (no markdown, no explanation):
 }
 Where `best_frame_pos` is the 0-based index among the shown images where the object is most clearly
 visible and separated, and `bbox_norm` is [x0, y0, x1, y1] normalized in [0.0, 1.0].
-Emit at most 6 distinct objects.
+Emit every distinct physical object clearly visible inside the bright foreground mask (do not drop real objects due to an arbitrary count cap).
+"""
+
+_SOM_ADJUDICATION_PROMPT = """\
+You are verifying candidate foreground regions in a 4D physical interaction video.
+Existing tracked objects are drawn with labeled outlines (entity_0, entity_1, ...).
+Each highlighted magenta region labeled C0, C1, ... is a newly detected foreground candidate.
+For EACH candidate id (C0, C1, ...), classify its physical relationship to the scene:
+- "independent_entity": a distinct, separate physical object not yet tracked (e.g., a second white cup or uncovered ball).
+- "attached_part": a movable or structurally attached sub-part belonging to an existing entity (e.g., a hinged flip-top lid of a wipes package, or a handle/strap). Provide `parent_entity_id` and `link_kind` ("revolute_joint" or "boundary_attachment").
+- "derived_event_object": a new physical object born by detaching/peeling/splitting from an existing entity (e.g., a peeled fruit skin). Provide `parent_entity_id` and `link_kind` ("fission_split").
+- "noise": segmentation border sliver, shadow, background bleed, hand edge, or duplicate fragment of an already tracked object.
+Return ONLY a JSON object:
+{
+  "decisions": [
+    {
+      "candidate_id": "C0",
+      "verdict": "independent_entity",
+      "label": "<2-4 word noun phrase>",
+      "parent_entity_id": null,
+      "link_kind": null
+    }
+  ]
+}
 """
 
 
@@ -405,10 +430,17 @@ def _mask_centroid(mask: np.ndarray) -> tuple[float, float] | None:
 
 
 def _extract_residual_components(
-    fg: np.ndarray, tracked_masks: list[np.ndarray], min_area_px: int, min_fg_fraction: float
+    fg: np.ndarray,
+    tracked_masks: list[np.ndarray],
+    min_area_px: int | None,
+    min_fg_fraction: float,
 ) -> list[tuple[np.ndarray, int, tuple[float, float], bool]]:
     fg_bool = np.asarray(fg, dtype=bool)
+    height, width = fg_bool.shape[:2]
+    frame_area = max(1, height * width)
     fg_total = max(1, int(fg_bool.sum()))
+    eff_min_area = min_area_px if min_area_px is not None else max(36, round(0.0004 * frame_area))
+    eff_min_eroded = max(16, round(0.00005 * frame_area))
     tracked_union = (
         np.logical_or.reduce(tracked_masks) if tracked_masks else np.zeros_like(fg_bool, dtype=bool)
     )
@@ -428,8 +460,8 @@ def _extract_residual_components(
         # Filter 1-2 px border slivers around already-tracked objects.
         if eroded_px < 4:
             continue
-        is_large = area >= min_area_px or (area >= 36 and area >= min_fg_fraction * fg_total)
-        meets_size = is_large and eroded_px >= 16
+        is_large = area >= eff_min_area or (area >= 36 and area >= min_fg_fraction * fg_total)
+        meets_size = is_large and eroded_px >= eff_min_eroded
         out.append(
             (comp_mask, area, (float(centroids[lbl][0]), float(centroids[lbl][1])), meets_size)
         )
@@ -437,14 +469,37 @@ def _extract_residual_components(
     return out[:16]
 
 
+def _residual_pair_compatible(
+    trk: dict[str, Any],
+    comp_mask: np.ndarray,
+    area: int,
+    center: tuple[float, float],
+    diag_px: float,
+) -> tuple[bool, float]:
+    """Require local spatial and area continuity so distant unrelated speckles cannot chain."""
+    prev_mask: np.ndarray = trk["last_mask"]
+    prev_area = max(1, int(trk["last_area"]))
+    area_ratio = area / prev_area
+    if area_ratio < 0.20 or area_ratio > 5.0:
+        return False, float("inf")
+    dist = float(np.hypot(trk["center"][0] - center[0], trk["center"][1] - center[1]))
+    if bool((prev_mask & comp_mask).any()):
+        return True, dist * 0.5
+    equiv_d = 2.0 * float(np.sqrt(max(area, prev_area) / np.pi))
+    max_step = max(0.08 * diag_px, 2.5 * equiv_d)
+    if dist > max_step:
+        return False, float("inf")
+    return True, dist
+
+
 def _link_residual_tracks(
     fg_alphas: list[np.ndarray],
     masks_per_frame: list[list[np.ndarray]],
-    min_area_px: int,
+    min_area_px: int | None,
     min_fg_fraction: float,
 ) -> list[dict[str, Any]]:
     height, width = fg_alphas[0].shape[:2]
-    max_link_dist = 0.25 * float(np.hypot(width, height))
+    diag_px = float(np.hypot(width, height))
     tracks: list[dict[str, Any]] = []
 
     for t in range(len(fg_alphas)):
@@ -455,19 +510,25 @@ def _link_residual_tracks(
             continue
         assigned: set[int] = set()
         if tracks:
-            cost = np.zeros((len(tracks), len(comps)), dtype=float)
+            large_cost = diag_px * 10.0 + 1.0
+            cost = np.full((len(tracks), len(comps)), large_cost, dtype=float)
+            compat = np.zeros((len(tracks), len(comps)), dtype=bool)
             for ti, trk in enumerate(tracks):
-                tx, ty = trk["center"]
-                for ci, (_, _, (cx, cy), _) in enumerate(comps):
-                    cost[ti, ci] = float(np.hypot(tx - cx, ty - cy))
+                for ci, (comp_mask, area, center, _) in enumerate(comps):
+                    ok, dist = _residual_pair_compatible(trk, comp_mask, area, center, diag_px)
+                    if ok:
+                        compat[ti, ci] = True
+                        cost[ti, ci] = dist
             rows, cols = linear_sum_assignment(cost)
             for r, c in zip(rows, cols, strict=True):
-                if cost[r, c] <= max_link_dist:
+                if compat[r, c]:
                     comp_mask, area, center, meets_size = comps[c]
                     tracks[r]["frames"][t] = comp_mask
                     tracks[r]["area_sum"] += area
                     tracks[r]["max_area"] = max(tracks[r]["max_area"], area)
                     tracks[r]["center"] = center
+                    tracks[r]["last_mask"] = comp_mask
+                    tracks[r]["last_area"] = area
                     tracks[r]["meets_size"] = tracks[r]["meets_size"] or meets_size
                     assigned.add(c)
         for ci, (comp_mask, area, center, meets_size) in enumerate(comps):
@@ -478,6 +539,8 @@ def _link_residual_tracks(
                         "area_sum": area,
                         "max_area": area,
                         "center": center,
+                        "last_mask": comp_mask,
+                        "last_area": area,
                         "meets_size": meets_size,
                     }
                 )
@@ -707,13 +770,13 @@ def admit_residual_candidates(
     *,
     frame_indices: list[int] | None = None,
     existing_instance_ids: list[str] | None = None,
-    min_area_px: int = 120,
+    min_area_px: int | None = None,
     min_fg_fraction: float = 0.015,
-    max_new_instances: int = 3,
+    max_new_instances: int | None = None,
 ) -> tuple[list[list[np.ndarray]], list[InstanceProvenance], list[CandidateTrackEvidence]]:
-    """Evaluate residual foreground candidates and admit only confirmed new instances."""
+    """Evaluate residual foreground candidates and admit confirmed new instances without silent cap bias."""
     n_frames = len(fg_alphas)
-    if n_frames == 0 or max_new_instances <= 0:
+    if n_frames == 0 or (max_new_instances is not None and max_new_instances <= 0):
         return [], [], []
     height, width = fg_alphas[0].shape[:2]
     resolved_indices = frame_indices if frame_indices is not None else list(range(n_frames))
@@ -740,11 +803,12 @@ def admit_residual_candidates(
         else:
             unconfirmed.append(evidence)
 
+    # Order primarily by cumulative area and temporal persistence (never let tiny slivers jump ahead of large objects).
     admitted.sort(
         key=lambda item: (
-            int(item[1].provenance == InstanceProvenance.REVEALED),
-            item[1].visible_frame_count,
             int(item[0]["area_sum"]),
+            item[1].visible_frame_count,
+            int(item[1].provenance == InstanceProvenance.REVEALED),
         ),
         reverse=True,
     )
@@ -752,7 +816,7 @@ def admit_residual_candidates(
     confirmed_tracks: list[list[np.ndarray]] = []
     confirmed_provenances: list[InstanceProvenance] = []
     for idx, (trk, evidence) in enumerate(admitted):
-        if idx < max_new_instances:
+        if max_new_instances is None or idx < max_new_instances:
             per_frame = [
                 trk["frames"].get(t, np.zeros((height, width), dtype=bool)) for t in range(n_frames)
             ]
@@ -769,9 +833,9 @@ def discover_residual_foreground(
     fg_alphas: list[np.ndarray],
     masks_per_frame: list[list[np.ndarray]],
     *,
-    min_area_px: int = 120,
+    min_area_px: int | None = None,
     min_fg_fraction: float = 0.015,
-    max_new_instances: int = 3,
+    max_new_instances: int | None = None,
 ) -> list[list[np.ndarray]]:
     """Promote confirmed persistent or revealed residual foreground into new instance tracks."""
     confirmed_tracks, _, _ = admit_residual_candidates(
@@ -915,13 +979,71 @@ def detect_topological_split_for_instance(
     return None
 
 
+def _is_occlusion_cut_bridge(
+    comp_a: np.ndarray,
+    comp_b: np.ndarray,
+    other_union: np.ndarray,
+) -> bool:
+    """Return True if another tracked object covers the gap separating comp_a and comp_b."""
+    if not other_union.any() or not comp_a.any() or not comp_b.any():
+        return False
+    ys_b, xs_b = np.nonzero(comp_b)
+    # Find closest pair of pixels between comp_a and comp_b via distance transform.
+    dist_map, nearest_idx = cast(
+        tuple[np.ndarray, np.ndarray],
+        distance_transform_edt(~comp_a, return_distances=True, return_indices=True),
+    )
+    b_dists = dist_map[ys_b, xs_b]
+    best_b = int(np.argmin(b_dists))
+    yb, xb = int(ys_b[best_b]), int(xs_b[best_b])
+    ya = int(nearest_idx[0, yb, xb])
+    xa = int(nearest_idx[1, yb, xb])
+    n_samples = max(4, round(float(np.hypot(xb - xa, yb - ya))) + 1)
+    xs = np.round(np.linspace(xa, xb, n_samples)).astype(int)
+    ys = np.round(np.linspace(ya, yb, n_samples)).astype(int)
+    gap_mask = (~comp_a[ys, xs]) & (~comp_b[ys, xs])
+    if not bool(gap_mask.any()):
+        return False
+    # Check 1-px dilated occluder coverage along the interior gap bridge.
+    dilated_other = cv2.dilate(other_union.astype(np.uint8), _KERNEL_3X3, iterations=1) > 0
+    covered = float(dilated_other[ys[gap_mask], xs[gap_mask]].mean())
+    return covered >= 0.40
+
+
+def _child_overlaps_existing_instance(
+    child_masks: list[np.ndarray],
+    other_seqs: list[list[np.ndarray]],
+) -> bool:
+    """Return True if a candidate split child duplicates an already-tracked sibling instance."""
+    active_ts = [t for t, m in enumerate(child_masks) if int(m.sum()) >= _MIN_VISIBLE_AREA_PX]
+    if not active_ts:
+        return True
+    for sibling in other_seqs:
+        ious: list[float] = []
+        conts: list[float] = []
+        for t in active_ts:
+            cm = child_masks[t]
+            sm = sibling[t]
+            s_area = int(sm.sum())
+            if s_area < _MIN_VISIBLE_AREA_PX:
+                continue
+            inter = int((cm & sm).sum())
+            c_area = int(cm.sum())
+            union = int((cm | sm).sum())
+            ious.append(inter / union if union > 0 else 0.0)
+            conts.append(inter / min(c_area, s_area))
+        if ious and (float(np.mean(ious)) >= 0.40 or float(np.mean(conts)) >= 0.50):
+            return True
+    return False
+
+
 def detect_topological_splits(
     instance_ids: list[str],
     labels_by_instance: dict[str, str],
     masks_per_frame: list[list[np.ndarray]],
     frame_indices: list[int],
 ) -> tuple[list[str], dict[str, str], list[list[np.ndarray]], dict[str, str], int | None]:
-    """Run strict 2-CC split detection across all instances and emit child split tracks."""
+    """Run occlusion-aware, cross-instance-deduplicated 2-CC split detection across instances."""
     n_frames = len(masks_per_frame)
     out_ids = list(instance_ids)
     out_labels = dict(labels_by_instance)
@@ -935,6 +1057,19 @@ def detect_topological_splits(
         if res is None:
             continue
         split_frame, primary_masks, child_masks = res
+        split_pos = frame_indices.index(split_frame)
+        sibling_indices = [j for j in range(len(out_ids)) if j != idx]
+        if sibling_indices:
+            other_at_split = np.logical_or.reduce(
+                [out_masks[split_pos][j] for j in sibling_indices]
+            )
+            if _is_occlusion_cut_bridge(
+                primary_masks[split_pos], child_masks[split_pos], other_at_split
+            ):
+                continue
+            other_seqs = [[out_masks[t][j] for t in range(n_frames)] for j in sibling_indices]
+            if _child_overlaps_existing_instance(child_masks, other_seqs):
+                continue
         for t in range(n_frames):
             out_masks[t][idx] = primary_masks[t]
             out_masks[t].append(child_masks[t])
@@ -1016,7 +1151,7 @@ class GroundedSam2Tracker:
     vlm_config: VlmConfig | None = None
     crop_out_dir: Path | None = None
     mask_out_dir: Path | None = None
-    max_instances: int = 6
+    max_instances: int | None = None
     use_video_model: bool = True
     _sam2_model: Any = field(default=None, init=False, repr=False)
     _sam2_proc: Any = field(default=None, init=False, repr=False)
@@ -1116,7 +1251,10 @@ class GroundedSam2Tracker:
         )
         payload = _parse_json_object(str(resp.choices[0].message.content or ""))
         discovered: list[dict[str, Any]] = []
-        for item in payload.get("objects", [])[: self.max_instances]:
+        raw_objects = payload.get("objects", [])
+        if self.max_instances is not None:
+            raw_objects = raw_objects[: self.max_instances]
+        for item in raw_objects:
             label = str(item.get("label", "")).strip()
             bbox = item.get("bbox_norm")
             if not label or not isinstance(bbox, list) or len(bbox) != 4:
@@ -1643,10 +1781,247 @@ class GroundedSam2Tracker:
                 multi_crop_paths[eid] = saved_paths
         return best_frame_by_inst, occ_ratio_by_inst, cropped_rgba_paths, multi_crop_paths
 
+    @staticmethod
+    def _encode_som_candidate_frame(
+        rgba: np.ndarray,
+        existing_masks: list[np.ndarray],
+        existing_ids: list[str],
+        cand_mask: np.ndarray,
+        cand_tag: str,
+        max_side: int = 512,
+    ) -> str:
+        """Render a Set-of-Mark overlay highlighting existing entities and one numbered candidate."""
+        alpha = rgba[..., 3:4].astype(np.float32) / 255.0
+        rgb = rgba[..., :3].astype(np.float32)
+        if _has_real_background(rgba):
+            comp = np.clip(rgb * alpha + (rgb * 0.42 + 18.0) * (1.0 - alpha), 0, 255).astype(
+                np.uint8
+            )
+        else:
+            comp = np.clip(rgb * alpha + 255.0 * (1.0 - alpha), 0, 255).astype(np.uint8)
+        for idx, (emask, eid) in enumerate(zip(existing_masks, existing_ids, strict=True)):
+            if not emask.any():
+                continue
+            color = (
+                int((60 + 73 * idx) % 230),
+                int((180 + 47 * idx) % 230),
+                int((220 - 53 * idx) % 230),
+            )
+            contours, _ = cv2.findContours(
+                emask.astype(np.uint8) * 255, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE
+            )
+            cv2.drawContours(comp, contours, -1, color, thickness=2)
+            center = _mask_centroid(emask)
+            if center is not None:
+                cv2.putText(
+                    comp,
+                    eid,
+                    (int(center[0]), int(center[1])),
+                    cv2.FONT_HERSHEY_SIMPLEX,
+                    0.45,
+                    color,
+                    1,
+                    cv2.LINE_AA,
+                )
+        if cand_mask.any():
+            tint = comp.copy()
+            tint[cand_mask] = (230, 40, 220)
+            cv2.addWeighted(tint, 0.35, comp, 0.65, 0.0, comp)
+            contours, _ = cv2.findContours(
+                cand_mask.astype(np.uint8) * 255, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE
+            )
+            cv2.drawContours(comp, contours, -1, (255, 0, 255), thickness=2)
+            center = _mask_centroid(cand_mask)
+            if center is not None:
+                cv2.putText(
+                    comp,
+                    cand_tag,
+                    (int(center[0]), int(center[1])),
+                    cv2.FONT_HERSHEY_SIMPLEX,
+                    0.55,
+                    (255, 255, 0),
+                    2,
+                    cv2.LINE_AA,
+                )
+        pil_img = Image.fromarray(comp, mode="RGB")
+        pil_img.thumbnail((max_side, max_side), Image.Resampling.BILINEAR)
+        buf = io.BytesIO()
+        pil_img.save(buf, format="PNG")
+        return "data:image/png;base64," + base64.b64encode(buf.getvalue()).decode("ascii")
+
+    def _adjudicate_candidates_som(
+        self,
+        rgba_frames: list[np.ndarray],
+        masks_per_frame: list[list[np.ndarray]],
+        existing_ids: list[str],
+        existing_labels: dict[str, str],
+        cand_tracks: list[list[np.ndarray]],
+        indices: list[int],
+    ) -> dict[str, dict[str, Any]]:
+        """Batch-adjudicate residual candidates via Set-of-Mark VLM logical-ownership prompting."""
+        if self.vlm_config is None or not cand_tracks:
+            return {}
+        existing_desc = ", ".join(
+            f"{eid} ({existing_labels.get(eid, 'object')})" for eid in existing_ids
+        )
+        content: list[dict[str, Any]] = [
+            {
+                "type": "text",
+                "text": (
+                    f"Existing tracked entities: {existing_desc}.\n"
+                    f"Candidates shown in order: C0..C{len(cand_tracks) - 1}.\n"
+                    f"{_SOM_ADJUDICATION_PROMPT}"
+                ),
+            }
+        ]
+        for ci, seq in enumerate(cand_tracks):
+            best_t = max(range(len(seq)), key=lambda t: int(seq[t].sum()))
+            tag = f"C{ci}"
+            content.append(
+                {
+                    "type": "text",
+                    "text": f"Candidate {tag} at frame {indices[best_t]}:",
+                }
+            )
+            content.append(
+                {
+                    "type": "image_url",
+                    "image_url": {
+                        "url": self._encode_som_candidate_frame(
+                            rgba_frames[best_t],
+                            masks_per_frame[best_t],
+                            existing_ids,
+                            seq[best_t],
+                            tag,
+                        )
+                    },
+                }
+            )
+        client = OpenAI(
+            base_url=self.vlm_config.base_url,
+            api_key=self.vlm_config.api_key,
+            timeout=self.vlm_config.timeout_s,
+        )
+        try:
+            resp = cast(Any, client).chat.completions.create(
+                model=self.vlm_config.model,
+                messages=[{"role": "user", "content": content}],
+                temperature=0.0,
+                max_tokens=1024,
+            )
+            payload = _parse_json_object(str(resp.choices[0].message.content or ""))
+        except (ValueError, RuntimeError, OSError):
+            return {}
+        decisions: dict[str, dict[str, Any]] = {}
+        for item in payload.get("decisions", []):
+            if not isinstance(item, dict):
+                continue
+            cid = str(item.get("candidate_id", "")).strip()
+            if cid:
+                decisions[cid] = item
+        return decisions
+
+    def _resolve_residual_admissions(
+        self,
+        *,
+        rgba_frames: list[np.ndarray],
+        fg_alphas: list[np.ndarray],
+        masks_per_frame: list[list[np.ndarray]],
+        seeds: list[dict[str, Any]],
+        indices: list[int],
+        seeded_ids: list[str],
+        provenance_by_instance: dict[str, InstanceProvenance],
+        relations_by_instance: dict[str, TrackRelationSpec],
+    ) -> list[CandidateTrackEvidence]:
+        max_new = (
+            max(0, self.max_instances - len(seeds)) if self.max_instances is not None else None
+        )
+        residual_tracks, residual_provenances, unconfirmed = admit_residual_candidates(
+            fg_alphas,
+            masks_per_frame,
+            frame_indices=indices,
+            existing_instance_ids=seeded_ids,
+            max_new_instances=max_new,
+        )
+        seeded_labels = {seeded_ids[i]: seeds[i]["label"] for i in range(len(seeded_ids))}
+        som_decisions = self._adjudicate_candidates_som(
+            rgba_frames,
+            masks_per_frame,
+            seeded_ids,
+            seeded_labels,
+            residual_tracks,
+            indices,
+        )
+        for ci, (res_seq, res_prov) in enumerate(
+            zip(residual_tracks, residual_provenances, strict=True)
+        ):
+            decision = som_decisions.get(f"C{ci}", {})
+            verdict = str(decision.get("verdict", "")).strip().lower()
+            vis_ts = [t for t, m in enumerate(res_seq) if int(m.sum()) >= _MIN_VISIBLE_AREA_PX]
+            first_f = indices[vis_ts[0]] if vis_ts else indices[0]
+            last_f = indices[vis_ts[-1]] if vis_ts else indices[-1]
+            max_area = max((int(m.sum()) for m in res_seq), default=0)
+            if verdict == "noise":
+                unconfirmed.append(
+                    CandidateTrackEvidence(
+                        candidate_id=f"som_C{ci}",
+                        provenance=res_prov,
+                        first_frame=first_f,
+                        last_frame=last_f,
+                        visible_frame_count=len(vis_ts),
+                        max_area_px=max_area,
+                        boundary_contact_ratio=0.0,
+                        parent_entity_id=None,
+                        confirmed=False,
+                        reason="som_rejected_noise",
+                    )
+                )
+                continue
+            new_id = f"entity_{len(seeds)}"
+            lbl = str(decision.get("label", "")).strip() or "discovered_object"
+            parent_raw = decision.get("parent_entity_id")
+            parent_id = (
+                str(parent_raw).strip()
+                if isinstance(parent_raw, str) and str(parent_raw).strip() in seeded_ids
+                else None
+            )
+            link_raw = decision.get("link_kind")
+            link_kind = (
+                str(link_raw).strip() if isinstance(link_raw, str) and link_raw.strip() else None
+            )
+            if verdict == "attached_part" and parent_id is not None:
+                rel = TrackRelationSpec(
+                    relation_kind=TrackRelationKind.ATTACHED_PART,
+                    parent_entity_id=parent_id,
+                    link_kind=link_kind or "boundary_attachment",
+                    notes="som_attached_part",
+                )
+            elif verdict == "derived_event_object" and parent_id is not None:
+                rel = TrackRelationSpec(
+                    relation_kind=TrackRelationKind.DERIVED_EVENT_OBJECT,
+                    parent_entity_id=parent_id,
+                    link_kind=link_kind or "fission_split",
+                    event_frame=first_f,
+                    notes="som_derived_event_object",
+                )
+            else:
+                rel = TrackRelationSpec(
+                    relation_kind=TrackRelationKind.INDEPENDENT_ENTITY,
+                    notes="som_independent"
+                    if verdict == "independent_entity"
+                    else "geometric_admitted",
+                )
+            seeds.append({"label": lbl, "sampled_pos": 0, "confidence": 0.5})
+            provenance_by_instance[new_id] = res_prov
+            relations_by_instance[new_id] = rel
+            for t in range(len(indices)):
+                masks_per_frame[t].append(res_seq[t])
+        return unconfirmed
+
     def track(
         self, case: MvoikCase, *, cutoff_frame: int | None = None, max_frames: int = 12
     ) -> InstanceTrackBundle:
-        if max_frames < 1 or self.max_instances < 1:
+        if max_frames < 1 or (self.max_instances is not None and self.max_instances < 1):
             raise ValueError("max_frames and max_instances must be positive")
         if cutoff_frame is not None and cutoff_frame < 1:
             raise ValueError("cutoff_frame must be positive")
@@ -1670,19 +2045,20 @@ class GroundedSam2Tracker:
         provenance_by_instance: dict[str, InstanceProvenance] = dict.fromkeys(
             seeded_ids, InstanceProvenance.SEEDED
         )
-        residual_tracks, residual_provenances, unconfirmed_candidates = admit_residual_candidates(
-            fg_alphas,
-            masks_per_frame,
-            frame_indices=indices,
-            existing_instance_ids=seeded_ids,
-            max_new_instances=max(0, self.max_instances - len(seeds)),
+        relations_by_instance: dict[str, TrackRelationSpec] = {
+            eid: TrackRelationSpec(relation_kind=TrackRelationKind.INDEPENDENT_ENTITY)
+            for eid in seeded_ids
+        }
+        unconfirmed_candidates = self._resolve_residual_admissions(
+            rgba_frames=rgba_frames,
+            fg_alphas=fg_alphas,
+            masks_per_frame=masks_per_frame,
+            seeds=seeds,
+            indices=indices,
+            seeded_ids=seeded_ids,
+            provenance_by_instance=provenance_by_instance,
+            relations_by_instance=relations_by_instance,
         )
-        for res_seq, res_prov in zip(residual_tracks, residual_provenances, strict=True):
-            new_id = f"entity_{len(seeds)}"
-            seeds.append({"label": "discovered_object", "sampled_pos": 0, "confidence": 0.5})
-            provenance_by_instance[new_id] = res_prov
-            for t in range(len(indices)):
-                masks_per_frame[t].append(res_seq[t])
 
         instance_ids = [f"entity_{i}" for i in range(len(seeds))]
         labels_by_instance = {instance_ids[i]: seeds[i]["label"] for i in range(len(seeds))}
@@ -1693,8 +2069,15 @@ class GroundedSam2Tracker:
             split_parent_by_inst,
             split_frame,
         ) = detect_topological_splits(instance_ids, labels_by_instance, masks_per_frame, indices)
-        for child_id in split_parent_by_inst:
+        for child_id, parent_id in split_parent_by_inst.items():
             provenance_by_instance[child_id] = InstanceProvenance.SPLIT_CHILD
+            relations_by_instance[child_id] = TrackRelationSpec(
+                relation_kind=TrackRelationKind.DERIVED_EVENT_OBJECT,
+                parent_entity_id=parent_id,
+                link_kind="fission_split",
+                event_frame=split_frame,
+                notes="topological_split",
+            )
 
         centroids_by_inst, areas_by_inst, mask_paths_by_inst, first_vis_by_inst = (
             self._export_masks_and_stats(instance_ids, indices, masks_per_frame, width, height)
@@ -1741,6 +2124,7 @@ class GroundedSam2Tracker:
             crop_occlusion_ratio_by_instance=occ_ratio_by_inst,
             multi_crop_paths_by_instance=multi_crop_paths,
             provenance_by_instance=provenance_by_instance,
+            relations_by_instance=relations_by_instance,
             unconfirmed_candidates=unconfirmed_candidates,
             tracker_id=self.capability.plugin_id,
         )

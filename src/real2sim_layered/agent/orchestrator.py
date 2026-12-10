@@ -42,7 +42,12 @@ from real2sim_layered.schemas.ir import (
     PhysicsDiagnostics,
     WorthinessVerdict,
 )
-from real2sim_layered.schemas.models import SupportState, Vec3
+from real2sim_layered.schemas.models import (
+    SUPPORT_PHYSICS,
+    SupportState,
+    Vec3,
+    detect_sustained_free_fall_accel,
+)
 from real2sim_layered.schemas.pipeline import (
     CommittedRecheckResult,
     FactorizedReasonerProtocol,
@@ -506,37 +511,27 @@ def _max_keyframe_motion(entity: EntitySpec) -> tuple[float, float]:
     return max_disp, max_rot
 
 
-def _has_observed_gravity_drop(entity: EntitySpec, fps: float) -> bool:
-    """Return True when observed keyframes show net downward drop or gravitational acceleration."""
+def _has_observed_gravity_drop(entity: EntitySpec, fps: float, floor_z_m: float = 0.0) -> bool:
+    """Return True when observed keyframes show net downward drop or sustained free-fall."""
     if len(entity.keyframes) < 2:
         return False
     ordered = sorted(entity.keyframes, key=lambda pose: pose.frame_idx)
     zs = [float(pose.position[2]) for pose in ordered]
-    net_drop = zs[0] - zs[-1]
-    if net_drop >= 0.04:
+    if zs[0] - zs[-1] >= SUPPORT_PHYSICS.free_fall_drop_min_m:
         return True
-    peak_idx = int(np.argmax(zs))
-    peak_drop = zs[peak_idx] - min(zs[peak_idx:])
-    if peak_drop < 0.025 or len(ordered) < 3:
+    if len(ordered) < 3:
         return False
     times = [pose.frame_idx / max(fps, 1e-6) for pose in ordered]
-    vels: list[tuple[float, float]] = []
-    for idx in range(len(ordered) - 1):
-        dt = times[idx + 1] - times[idx]
-        if dt > 1e-4:
-            vels.append(((times[idx] + times[idx + 1]) * 0.5, (zs[idx + 1] - zs[idx]) / dt))
-    for idx in range(len(vels) - 1):
-        dt_mid = vels[idx + 1][0] - vels[idx][0]
-        if dt_mid > 1e-4 and (vels[idx + 1][1] - vels[idx][1]) / dt_mid <= -2.5:
-            return True
-    return False
+    half_z = 0.5 * max((float(part.size_m[2]) for part in entity.parts), default=0.0)
+    elevated = [(z - half_z) > floor_z_m + SUPPORT_PHYSICS.support_surface_tol_m for z in zs]
+    return detect_sustained_free_fall_accel(times, zs, elevated) is not None
 
 
 def _replay_checks_floating(ir: FactorizedSceneIR, entity: EntitySpec) -> bool:
     return (
         entity.support_state == SupportState.DISPROVED
         or entity.observability == ObservabilityKind.ENCLOSED_UNOBSERVED
-        or _has_observed_gravity_drop(entity, ir.fps)
+        or _has_observed_gravity_drop(entity, ir.fps, ir.floor_z_m)
     )
 
 
@@ -547,7 +542,10 @@ def _has_physical_trigger(ir: FactorizedSceneIR, entity: EntitySpec) -> bool:
     if max_disp >= _TRIGGER_MIN_DISP_M or max_rot >= _TRIGGER_MIN_ROT_RAD:
         return True
     box = _entity_box_at_frame(entity, 0.0)
-    if box is not None and box[0][2] - box[1][2] <= ir.floor_z_m + 0.03:
+    if (
+        box is not None
+        and box[0][2] - box[1][2] <= ir.floor_z_m + SUPPORT_PHYSICS.support_surface_tol_m
+    ):
         return True
     return entity.support_state == SupportState.DISPROVED
 
@@ -729,13 +727,13 @@ def _is_box_supported(
 ) -> bool:
     pos, half = box
     bottom_z = pos[2] - half[2]
-    if bottom_z <= floor_z_m + 0.028:
+    if bottom_z <= floor_z_m + SUPPORT_PHYSICS.floating_clearance_m:
         return True
     return any(
         oid != entity_id
         and abs(opos[0] - pos[0]) <= (ohalf[0] + half[0])
         and abs(opos[1] - pos[1]) <= (ohalf[1] + half[1])
-        and abs((opos[2] + ohalf[2]) - bottom_z) <= 0.03
+        and abs((opos[2] + ohalf[2]) - bottom_z) <= SUPPORT_PHYSICS.support_surface_tol_m
         for oid, (opos, ohalf) in boxes.items()
     )
 

@@ -12,6 +12,7 @@ from typing import Any, Literal
 import numpy as np
 
 from real2sim_layered.schemas import (
+    SUPPORT_PHYSICS,
     EntityLocalDiagnostics,
     PerturbationMetrics,
     PhysicsDiagnostics,
@@ -38,7 +39,7 @@ from real2sim_layered.sim._mujoco import (
 
 _POSITION_BOUND_M = 20.0
 _POSITION_BOUND_SQ = _POSITION_BOUND_M * _POSITION_BOUND_M
-_ENTITY_FLOATING_CLEARANCE_M = 0.028
+_ENTITY_FLOATING_CLEARANCE_M = SUPPORT_PHYSICS.floating_clearance_m
 _FLOATING_SPEED_SQ = 0.05 * 0.05
 _RESET_WARNINGS = {"mjWARN_BADQPOS", "mjWARN_BADQVEL", "mjWARN_BADQACC"}
 _UNSTABLE_WARNINGS = _RESET_WARNINGS | {"mjWARN_CONTACTFULL"}

@@ -46,6 +46,7 @@ from real2sim_layered.schemas.ir import (
     axes_taxonomy_digest,
 )
 from real2sim_layered.schemas.models import (
+    SUPPORT_PHYSICS,
     CameraDepthBundle,
     CameraSpec,
     CandidateTrackEvidence,
@@ -68,10 +69,14 @@ from real2sim_layered.schemas.models import (
     RgbaColor,
     StageCacheManifest,
     SupportEvidence,
+    SupportPhysicsThresholds,
     SupportState,
+    TrackRelationKind,
+    TrackRelationSpec,
     Vec3,
     ViewVisualMetrics,
     VisualMetrics,
+    detect_sustained_free_fall_accel,
 )
 from real2sim_layered.schemas.pipeline import (
     AdvanceResult,
@@ -105,6 +110,7 @@ from real2sim_layered.schemas.pipeline import (
 __all__ = [
     "IR_SCHEMA_VERSION",
     "RUNTIME_CONTRACT_VERSION",
+    "SUPPORT_PHYSICS",
     "ActivationMode",
     "AdvanceResult",
     "ArtifactManifest",
@@ -178,9 +184,12 @@ __all__ = [
     "StageCacheManifest",
     "StiffnessTier",
     "SupportEvidence",
+    "SupportPhysicsThresholds",
     "SupportState",
     "TimeInterval",
     "TopologyKind",
+    "TrackRelationKind",
+    "TrackRelationSpec",
     "Vec3",
     "ViewVisualMetrics",
     "VisualMetrics",
@@ -189,6 +198,7 @@ __all__ = [
     "WorthinessVerdict",
     "axes_taxonomy_digest",
     "clear_proxy_env",
+    "detect_sustained_free_fall_accel",
     "load_devcraft_env_bindings",
     "load_hf_token",
     "resolve_blender_bin",

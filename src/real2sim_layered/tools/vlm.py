@@ -19,6 +19,7 @@ from pydantic import ValidationError
 from scipy.spatial.transform import Rotation
 
 from real2sim_layered.schemas import (
+    SUPPORT_PHYSICS,
     CameraDepthBundle,
     ConstitutiveKind,
     EntitySpec,
@@ -42,6 +43,7 @@ from real2sim_layered.schemas import (
     SupportEvidence,
     SupportState,
     VlmConfig,
+    detect_sustained_free_fall_accel,
 )
 from real2sim_layered.schemas.models import QuatWxyz
 from real2sim_layered.tools.mvoik4d import anonymize_case_token, sample_frame_indices
@@ -77,11 +79,6 @@ _GEOMETRY_FIELDS = (
     "size_m",
     "local_offset_m",
 )
-_SUPPORT_TOLERANCE_M = 0.03
-_SUPPORT_CONFIDENCE_THRESHOLD = 0.4
-_FREE_FALL_ACCEL_THRESHOLD_MPS2 = -5.0
-_FALL_DROP_MIN_M = 0.04
-_FALL_SEGMENT_ACCEL_THRESHOLD_MPS2 = -3.0
 
 BoundsByEntity = Mapping[str, Mapping[int, tuple[np.ndarray, np.ndarray]]]
 
@@ -507,7 +504,7 @@ def _is_supported_by_other_entity(
     return any(
         identity != entity_id
         and other_bottom[2] < bottom[2]
-        and abs(other_top[2] - bottom[2]) <= _SUPPORT_TOLERANCE_M
+        and abs(other_top[2] - bottom[2]) <= SUPPORT_PHYSICS.support_surface_tol_m
         and bool(np.all(other_top[:2] >= bottom[:2]))
         and bool(np.all(top[:2] >= other_bottom[:2]))
         for identity, frames in bounds.items()
@@ -531,7 +528,7 @@ def _classify_frame_support(
     for pose in poses:
         frame_bounds = entity_bounds.get(pose.frame_idx)
         bottom, top = _pose_bounds(entity, pose) if frame_bounds is None else frame_bounds
-        if floor_trusted and float(bottom[2]) <= floor_z_m + _SUPPORT_TOLERANCE_M:
+        if floor_trusted and float(bottom[2]) <= floor_z_m + SUPPORT_PHYSICS.support_surface_tol_m:
             floor_frames.append(pose.frame_idx)
         elif _is_supported_by_other_entity(entity.entity_id, pose.frame_idx, bottom, top, bounds):
             entity_frames.append(pose.frame_idx)
@@ -540,49 +537,12 @@ def _classify_frame_support(
     return floor_frames, entity_frames, elevated_frames
 
 
-def _sustained_fall_acceleration(
-    poses: list[KeyframePose],
-    elevated_set: set[int],
-    velocities: np.ndarray,
-    accels: np.ndarray,
-) -> float | None:
-    """Return median downward acceleration of a sustained elevated falling run, if any."""
-    if len(poses) < 3 or not elevated_set:
-        return None
-    zs = [pose.position[2] for pose in poses]
-    n = len(poses)
-    idx = 0
-    best_accel: float | None = None
-    while idx < n - 1:
-        if zs[idx + 1] >= zs[idx]:
-            idx += 1
-            continue
-        start = idx
-        while idx < n - 1 and zs[idx + 1] < zs[idx]:
-            idx += 1
-        end = idx
-        elevated_interior = [k for k in range(start + 1, end) if poses[k].frame_idx in elevated_set]
-        if not elevated_interior:
-            continue
-        fall_end = min(end, elevated_interior[-1] + 1)
-        if zs[fall_end] - zs[start] > -_FALL_DROP_MIN_M:
-            continue
-        seg_median = float(np.median([float(accels[k - 1]) for k in elevated_interior]))
-        if seg_median <= _FALL_SEGMENT_ACCEL_THRESHOLD_MPS2 and float(
-            velocities[fall_end - 1]
-        ) < float(velocities[start]):
-            best_accel = seg_median if best_accel is None else min(best_accel, seg_median)
-    return best_accel
-
-
 def _resolve_support_state(
     *,
     explicit_depth_state: SupportState | None,
     pose_count: int,
     supported_count: int,
-    acceleration: float | None,
     fall_accel: float | None,
-    z_span_m: float,
 ) -> SupportState:
     if explicit_depth_state is not None:
         return explicit_depth_state
@@ -592,12 +552,7 @@ def _resolve_support_state(
         return SupportState.DISPROVED
     if supported_count * 2 >= pose_count:
         return SupportState.OBSERVED
-    is_free_fall = (
-        acceleration is not None
-        and acceleration <= _FREE_FALL_ACCEL_THRESHOLD_MPS2
-        and z_span_m >= 0.01
-    )
-    return SupportState.DISPROVED if is_free_fall else SupportState.UNKNOWN
+    return SupportState.UNKNOWN
 
 
 def _evaluate_entity_support(
@@ -617,31 +572,34 @@ def _evaluate_entity_support(
         fps_val = 10.0 if fps is None else fps
 
     poses = _sorted_unique_poses(entity)
-    acceleration, velocities, accels = _vertical_kinematics(poses, fps_val)
-    floor_trusted = floor_confidence >= _SUPPORT_CONFIDENCE_THRESHOLD or depth_evidence is None
+    acceleration, _, _ = _vertical_kinematics(poses, fps_val)
+    floor_trusted = (
+        floor_confidence >= SUPPORT_PHYSICS.support_confidence_min or depth_evidence is None
+    )
     floor_frames, entity_frames, elevated_frames = _classify_frame_support(
         entity, poses, bounds, floor_z_m=floor_z_m, floor_trusted=floor_trusted
     )
-    fall_accel = _sustained_fall_acceleration(poses, set(elevated_frames), velocities, accels)
+    elevated_set = set(elevated_frames)
+    times = [pose.frame_idx / max(fps_val, 1e-6) for pose in poses]
+    zs = [float(pose.position[2]) for pose in poses]
+    fall_accel = detect_sustained_free_fall_accel(
+        times, zs, [pose.frame_idx in elevated_set for pose in poses]
+    )
     free_fall = (acceleration is not None and abs(acceleration + 9.81) < 2.0) or (
         fall_accel is not None and abs(fall_accel + 9.81) < 2.0
     )
     explicit_depth_state = (
         depth_evidence.state
         if depth_evidence is not None
-        and depth_evidence.confidence >= _SUPPORT_CONFIDENCE_THRESHOLD
+        and depth_evidence.confidence >= SUPPORT_PHYSICS.support_confidence_min
         and depth_evidence.state in {SupportState.OBSERVED, SupportState.DISPROVED}
         else None
     )
-    z_values = [pose.position[2] for pose in poses]
-    z_span_m = (max(z_values) - min(z_values)) if z_values else 0.0
     support_state = _resolve_support_state(
         explicit_depth_state=explicit_depth_state,
         pose_count=len(poses),
         supported_count=len(floor_frames) + len(entity_frames),
-        acceleration=acceleration,
         fall_accel=fall_accel,
-        z_span_m=z_span_m,
     )
     if support_state == SupportState.DISPROVED or free_fall:
         unsupported_frames = list(elevated_frames)

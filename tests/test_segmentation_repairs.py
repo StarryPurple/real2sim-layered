@@ -836,3 +836,159 @@ def test_slowly_moving_occluder_admits_stationary_narrow_revealed_object() -> No
     assert len(confirmed) == 1
     assert provs == [InstanceProvenance.REVEALED]
     assert unconfirmed == []
+
+
+def test_no_max_instances_cap_admits_all_valid_objects_ordered_by_area() -> None:
+    """Default admission has no 6-entity cap and ranks large objects ahead of tiny slivers (0031)."""
+    h, w = 180, 320
+    fg_alphas: list[np.ndarray] = []
+    tracked: list[list[np.ndarray]] = []
+    for t in range(5):
+        parent = _rect_mask(h, w, 20, 70, 20 + 4 * t, 70 + 4 * t)
+        # Large uncaptured second cup (45x40 = 1800 px) visible across all 5 frames.
+        big_cup = _rect_mask(h, w, 90, 135, 160, 200)
+        # Three additional persistent objects so total exceeds legacy cap=3.
+        obj_a = _rect_mask(h, w, 20, 55, 220, 255)
+        obj_b = _rect_mask(h, w, 120, 155, 240, 275)
+        obj_c = _rect_mask(h, w, 120, 150, 40, 70)
+        fg = parent | big_cup | obj_a | obj_b | obj_c
+        fg_alphas.append(fg)
+        tracked.append([parent])
+
+    confirmed, _, unconfirmed = admit_residual_candidates(
+        fg_alphas, tracked, existing_instance_ids=["entity_0"]
+    )
+    assert len(confirmed) == 4
+    assert unconfirmed == []
+    # Largest persistent object (big_cup, 1800 px) is ranked first.
+    first_area = int(confirmed[0][0].sum())
+    assert first_area == 45 * 40
+
+
+def test_residual_linking_rejects_cross_screen_teleport_speckles() -> None:
+    """Distant unrelated speckles on different frames must not chain into a persistent track (0029)."""
+    h, w = 360, 640
+    fg_alphas: list[np.ndarray] = []
+    tracked: list[list[np.ndarray]] = []
+    parent = _rect_mask(h, w, 120, 220, 260, 360)
+    for t in range(4):
+        fg = parent.copy()
+        if t == 0:
+            fg[30:54, 40:64] = True  # top-left speckle (24x24 = 576 px)
+        elif t == 1:
+            fg[280:304, 540:564] = True  # bottom-right speckle >500 px away
+        fg_alphas.append(fg)
+        tracked.append([parent])
+
+    confirmed, _, unconfirmed = admit_residual_candidates(
+        fg_alphas, tracked, existing_instance_ids=["entity_0"]
+    )
+    assert confirmed == []
+    assert len(unconfirmed) == 2
+    assert all(cand.reason == "single_frame_unconfirmed" for cand in unconfirmed)
+
+
+def test_occlusion_cut_bridge_and_overlapping_sibling_suppress_false_splits() -> None:
+    """Visual occlusion by another entity (0010) or sibling overlap (0023) must not spawn splits."""
+    h, w = 120, 180
+    # Case 1: Peeler bar (entity_0) visually bisected by pear (entity_1) covering the gap.
+    occ_masks: list[list[np.ndarray]] = []
+    for t in range(4):
+        pear = _rect_mask(h, w, 35, 85, 70, 110)
+        peeler = _rect_mask(h, w, 50, 70, 20, 160)
+        if t >= 1:
+            peeler = peeler & ~pear  # cleanly bisected by pear across 40 px gap
+        occ_masks.append([peeler, pear])
+    out_ids, _, _, split_parent, split_frame = detect_topological_splits(
+        ["entity_0", "entity_1"],
+        {"entity_0": "orange peeler", "entity_1": "green pear"},
+        occ_masks,
+        list(range(4)),
+    )
+    assert out_ids == ["entity_0", "entity_1"]
+    assert split_parent == {}
+    assert split_frame is None
+
+    # Case 2: Card stack (entity_0) splits a second component directly overlapping tracked card (entity_1).
+    dup_masks: list[list[np.ndarray]] = []
+    for t in range(4):
+        stack = _rect_mask(h, w, 40, 80, 20, 70)
+        card = _rect_mask(h, w, 42, 78, 105, 150)
+        if t >= 1:
+            stack = stack | _rect_mask(h, w, 44, 76, 108, 148)
+        dup_masks.append([stack, card])
+    out_ids_2, _, _, split_parent_2, split_frame_2 = detect_topological_splits(
+        ["entity_0", "entity_1"],
+        {"entity_0": "card stack", "entity_1": "single gold card"},
+        dup_masks,
+        list(range(4)),
+    )
+    assert out_ids_2 == ["entity_0", "entity_1"]
+    assert split_parent_2 == {}
+    assert split_frame_2 is None
+
+
+def test_som_adjudication_records_attached_part_and_rejects_noise(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """SoM adjudication maps hinged lids to ATTACHED_PART and drops noise candidates (0019)."""
+    from real2sim_layered.schemas import TrackRelationKind, VlmConfig
+
+    h, w = 120, 160
+    frames = []
+    bag_scores = []
+    for _ in range(4):
+        rgba = np.zeros((h, w, 4), dtype=np.uint8)
+        rgba[60:105, 30:130] = (40, 80, 170, 255)  # entity_0 wipes bag
+        rgba[30:55, 55:105] = (230, 230, 235, 255)  # C0 flip-top lid (1250 px)
+        rgba[10:28, 12:30] = (90, 90, 90, 255)  # C1 background corner noise (324 px)
+        frames.append(rgba)
+        bag_scores.append([_rect_score(h, w, 60, 105, 30, 130, 0.92)])
+
+    case = _make_case(tmp_path, frames, case_id="0019_som_part")
+    tracker = GroundedSam2Tracker(
+        device="cpu",
+        vlm_config=VlmConfig(base_url="http://127.0.0.1:9/v1", model="mock-vlm"),
+    )
+    seeds = [
+        {
+            "label": "wipes package",
+            "sampled_pos": 0,
+            "box_px": (30.0, 60.0, 130.0, 105.0),
+            "confidence": 0.9,
+        }
+    ]
+    monkeypatch.setattr(tracker, "_discover_objects_vlm", lambda *_a, **_k: list(seeds))
+    monkeypatch.setattr(tracker, "_refine_seeds", lambda s, *_a, **_k: s)
+    monkeypatch.setattr(tracker, "_propagate_scores_video", lambda *_a, **_k: bag_scores)
+    monkeypatch.setattr(
+        tracker,
+        "_adjudicate_candidates_som",
+        lambda *_a, **_k: {
+            "C0": {
+                "candidate_id": "C0",
+                "verdict": "attached_part",
+                "label": "plastic flip lid",
+                "parent_entity_id": "entity_0",
+                "link_kind": "revolute_joint",
+            },
+            "C1": {
+                "candidate_id": "C1",
+                "verdict": "noise",
+                "label": "shadow",
+                "parent_entity_id": None,
+                "link_kind": None,
+            },
+        },
+    )
+
+    bundle = tracker.track(case)
+    assert bundle.instance_ids == ["entity_0", "entity_1"]
+    assert bundle.labels_by_instance["entity_1"] == "plastic flip lid"
+    rel = bundle.relations_by_instance["entity_1"]
+    assert rel.relation_kind == TrackRelationKind.ATTACHED_PART
+    assert rel.parent_entity_id == "entity_0"
+    assert rel.link_kind == "revolute_joint"
+    assert any(
+        c.reason == "som_rejected_noise" and not c.confirmed for c in bundle.unconfirmed_candidates
+    )
