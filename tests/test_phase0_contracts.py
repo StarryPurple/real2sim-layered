@@ -16,9 +16,9 @@ from real2sim_layered.schemas import (
     ConstitutiveKind,
     DistanceQuery,
     DistanceStatus,
-    DualTrackReport,
     EntitySpec,
     EvaluationBundle,
+    EvaluationReport,
     FactorizedSceneIR,
     Geometry3DMetrics,
     InterfaceKind,
@@ -105,7 +105,7 @@ def test_engine_agnostic_schema_models_roundtrip(tmp_path: Path) -> None:
         fscore_10pct=0.96,
         num_frames=12,
     )
-    report = DualTrackReport(
+    report = EvaluationReport(
         case_id="0005_brick_fall_2",
         regime=PhysicalRegime.RIGID,
         method_tag="layered",

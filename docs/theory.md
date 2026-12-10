@@ -1,124 +1,144 @@
-# Theoretical Architecture
+# Selective Real2Sim: Evidence-Gated Physics for Monocular 4D Interactions
 
-Status: working formulation (tier rules live in [docs/AGENTS.md](AGENTS.md); shipped implementation lives in [docs/architecture.md](architecture.md); bilingual Typst drafts live in [paper/theory.typ](../paper/theory.typ) and [paper/theory.zh.typ](../paper/theory.zh.typ)).
+> **Reading guide.** Above `---`: one-minute overview. Below `---`: the closed formal specification that guides implementation. Full proofs and positioning live in [paper/theory.typ](../paper/theory.typ); shipped code and schemas live in [architecture.md](architecture.md).
 
-## 1. Problem Formulation
+## Minimal Overview
 
-Given a monocular RGBA video $V = \{I_1, \dots, I_T\}$ observing dynamic multi-object interactions (with causal prefix $V_{1:t}$ at step $t$), our objective is to reconstruct an executable, perturbable, physically grounded 4D hybrid simulation scene:
+**Thesis.** Monocular hand–object video under-determines an executable physical scene: human forces are unobserved, depth is ambiguous along camera rays, objects split or become enclosed, and each solver covers only part of physics. Real2Sim should simulate only what it can defend with evidence it did not fit. **Selective Real2Sim** assigns each entity, per interaction interval, one mode (kinematic replay, driven playback, handover bridge, autonomous simulation) or a typed abstention.
 
-$$
-\mathcal{S} = \bigl(\mathcal{G}_{\mathrm{IR}},\, \mathcal{A},\, \Theta,\, X_{1:T},\, M_{1:T}\bigr),
-$$
+**Three gates** guard autonomous physics:
 
-where $\mathcal{G}_{\mathrm{IR}}$ is a canonical, engine-agnostic **Factorized Multi-View Scene IR** (`FactorizedSceneIR`), $\mathcal{A}$ denotes decoupled visual and collision assets (including pre-bisected sub-parts, interior-carved hollow shells, and coarse continuum cages), $\Theta$ denotes discrete material tiers and calibrated physical parameters, $X_{1:T}$ denotes continuous trajectories, and $M_{1:T}$ denotes per-entity, per-interval execution modes. Zero-shot evaluation targets **MVOIK-4D** (`with_gt`, $n = 30$ scenes).
+1. **Admissibility $\Psi$**: solver-independent penetration, floating, and mass-free energy-jump checks on exported meshes.
+2. **Tri-state evidence $\mathrm{obs\_ok}$**: unknown evidence yields `UNVERIFIABLE`, never consistency.
+3. **Held-out gain $\Delta_{\mathrm{phys}}$**: physics must beat kinematic interpolation on frames masked out of fitting.
 
-Prior monocular 4D paradigms exhibit three structural failure modes on composite multi-object interactions:
+**Two operators** turn kinematic evidence into dynamic state: $\Phi_{\mathrm{bridge}}$ solves SDF-feasible depth on each calibrated ray under an energy bound; interface surgery splits a parent while conserving mass and momentum.
 
-- **Visual-only 4D representations** (`HAT-4D`, `Topo-4DGS`) fit observed appearance without equations of motion, contact forces, or autonomous rollout; they degrade under $80\%$ prefix forecasting, external impulses, and zero human-in-the-loop guidance (`HIF=0`).
-- **Non-layered Real2Sim and deformable-mesh reconstruction pipelines** (global rigid simulation; deformable vertex-sequence methods such as `OVOW`, `arXiv:2606.31388v1`) split along opposite limits: global rigid pipelines assume monolithic rigid bodies, invariant topology, and unconditional physics activation—diverging on topological splits, rigidifying flexible sub-parts (e.g., backpack straps), and deadlocking inside enclosed cavities—while `OVOW` reconstructs deformable mesh sequences via direct vertex deformation without autonomous forward physics rollout, on-demand layered activation gating, or conditional physical verification across topological splits and enclosed cavities.
-- **One-shot VLMs and single-field estimators** (`PhysVerse`, blind zero-shot VLMs) miss discrete topological/containment transitions or exhibit severe uncalibrated overconfidence ($0.95$ confidence on misclassified regimes in local `Qwen3.5-4B` probes) when forced into mutually exclusive single-label buckets.
+**Capability-gated escalation.** `MuJoCo` is the CPU tier; `Newton 1.0` (Warp + MJWarp + VBD) is the high-performance GPU and cross-solver tier. Loaded continuum handover (`ContinuumHandoverState`) and non-planar peeling or cutting (`InterfaceSurgeryProtocol`) are first-class extension interfaces: v1 detects a missing capability, records it, and escalates once a covering backend registers.
 
-## 2. Two-Plane Orthogonal Entity/Part Scene IR
+**Evaluation** separates reconstruction $S_{\mathrm{recon}}$ from twin trust $S_{\mathrm{twin}}$ under risk–coverage (`AURC`) on all 30 MVOIK-4D `with_gt` cases, DexYCB, HOI4D, PhysTwin, and a cross-simulator synthetic suite. A VLM supplies phases and structural priors as ranked hypotheses that physics can veto.
 
-### Definition 1 (Factorized Multi-View Scene Graph)
+![Selective Real2Sim core architecture](figures/fig_mainline.png)
 
-Real-world interactions are cross-products of orthogonal physical axes whose natural granularity depends on the physical view. We model a scene as an **Entity $\to$ Part** hierarchy $\mathcal{G}_{\mathrm{IR}} = (\mathcal{E}, \mathcal{P}, \mathcal{C}_{\mathrm{IR}}, \mathcal{W})$ with entities $\mathcal{E} = \{e_1, \dots, e_N\}$, disjoint part partitions $\mathcal{P} = \bigsqcup_{i=1}^{N} \mathcal{P}(e_i)$, mechanics constraints $\mathcal{C}_{\mathrm{IR}}$, and handover windows $\mathcal{W}$, factorized across two strictly separated planes:
+---
 
-| Plane | Axis | Granularity | Domain |
-| :--- | :--- | :--- | :--- |
-| **Plane I (Ontology)** | **Topology** ($\tau_i$) | Entity & cross-entity edges | $\{\text{intact}, \text{detachable\_coupling}, \text{fission\_split}, \text{articulated\_joint}, \text{merging\_adhesion}\}$ |
-| **Plane I (Ontology)** | **Constitutive** ($\kappa_{i,j}$) | Part $p_{i,j} \in \mathcal{P}(e_i)$ | $\{\text{rigid}, \text{elastic\_solid}, \text{flexible\_1d\_2d}, \text{plastic\_or\_fracture}, \text{fluid\_or\_multiphysics}\}$ |
-| **Plane I (Ontology)** | **Interface** ($\eta_{i,j}$) | Part & internal edges | $\{\text{convex\_hull}, \text{hollow\_cavity}, \text{boundary\_attachment}, \text{friction\_support}\}$ |
-| **Plane I (Ontology)** | **Forcing** ($f_i(t)$) | Entity $\times$ interval | $\{\text{autonomous}, \text{agent\_grasp}, \text{tool\_mediated}, \text{self\_actuated}\}$ |
-| **Plane II (Epistemic)** | **Observability** ($o_i(t)$) | Entity $\times$ interval | $\{\text{fully\_visible}, \text{contact\_occluded}, \text{enclosed\_unobserved}\}$ |
-| **Plane II (Control)** | **Activation** ($M_i(t)$) | Entity $\times$ interval | Derived: $\{\mathrm{L0}_{\mathrm{OOD}}, \mathrm{L0}_{\mathrm{LG}}, \mathrm{L0}_{\mathrm{INF}}, \mathrm{L1}, \mathrm{L2}, \mathrm{L3}\}$ |
+# Formal Specification
 
-For heterogeneous detachment (`bag_detach`), a backpack entity $e_{\mathrm{bag}}$ acts as a **single separable entity** under $\tau$ (`detachable_coupling` to the carrier, persistent internal bonds) while decomposing under $\kappa$ into a stiff `shell_body` part and `flexible_1d_2d` strap parts anchored via permanent `boundary_attachment`. Dataset regime labels (`PhysicalRegime`) serve exclusively as external evaluation strata, never as internal routing bottlenecks.
+## 1. Problem
 
-### Definition 2 (Engine-Agnostic Mechanics Primitives & Lowering)
+From monocular RGB(A) video $V=\{I_t\}_{t=1}^{T}$, reconstruct $\mathcal S=(\mathcal G_{\mathrm{IR}},\Theta,X_{1:T},M,A)$: scene IR, parameters, trajectories, the per-entity-interval mode-and-reason map $M$ (Definition 2), and twin trust $A$ (§6). Reconstruction uses the full video and never forecasts unobserved human intent; fitting, gating, and evaluation evidence are pairwise disjoint (§4.3).
 
-Every constraint $c \in \mathcal{C}_{\mathrm{IR}}$ uses classical/continuum mechanics primitives rather than simulator-specific dialect:
+## 2. Factorized Scene IR
 
-$$
-\begin{aligned}
-\text{\texttt{bilateral\_coupling}}: &\quad g(q_A, q_B) = \mathbf{0} \in \mathbb{R}^6 \quad (t < t_{\mathrm{rel}}), \\
-\text{\texttt{cohesive\_interface}}: &\quad g_{\mathrm{coh}}(q_{p_1}, q_{p_2}) = \mathbf{0} \quad (t < t_{\mathrm{fis}}), \\
-\text{\texttt{boundary\_attachment}}: &\quad \mathbf{x}_v(t) = R_A(t)\,\bar{\mathbf{x}}_v + \mathbf{p}_A(t), \quad \forall v \in \mathcal{V}_{\mathrm{pin}}, \\
-\text{\texttt{revolute/prismatic\_joint}}: &\quad q_J \in [q_{\min}, q_{\max}] \text{ along axis } \hat{\mathbf{a}}, \\
-\text{\texttt{pairwise\_contact\_exclusion}}: &\quad \mathcal{M}_{\mathrm{excl}}(t) \ni (p_A, p_B) \text{ for } t \in W_k, \\
-\text{\texttt{hollow\_shell\_collider}}\ (\mathcal{H}_{\mathrm{cav}}): &\quad \Omega_{\mathrm{shell}} = \Omega_{\mathrm{outer}} \setminus \Omega_{\mathrm{inner}}.
-\end{aligned}
-$$
+**Definition 1.** $\mathcal G_{\mathrm{IR}}=(\mathcal E,\mathcal P,\mathcal R,\mathcal C,\mathcal E_{\mathrm{ev}},\mathcal H,\mathcal W)$:
 
-A physics backend $\mathcal{B}$ declares its capability set $(\mathcal{K}_{\mathcal{B}}, \mathcal{U}_{\mathcal{B}})$. Lowering $\mathcal{L}_{\mathcal{B}}: \mathcal{G}_{\mathrm{IR}} \to \mathcal{S}_{\mathcal{B}}$ executes if and only if $\mathcal{K}(\mathcal{G}_{\mathrm{IR}}) \subseteq \mathcal{K}_{\mathcal{B}}$ and $\mathcal{U}(\mathcal{G}_{\mathrm{IR}}) \subseteq \mathcal{U}_{\mathcal{B}}$; unsupported entities fail closed or abstain explicitly to $\mathrm{L0}_{\mathrm{OOD}}$.
+- $\mathcal E$: entities. Parts $p\in\mathcal P$ carry owner $\pi(p)$, constitutive class $\kappa(p)\in\{\texttt{rigid},\texttt{elastic\_solid},\texttt{flexible\_1d\_2d},\texttt{plastic\_or\_fracture},\texttt{fluid\_or\_multiphysics}\}$, interface $\iota(p)\in\{\texttt{solid},\texttt{hollow}\}$, watertight geometry $\Omega_p$, and parameters $\theta_p$.
+- $\mathcal R$: acyclic ownership $\rho(e)\in\{\texttt{indep},\texttt{attached}(e',c),\texttt{derived}(e',ev)\}$.
+- $\mathcal C$: timed constraints `bilateral_coupling`, `cohesive_interface`, `boundary_attachment`, `revolute`, `prismatic`. Contact exclusion exists only inside $\Phi_{\mathrm{bridge}}$.
+- $\mathcal E_{\mathrm{ev}}$: `fission`, `grasp_engage`, `grasp_release`, `occlusion_reveal`, `field_entry` events with parents and children.
+- $\mathcal H$ (`PhaseSpec`): intervals $I_1,\dots,I_n$ partitioning $[0,T]$ with forcing $f\in\{\texttt{autonomous},\texttt{agent\_grasp},\texttt{tool\_mediated},\texttt{self\_actuated}\}$, observability $o\in\{\texttt{fully\_visible},\texttt{contact\_occluded},\texttt{enclosed\_unobserved}\}$, and support $s\in\{\texttt{observed},\texttt{disproved},\texttt{unknown}\}$.
+- $\mathcal W$: handover windows $W_k=[t_k^-,t_k^+]$, one per driven-to-autonomous boundary.
 
-## 3. Causal Five-Stage Behavioral State Machine
+**Well-formedness.** Event times are interval boundaries; a `derived` child exists only after $\tau_{\mathrm{ev}}$, its matter belonging to the parent before; constraint endpoints are alive while the constraint is active. `derive_topology` computes topology deterministically from $(\mathcal C,\mathcal E_{\mathrm{ev}},\mathcal R)$; the VLM never outputs it.
 
-Every entity executes a strictly causal, bounded decision loop over prefix observations $V_{1:t}$:
+## 3. Capabilities, Backends, and Extension Interfaces
 
-1. **Stage 1 (Prefix Perception & Multi-View Lift)**: Frozen specialized $0.3\text{B}\text{--}4\text{B}$ modules (`SAM2`/`SAM3`, `MoGe`, `SAM 3D Objects` or `Hunyuan3D-2` + `PartField`) extract masks, trajectories, metric depth, 3D geometry $\mathcal{A}$, and Entity/Part graphs from $V_{1:t}$.
-2. **Stage 2 (Eligibility Gating, $\mathrm{N1}\text{--}\mathrm{N3}$)**:
-   - $\mathrm{N1}(e_i) \iff \forall p \in \mathcal{P}(e_i),\ \kappa_p \in \mathcal{K}_{\mathcal{B}}$; failure routes directly to $\mathrm{L0}_{\mathrm{OOD}}$.
-   - $\mathrm{N2}(e_i, t) \iff \neg\mathrm{carrier}(e_i) \land \bigl(f_i(t) \notin \{\text{agent\_grasp}, \text{tool\_mediated}\} \lor \mathrm{N3}(e_i, t)\bigr)$; locked intervals stay in $\mathrm{L1}$.
-   - $\mathrm{N3}(e_i, t)$ fires on release, fission onset, elastic compression, or anomalous occlusion without rigid push-away.
-3. **Stage 3 (Factorized IR Compilation & Lowering)**: A training-free zero-shot VLM reasoner instantiates $\mathcal{G}_{\mathrm{IR}}^{(0)}$ and compiles it via $\mathcal{L}_{\mathcal{B}}$.
-4. **Stage 4 (Discontinuity Handover $\mathrm{L2}: \Phi_{\mathrm{bridge}}$ & Competing Cavity Carving $\mathcal{H}_{\mathrm{cav}}$)**:
-   - *Observability-weighted 1-D camera-ray depth calibration* over blank window $W_k = [t_k^-, t_k^+]$:
+**Coverage.** $\mathcal K(e)=\{\kappa(p):\pi(p)=e\}$; $\mathcal U(e)$ holds the constraint kinds touching $e$ plus tokens `hollow_shell`, `continuum_loaded_handover`, and `nonplanar_interface`. Backend $\mathcal B$ declares $(\mathbb K_{\mathcal B},\mathbb U_{\mathcal B})$ and covers $e$ iff $\mathcal K(e)\subseteq\mathbb K_{\mathcal B}\wedge\mathcal U(e)\subseteq\mathbb U_{\mathcal B}$.
 
-$$
-\mathbf{p}_i(\lambda) = \mathbf{c}_{\mathrm{cam}} + \lambda \mathbf{r}_i, \qquad
-\lambda^\star = \arg\max_{\lambda \in \Lambda_{\mathrm{feas}}} \Bigl[ w(o_i)\,\mathrm{IoU}_{\mathrm{in}}(\mathbf{p}_i(\lambda)) + \bigl(1 - w(o_i)\bigr)\,S_{\mathrm{contact}}(\mathbf{p}_i(\lambda)) \Bigr],
-$$
+**Tiers.** `MuJoCo` 3.x (CPU: rigid, articulated, hollow) and `Newton 1.0` (GPU: MJWarp batched rollouts for CV folds and counterfactual probes; VBD for deformables). Each entity lowers to the lowest covering tier. Solver-private mechanics stay below lowering, and $\Psi$ reads only exported meshes, so verdicts compare across tiers.
 
-   with $w(\text{fully\_visible}) = 1.0$, $w(\text{contact\_occluded}) = 0.35$, and $w(\text{enclosed\_unobserved}) = 0.0$.
-   - *Part-consistent velocity de-spiking with rigid lever-arm correction*:
+**Restricted support.** $(e,a)\in\mathrm{LB}$ iff a persistent constraint or `attached` ownership links them, or $a$ occupies a hollow part of $e$. With $S_0$ the covered entities and $S_{j+1}=\{e\in S_j:\forall a,(e,a)\in\mathrm{LB}\Rightarrow a\in S_j\}$, the limit $\mathrm{supp}$ is reached within $|\mathcal E|$ steps; abstention propagates only along LB. A contact-only neighbour outside $\mathrm{supp}$ becomes a one-way prescribed-trajectory collider when it has a geometry proxy and a kinematic estimate; otherwise it is omitted with a diagnostic.
 
-$$
-\hat{\mathbf{v}}_i = \operatorname{median}_{s \in \mathcal{W}_{\mathrm{pre}}} \frac{\mathbf{p}_i(s + \Delta t) - \mathbf{p}_i(s)}{\Delta t} + \boldsymbol{\omega}_{\mathrm{carrier}} \times \mathbf{r}_{\mathrm{lever}}.
-$$
+**Escalation.** An uncovered entity receives `(L0, OOD)` listing its missing tokens. Registering a covering backend re-runs the decision on the unchanged IR.
 
-   - *Timeout-bounded signed-distance clearance & transactional write-back*: while $(p_A, p_B) \in \mathcal{M}_{\mathrm{excl}}$, verify $\phi_{AB}(q_t) \ge \epsilon(r_{\mathrm{cam}})$ within $\Delta n \le N_{\max}$. Passing commits $(q^\star, \dot{q}^\star)$ via `inject_state`; timeout or instability restores the pre-handover snapshot and exits to $\mathrm{L0}_{\mathrm{INF}}$.
-   - *Competing $\mathcal{H}_{\mathrm{cav}}$*: under `contact_occluded` / `enclosed_unobserved` without rigid push-away, `hollow_shell_collider` competes directly against `convex_hull` under prefix containment diagnostics.
-5. **Stage 5 (Occlusion-Aware Worthiness $\Delta_{\mathrm{phys}}$ & Bounded Diagnostic Refinement)**:
-   - Compare matched kinematic replay against autonomous physics rollout over interval $I_k$:
+**`ContinuumHandoverState`** $=(X,u,\dot u,\mathcal Q)$: rest mesh, nodal displacement and velocity, and provenance. Every provider must produce ray-consistent shapes that pass $\Psi$, including the energy bound. v1 provides the unloaded case: no driving contact on $[t_k-\Delta,t_k]$, posed-rest silhouette IoU $\ge\tau_{\mathrm{shape}}$, $u=RX+p-X$, and rigid-field $\dot u$. Otherwise the entity requires `continuum_loaded_handover`, served by a loaded-state $(u,\dot u)$ estimator on the Newton VBD tier.
 
-$$
-\Delta_{\mathrm{phys}}(I_k) = \mathcal{L}_{\mathrm{kin}}(I_k) - \mathcal{L}_{\mathrm{phys}}(I_k).
-$$
+**`InterfaceSurgeryProtocol`**: `estimate_interface` fits $\hat\Sigma$ from post-event child evidence; `apply` partitions and caps $\Omega_p^-$. Proposition 1 holds for any measurable partition, so conservation is a protocol-level guarantee. v1 ships a planar estimator (max-margin plane between back-projected child points); non-planar peel and cut estimators register under `nonplanar_interface`.
 
-   Visible intervals score input-view silhouette and contact residuals; `enclosed_unobserved` intervals substitute physical feasibility priors (zero interpenetration, support conservation) and causal re-emergence consistency.
-   - *Simulator-verified iterative refiner* ($r = 0, \dots, K$, $K \in \{2, 3\}$):
+## 4. Evidence
 
-$$
-\mathcal{G}_{\mathrm{IR}}^{(r+1)} = \mathcal{R}_{\mathrm{VLM}}\!\Bigl(\mathcal{G}_{\mathrm{IR}}^{(r)},\, \mathbf{d}\bigl(\mathcal{L}_{\mathcal{B}}(\mathcal{G}_{\mathrm{IR}}^{(r)})\bigr)\Bigr),
-$$
+### 4.1 Triggers and evidence sets
 
-   halting once consistency predicate $\Psi(\mathbf{d}) = 1$ (bounded penetration, floating ratio, handover velocity jump, zero cavity conflict, zero solver warnings). Final mode commitment:
+$\mathrm{N1}_i$: $i\in\mathrm{supp}$. $\mathrm{N2}_i(k)$: $f(i,k)=\texttt{autonomous}$; `self_actuated` counts as driven. $\mathrm{N3}_i(k)$: support `disproved`, a release or fission at the start of $I_k$, displacement $\ge\varepsilon_x$ or rotation $\ge\varepsilon_\theta$, or initial support gap $>\varepsilon_c$; observability never triggers. The evidence set $E_i(k)$ holds frames of $I_k$ with mask area $\ge a_{\min}$ and no occlusion, plus the first reveal frame after $I_k$.
 
-$$
-M_i(I_k) = \begin{cases}
-\mathrm{L3} & \text{if } \Psi(\mathbf{d}^{(r^\star)}) = 1 \text{ and } \Delta_{\mathrm{phys}}(I_k) > \delta, \\
-\mathrm{L0}_{\mathrm{LG}} & \text{if } \Psi(\mathbf{d}^{(r^\star)}) = 1 \text{ and } \Delta_{\mathrm{phys}}(I_k) \le \delta, \\
-\mathrm{L0}_{\mathrm{INF}} & \text{if } \Psi(\mathbf{d}^{(K)}) = 0 \text{ or clearance fails.}
-\end{cases}
-$$
+### 4.2 Held-out gain
 
-## 4. Asymmetric Model Sizing and Training-Free Priority
+$$\bar\ell(\hat x,t)=\min\Big(2,\;1-\mathrm{IoU}\big(\Pi(\hat x_t),m_t\big)+\|\pi(c(\hat x_t))-c_t^{\mathrm{obs}}\|_2/d_t\Big)$$
 
-- **Specialized perception & 3D/part backbones ($0.3\text{B}\text{--}4\text{B}$, frozen)**: `SAM2`, `MoGe`, `SAM 3D Objects` / `Hunyuan3D-2`, and `PartField` sit naturally in the $0.3\text{B}\text{--}4\text{B}$ band (comparable to task-pretrained visuomotor policies such as $\pi_{0.5}$) because dense tracking and 3D lifting are specialized feedforward tasks.
-- **Open-world physical reasoning & diagnostic refiner ($\ge 27\text{B}$ primary; $4\text{B} / 9\text{B} / 27\text{B}$ scaling curve)**: Offline per-scene factorization does not face $50\text{ Hz}$ control latency and fails under blind $4\text{B}$ zero-shot inference. Primary validation runs training-free with `Qwen3.5-27B`, paired with a $4\text{B} / 9\text{B} / 27\text{B}$ scaling ablation testing whether $K \in \{2, 3\}$ simulator diagnostics rescue smaller VLMs.
-- **No fast-layer neural dynamics training before falsification**: Analytical $\Phi_{\mathrm{bridge}}$ plus explicit solver equations replace learned flow-matching handover networks; distilling verified trajectories into a $4\text{B}\text{--}9\text{B}$ reasoner is deferred strictly until $\mathbf{H1}\text{--}\mathbf{H3}$ pass zero-shot evaluation.
+compares the rendered silhouette $\Pi$ with mask $m_t$ and normalizes centroid error by bbox diagonal $d_t$. Observable frames split into contiguous blocks $M_b$ ($\ge0.25$ s) with complementary fitting sets $F_b$. The kinematic predictor interpolates $F_b$ (PCHIP position, $C^1$ SO(3) Lie–Hermite orientation). The physics predictor initializes from $F_b$ via $\Phi_{\mathrm{bridge}}$, grid-fits friction and restitution on $F_b$, and rolls out open-loop. With $M=\bigcup_bM_b$ and moving-block-bootstrap $\widehat{\mathrm{SE}}$:
 
-## 5. Falsifiable Assumptions, Hypotheses, and Protocol
+$$\hat\Delta_i(k)=\frac{1}{|M|}\sum_{t\in M}\big[\bar\ell(\hat x^{\mathrm{kin}},t)-\bar\ell(\hat x^{\mathrm{phys}},t)\big],\qquad G_i(k)=\big[\hat\Delta-z_\alpha\widehat{\mathrm{SE}}>\delta\big]\vee\big[\Psi^{\mathrm{kin}}_i(k)=0\wedge\hat\Delta+z_\alpha\widehat{\mathrm{SE}}\ge-\delta\big].$$
 
-- **A1 (Factorized sufficiency)**: Two-plane orthogonal axes plus Entity/Part primitives express composite detachment, fission, containment, articulation, and rigid-flexible motion without mid-rollout remeshing — *Falsification*: composite scenes diverge or deadlock despite valid part geometry.
-- **A2 (Handover basin controllability)**: Observability-weighted $\Phi_{\mathrm{bridge}}$ with $\boldsymbol{\omega}\times\mathbf{r}$ de-spiking and state write-back lands transitions inside the solver stability basin — *Falsification*: no velocity-jump reduction or worse held-out IoU than direct switching.
-- **A3 (Diagnostic disambiguation)**: Structured simulator diagnostics resolve single-pass VLM overconfidence within $K \le 3$ rounds — *Falsification*: no consistency or held-out IoU gain over $K = 0$.
-- **H1–H3 *(open hypotheses)***: ($\mathbf{H1}$) beats `HAT-4D (HIF=0)`, `OVOW + physics`, and always-on rigid on Track A and Track B; ($\mathbf{H2}$) orthogonal Entity/Part beats single-label 5-way routing on composite interactions; ($\mathbf{H3}$) ablating $\Phi_{\mathrm{bridge}}$, $\mathcal{H}_{\mathrm{cav}}$, worthiness gating, or $K \in \{0, 1, 2\text{--}3\}$ degrades stability and forecasting.
-- **Leak-free dual-track evaluation (`MVOIK-4D/with_gt`, $n = 30$; 6-fixture fast conformance gate)**: *Track A ($100\%$ recon)* reports held-out `eval_0..eval_3` IoU/PSNR/LPIPS, normalized max penetration, floating ratio, handover velocity jump, impulse survival, and explicit $\mathrm{L0}$ accounting; *Track B ($80\%$ prefix forecast)* restricts all inference strictly to $V_{1:0.8T}$ (locked by tail-corruption invariance tests) and scores held-out tail frames with fixed lineage matching and missing-child penalties. Case names, ground-truth regime tags, and held-out views are stripped from inference.
+The second disjunct activates physics when replay is inadmissible (e.g. floating from depth error) and physics is not significantly worse in 2D.
 
-## 6. Evidence and Revision Trail
+### 4.3 Non-circularity
 
-- **Empirical records**: [.agents/records/](../.agents/records/README.md).
-- **Decision and falsification notes**: [.agents/notes/](../.agents/notes/README.md).
-- **Typst paper drafts (`i18n-en-zh`)**: [paper/theory.typ](../paper/theory.typ), [paper/theory.zh.typ](../paper/theory.zh.typ), [paper/theory.i18n.yaml](../paper/theory.i18n.yaml), and [paper/references.bib](../paper/references.bib).
+Gate evidence lies in the input video with $M_b\cap F_b=\varnothing$; evaluation evidence lies in held-out views, GT point clouds, and synthetic GT. Thresholds $(\tau_\cdot,\delta,z_\alpha)$ are calibrated on a synthetic subset disjoint from every evaluation scene. The final L3 rollout may refit on all frames without revisiting the verdict.
+
+### 4.4 Admissibility $\Psi$
+
+$\Psi$ queries exported posed meshes via BVH/SDF: $\phi_j$ is the signed distance to body $j$ (hollow parts use the shell solid), $\ell_i=\mathrm{Vol}_i^{1/3}$, and joint-adjacent parts are exempt.
+
+$$e_{\mathrm{pen},i}=\frac{1}{\ell_i}q_{0.99}\big\{\max(0,-\min_{j\ne i}\phi_j(x,\tau))\big\}_{x\in V_i(\tau),\tau\in I_k},\qquad e_{\mathrm{float},i}=\frac{|\{\tau:\mathrm{gap}_i>\varepsilon_c\wedge\|a_i-\mathbf g\|>\varepsilon_a\wedge\neg\mathrm{hand}_i\}|}{|I_k|},$$
+
+with $\mathrm{hand}_i$ from one fixed hand detector shared by all methods. At $W_k$, against a de-spiked reference estimated from fitting frames, with $\bar I_i=I_i/m_i$:
+
+$$e_{\mathrm{jump},i}=\max\Big(\frac{\|v_i^+-v_i^{\mathrm{ref}}\|}{\max(\|v_i^{\mathrm{ref}}\|,\sqrt{g\ell_i})},\;\Big|\frac{\Delta z_i}{\ell_i}+\frac{\|v_i^+\|^2-\|v_i^{\mathrm{ref}}\|^2+\omega_i^{+\top}\bar I_i\omega_i^+-\omega_i^{\mathrm{ref}\top}\bar I_i\omega_i^{\mathrm{ref}}}{2g\ell_i}\Big|\Big).$$
+
+The second term equals $|\Delta E_i|/(m_ig\ell_i)$ and is mass-free. $\Psi_i(k)=\mathrm{finite}\wedge\max_e e_{\cdot,i}/\tau_e\le1$, where $\mathrm{finite}$ (finite state, no reset) is the only solver-read quantity; $\Psi^{\mathrm{kin}}$ applies the same checker to replay.
+
+## 5. State-Transfer Operators
+
+**$\Phi_{\mathrm{bridge}}$.** Entity $i$ moves only on the ray $\mathbf p_i(\lambda)=\mathbf c+\lambda\hat{\mathbf r}_i$ from the calibrated camera centre through its mask centroid at $t_k^-$. Sphere tracing and bisection give a continuous feasible set and its solution, with $\sigma_i=\sigma_0/\max(w(o_i),\epsilon)$:
+
+$$\Lambda_i=\big\{\lambda\in[\lambda_{\min},\lambda_{\max}]:\min_{j\ne i,\,j\notin\mathrm{carrier}}\phi_j\big(\Omega_i(\mathbf p_i(\lambda),R_i)\big)\ge m_{\mathrm{clr}}\big\},\qquad\lambda_i^{*}=\arg\min_{\lambda\in\Lambda_i}\frac{(\lambda-\hat\lambda_i)^2}{\sigma_i^2}+w_E\Big[\max\Big(0,\frac{|\Delta E_i(\lambda)|}{m_ig\ell_i}-\tau_E\Big)\Big]^2.$$
+
+$\Lambda_i=\varnothing$ yields `INFEASIBLE`. Entities are placed by descending observation weight against placed obstacles, then pairwise clearance is rechecked; any failure rolls back the whole window. Carrier collision exemption is internal, bounded by `max_clearance_steps`, and ends at $\phi\ge m_{\mathrm{clr}}$ with collisions restored. A VLM-proposed coupling is accepted only if the co-motion residual $\max_{t\in E}[\|\Delta p_{ce}\|/\ell_e+\|\log\Delta R_{ce}\|]\le\tau_{\mathrm{co}}$. The operator never targets $\phi=0$, moves off-ray, or infers contact from 2D adjacency.
+
+**Proposition 1 (surgery).** If $\hat\Sigma$ splits uniform-density $\Omega_p^-$ into $\Omega_p^+,\Omega_c^+$ and $\mathcal N$ is a band around $\hat\Sigma$, then $(\Omega_p^+\setminus\mathcal N)\sqcup(\Omega_c^+\setminus\mathcal N)=\Omega_p^-\setminus\mathcal N$ and $m_p^++m_c^+=m_p^-$. Children initialized from the parent rigid field, $v_j^+=v^-+\omega^-\times(c_j-c^-)$ and $\omega_j^+=\omega^-$, conserve linear and angular momentum by the parallel-axis theorem. Children inherit the parent trajectory only before $t_{\mathrm{ev}}$.
+
+## 6. Decision, Trust, and Recheck
+
+**Definition 2.** $M_i(k)$ is the first matching row:
+
+| # | Condition | Output |
+| :--- | :--- | :--- |
+| 1 | $\neg\mathrm{N1}_i$ | `(L0, OOD)` with missing tokens |
+| 2 | $\neg\mathrm{N2}_i(k)$ | `(L1, DRIVEN)` |
+| 3 | $\neg\mathrm{N3}_i(k)$ | `(L0, LOW_GAIN)` |
+| 4 | $\Psi^{\mathrm{phys}}_i(k)=0$ after refinement, or bridge failure | `(L0, INFEASIBLE)` |
+| 5 | $E_i(k)=\varnothing$ | `(L0, UNVERIFIABLE)` |
+| 6 | $\neg\mathrm{obs\_ok}_i(k)$ | `(L0, INCONSISTENT)` |
+| 7 | $G_i(k)$ | `L3`; its $W_k$ is `L2` |
+| 8 | otherwise | `(L0, LOW_GAIN)` |
+
+Here $\mathrm{obs\_ok}_i(k)=[\max_{t\in E}\bar\ell(\hat x^{\mathrm{phys}},t)\le\tau_{\mathrm{obs}}(o)]\wedge[\max_{t\in E,\,\mathrm{conf}_R(t)\ge c}\angle(R^{\mathrm{phys}}_t,R^{\mathrm{obs}}_t)\le\tau_{\mathrm{rot}}(o)]$.
+
+**Proposition 2.** $M_i(k)$ is total and single-valued (first match plus fallback).
+
+**Twin trust.** $A_i=\mathrm{N1}_i\wedge\Psi^{\mathrm{phys}}_i\wedge\mathrm{obs\_ok}_i\wedge\mathcal U(i)\subseteq\mathbb U_{\mathcal B(i)}$, decoupled from $M_i$: an `L0/LOW_GAIN` entity may have $A_i=1$.
+
+**Recheck.** Under $\mathrm{L3}\succ\mathrm{L2}\succ\mathrm{L1}\succ\mathrm{L0}$, each coupled rollout of the committed mixed-mode scene collects L3 entities violating $\Psi$ or $\mathrm{obs\_ok}$ and lowers only the worst offender (ties by `entity_id`) to `INFEASIBLE` or `INCONSISTENT`, turning it into a prescribed collider.
+
+**Proposition 3.** The L3 count $P$ strictly decreases, so the recheck ends within $P^{(0)}+1\le|\mathcal E|n+1$ rollouts, and every surviving L3 entity satisfies $\Psi\wedge\mathrm{obs\_ok}$. The greedy fixpoint carries no maximality claim.
+
+**Bounded falsification.** The top $K\le3$ VLM-ranked hypotheses over $\{\iota,\kappa,\rho,\text{coupling}\}$ roll out over full intervals and are scored lexicographically by $J(h)=(\sum_i\Psi_i,-\sum\tilde e,\log\pi(h))$; best-so-far retention keeps $J$ non-decreasing.
+
+## 7. VLM Commonsense Compiler
+
+A zero-shot VLM emits `PhaseSpec` candidates refined by temporal cues (flow peaks, mask-area derivatives, contact proximity, split frames), Set-of-Mark ownership, and ranked priors over $\iota$, $\kappa$, coupling, and $\Theta^{(0)}$. Revisions see frames plus diagnostics and output only rankings or switches, never geometry or trajectories. Prompts are static and case-agnostic.
+
+## 8. Evaluation and Hypotheses
+
+- $S_{\mathrm{geo}}$: mean of available held-out $\mathrm{IoU}_{\mathrm{eval}}$, $(1+\mathrm{SSIM}_{\mathrm{mask}})/2$, and $F_{\mathrm{3D}}@5\%$ under frame-0 Sim(3) alignment.
+- $S_{\mathrm{phys}}=\mathbf{1}[\mathrm{finite}]\exp(-\tilde e_{\mathrm{pen}}-\tilde e_{\mathrm{float}}-\tilde e_{\mathrm{jump}})$ from the shared $\Psi$.
+- $S_{\mathrm{cf}}$ (only where $A_i=1$, else `NA`): analytic probes on real data (support removal, rest, impulse consistency) and intervention-trajectory error on synthetic data.
+
+$$S_{\mathrm{recon}}=100\sqrt{S_{\mathrm{geo}}S_{\mathrm{phys}}},\qquad S_{\mathrm{twin}}=100\,(S_{\mathrm{geo}}S_{\mathrm{phys}}S_{\mathrm{cf}})^{1/3}.$$
+
+$S_{\mathrm{recon}}$ covers all methods; $S_{\mathrm{twin}}$ covers executable methods only, reported with coverage $C$ and `AURC`. Data: all 30 MVOIK-4D `with_gt` cases, DexYCB, HOI4D, PhysTwin, and synthetic scenes whose GT comes from a simulator family disjoint from the tested backend. Results carry bootstrap 95% CIs and paired Wilcoxon tests.
+
+- **H1.** Selective Real2Sim beats `always_l1` on $S_{\mathrm{recon}}$ and `always_rigid` on risk at matched coverage; falsified if both fail on MVOIK-4D. Synthetic autonomous-versus-driven AUROC below 0.75 narrows the gate to admissibility only.
+- **H2.** Ownership plus `PhaseSpec` beats flat entity tables and single regime labels on composite scenes.
+- **H3.** Ablating $\Phi_{\mathrm{bridge}}$, hollow competition, any gate, or the recheck degrades respectively $e_{\mathrm{jump}}$, container $e_{\mathrm{pen}}$, `AURC`, or coupled stability beyond bootstrap CIs.
+- **H4.** Entities with uncovered capabilities receive `L0_OOD` naming the correct token; registering a covering backend changes only their verdicts.

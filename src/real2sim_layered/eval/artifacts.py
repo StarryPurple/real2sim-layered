@@ -12,14 +12,14 @@ import numpy as np
 from PIL import Image, ImageDraw
 from pydantic import BaseModel, Field
 
-from real2sim_layered.eval.dual_track import format_dual_track_markdown
 from real2sim_layered.eval.metrics import compute_frame_visual_metrics
+from real2sim_layered.eval.protocol import format_evaluation_markdown
 from real2sim_layered.schemas import (
     ActivationMode,
     BackendArtifact,
     CameraDepthBundle,
     DiagnosticRevision,
-    DualTrackReport,
+    EvaluationReport,
     FactorizedSceneIR,
     InstanceTrackBundle,
     LiftedAssetBundle,
@@ -402,7 +402,7 @@ def export_orthogonal_debug_video_mp4(
 def _diagnostic_text(
     committed_modes: dict[str, ActivationMode],
     diagnostics: PhysicsDiagnostics | None,
-    report: DualTrackReport | None,
+    report: EvaluationReport | None,
 ) -> str:
     lines = [
         "Physics diagnostics",
@@ -417,8 +417,7 @@ def _diagnostic_text(
             if isinstance(value, (bool, int, float, str))
         )
     if report is not None:
-        lines.append(f"Track A available: {report.recon_available}")
-        lines.append(f"Track B available: {report.prefix_forecast is not None}")
+        lines.append(f"Recon available: {report.recon_available}")
     return "\n".join(lines)
 
 
@@ -429,7 +428,7 @@ def export_diagnostic_contact_sheet(
     case_id: str,
     committed_modes: dict[str, ActivationMode],
     diagnostics: PhysicsDiagnostics | None,
-    report: DualTrackReport | None,
+    report: EvaluationReport | None,
     out_path: Path,
 ) -> Path:
     """Write sampled paired views, per-frame silhouette IoU, and physics diagnostics."""
@@ -560,7 +559,7 @@ def export_case_artifacts(
     out_dir: Path,
     *,
     stages: CaseStageArtifacts,
-    report: DualTrackReport,
+    report: EvaluationReport,
     gt_views: dict[str, list[np.ndarray]],
     pred_views: dict[str, list[np.ndarray]],
     mjcf_xml: str | None = None,
@@ -589,7 +588,7 @@ def export_case_artifacts(
     paths.execution_result_json.write_text(
         json.dumps(stages.execution_result, indent=2), encoding="utf-8"
     )
-    paths.report_md.write_text(format_dual_track_markdown([report]) + "\n", encoding="utf-8")
+    paths.report_md.write_text(format_evaluation_markdown([report]) + "\n", encoding="utf-8")
     _persist_backend_artifacts(paths, mjcf_xml, extra.backend_artifacts)
     shadow_by_view = extra.shadow_transmittance or {}
     for name, frames in sorted(pred_views.items()):

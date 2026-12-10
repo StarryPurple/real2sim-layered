@@ -161,8 +161,6 @@ def test_reconstruct_case_exports_real_stages_and_media(dataset: Path, tmp_path:
     assert model.nbody > 1
     report = json.loads(paths.report_json.read_text())
     assert report["recon_available"] is True
-    assert report["prefix_forecast"]["cutoff_frame"] == 8
-    assert report["prefix_forecast"]["tail_frames_scored"] == 2
     assert CASE_ID in paths.report_md.read_text()
     assert paths.contact_sheet_png is not None
     with Image.open(paths.contact_sheet_png) as sheet:
@@ -178,16 +176,13 @@ def test_reconstruct_case_exports_real_stages_and_media(dataset: Path, tmp_path:
     _assert_video(paths.input_comparison_video_mp4, 3)
     assert paths.debug_orthogonal_video_mp4 is not None
     _assert_video(paths.debug_orthogonal_video_mp4, 3)
-    prefix_stages = json.loads((root / "prefix_forecast" / "stages.json").read_text())
-    assert prefix_stages["tracks"]["cutoff_frame"] == 8
-    assert prefix_stages["ir_initial"]["num_frames"] == 8
 
 
-def test_eval_dual_track_writes_summary(dataset: Path, tmp_path: Path) -> None:
+def test_eval_benchmark_writes_summary(dataset: Path, tmp_path: Path) -> None:
     output = tmp_path / "benchmark"
     process = _run_cli(
         [
-            "eval-dual-track",
+            "eval-benchmark",
             "--profile",
             str(PROFILE),
             "--case",
@@ -204,11 +199,10 @@ def test_eval_dual_track_writes_summary(dataset: Path, tmp_path: Path) -> None:
         ]
     )
     assert process.returncode == 0, process.stdout + process.stderr
-    summary = json.loads((output / "summary_dual_track.json").read_text())
+    summary = json.loads((output / "summary_benchmark.json").read_text())
     assert [report["case_id"] for report in summary] == [CASE_ID]
     assert summary[0]["recon_available"] is False
-    assert summary[0]["prefix_forecast"] is None
-    assert CASE_ID in (output / "summary_dual_track.md").read_text()
+    assert CASE_ID in (output / "summary_benchmark.md").read_text()
     paths = CaseArtifactPaths.model_validate_json(
         (output / CASE_ID / "artifact_paths.json").read_text()
     )
@@ -217,90 +211,6 @@ def test_eval_dual_track_writes_summary(dataset: Path, tmp_path: Path) -> None:
     assert paths.contact_sheet_png is None
     assert paths.mjcf_xml is not None
     assert paths.mjcf_xml.is_file()
-
-
-def test_full_prefix_pipeline_is_invariant_to_tail_corruption(
-    dataset: Path, tmp_path: Path
-) -> None:
-    program = """
-import sys
-from pathlib import Path
-import numpy as np
-from real2sim_layered.agent import load_pipeline_profile
-from real2sim_layered.cli import ReconstructionOptions, reconstruct_prefix_forecast
-from real2sim_layered.eval import run_leak_free_prefix_check
-from real2sim_layered.tools import load_case
-
-case = load_case(Path(sys.argv[1]), '0004_brick_fall_1')
-profile = load_pipeline_profile(Path(sys.argv[2]))
-options = ReconstructionOptions(num_steps=4, max_frames=3)
-output = Path(sys.argv[3])
-calls = []
-def forecast(prefix):
-    assert len(prefix) == 8
-    stages, views = reconstruct_prefix_forecast(case, profile, options, output)
-    assert stages.tracks.cutoff_frame == 8
-    assert stages.ir_initial.num_frames == 8
-    assert all(index < 8 for index in stages.tracks.frame_indices)
-    assert set(views) == {'input', 'eval_0', 'eval_1', 'eval_2', 'eval_3'}
-    assert all(len(frames) == 2 for frames in views.values())
-    calls.append(1)
-    return {'stages': stages.model_dump(mode='json'), 'views': views}
-valid, clean = run_leak_free_prefix_check(forecast, case.input_frames)
-assert valid and len(calls) == 2
-for path in case.input_frames[8:]:
-    path.write_bytes(b'corrupted held-out frame')
-for paths in case.eval_views.values():
-    for path in paths:
-        path.write_bytes(b'GT must never enter prefix inference')
-corrupted = forecast(case.input_frames[:8])
-assert clean['stages'] == corrupted['stages']
-for name in clean['views']:
-    for expected, actual in zip(clean['views'][name], corrupted['views'][name], strict=True):
-        np.testing.assert_array_equal(expected, actual)
-"""
-    process = subprocess.run(
-        [sys.executable, "-c", program, str(dataset), str(PROFILE), str(tmp_path / "forecast")],
-        cwd=REPO_ROOT,
-        env={**os.environ, "PYTHONPATH": str(REPO_ROOT / "src"), "MUJOCO_GL": "egl"},
-        capture_output=True,
-        text=True,
-        timeout=180,
-        check=False,
-    )
-    assert process.returncode == 0, process.stdout + process.stderr
-
-
-def test_prefix_only_never_reads_tail_or_eval_frames(dataset: Path, tmp_path: Path) -> None:
-    for directory in (dataset / "with_gt" / "eval_gt" / CASE_ID).iterdir():
-        for path in directory.glob("*.png"):
-            path.write_bytes(b"unreadable eval GT")
-    input_dir = dataset / "with_gt" / "input" / CASE_ID
-    for index in (8, 9):
-        (input_dir / f"{index:04d}.png").write_bytes(b"unreadable tail")
-    output = tmp_path / "prefix"
-    process = _run_cli(
-        [
-            "reconstruct-case",
-            "--profile",
-            str(PROFILE),
-            "--case",
-            CASE_ID,
-            "--dataset-root",
-            str(dataset),
-            "--out-dir",
-            str(output),
-            "--prefix-only",
-            "--num-steps",
-            "3",
-            "--max-frames",
-            "2",
-            "--no-render",
-        ]
-    )
-    assert process.returncode == 0, process.stdout + process.stderr
-    initial = json.loads((output / CASE_ID / "03_factorized_ir" / "ir_initial.json").read_text())
-    assert initial["num_frames"] == 8
 
 
 def test_rgba_composite_preserves_pixels_and_pads_odd_dimensions() -> None:
@@ -389,7 +299,6 @@ def test_asset_cache_reuses_perception_and_isolates_prefix(
         num_steps=10,
         max_frames=4,
         no_render=True,
-        skip_track_b=True,
         asset_cache_dir=cache_dir,
     )
     reconstruct_case_pipeline(case, profile, tmp_path / "run1", options=opts_a)
@@ -397,21 +306,9 @@ def test_asset_cache_reuses_perception_and_isolates_prefix(
     # Second full-length run must reuse cached perception/depth/assets.
     reconstruct_case_pipeline(case, profile, tmp_path / "run2", options=opts_a)
     assert lift_calls == 1
-    # 80% prefix run MUST miss the full-length cache (leak-free isolation).
-    opts_b = ReconstructionOptions(
-        num_steps=10,
-        max_frames=4,
-        no_render=True,
-        prefix_only=True,
-        skip_track_b=True,
-        asset_cache_dir=cache_dir,
-    )
-    reconstruct_case_pipeline(case, profile, tmp_path / "run3_prefix", options=opts_b)
-    assert lift_calls == 2
     slot_names = sorted(p.name for p in cache_dir.iterdir() if p.is_dir())
-    assert len(slot_names) == 2
+    assert len(slot_names) == 1
     assert any("__f10__" in name for name in slot_names)
-    assert any("__f8__" in name for name in slot_names)
 
 
 def test_baseline_modes_and_calibrated_input_iou(dataset: Path, tmp_path: Path) -> None:
@@ -431,7 +328,6 @@ def test_baseline_modes_and_calibrated_input_iou(dataset: Path, tmp_path: Path) 
         options=ReconstructionOptions(
             num_steps=10,
             max_frames=3,
-            skip_track_b=True,
             asset_cache_dir=cache_dir,
             baseline_mode="always_rigid",
         ),
@@ -449,7 +345,6 @@ def test_baseline_modes_and_calibrated_input_iou(dataset: Path, tmp_path: Path) 
             num_steps=10,
             max_frames=3,
             no_render=True,
-            skip_track_b=True,
             asset_cache_dir=cache_dir,
             baseline_mode="always_l1",
         ),
@@ -498,7 +393,6 @@ def test_cache_only_fails_closed_on_empty_cache_and_reads_warm_v2_without_writes
         num_steps=8,
         max_frames=3,
         no_render=True,
-        skip_track_b=True,
         asset_cache_dir=cache_dir,
     )
     reconstruct_case_pipeline(case, profile, tmp_path / "warm_build", options=warm_opts)
@@ -547,7 +441,6 @@ def test_cache_only_fails_closed_on_empty_cache_and_reads_warm_v2_without_writes
         num_steps=8,
         max_frames=3,
         no_render=True,
-        skip_track_b=True,
         asset_cache_dir=tmp_path / "empty_cache",
         cache_only=True,
     )
@@ -560,7 +453,6 @@ def test_cache_only_fails_closed_on_empty_cache_and_reads_warm_v2_without_writes
         num_steps=8,
         max_frames=3,
         no_render=True,
-        skip_track_b=True,
         asset_cache_dir=None,
         cache_only=True,
     )
@@ -573,7 +465,6 @@ def test_cache_only_fails_closed_on_empty_cache_and_reads_warm_v2_without_writes
         num_steps=8,
         max_frames=3,
         no_render=True,
-        skip_track_b=True,
         asset_cache_dir=cache_dir,
         cache_only=True,
     )
@@ -618,7 +509,7 @@ def test_p0_nine_case_manifest_and_cli_cases_file_and_cache_only_flag(
     empty_cache = tmp_path / "cli_empty_cache"
     failed = _run_cli(
         [
-            "eval-dual-track",
+            "eval-benchmark",
             "--profile",
             str(PROFILE),
             "--cases-file",
@@ -635,7 +526,6 @@ def test_p0_nine_case_manifest_and_cli_cases_file_and_cache_only_flag(
             "--max-frames",
             "2",
             "--no-render",
-            "--skip-track-b",
         ]
     )
     assert failed.returncode == 1
@@ -644,7 +534,7 @@ def test_p0_nine_case_manifest_and_cli_cases_file_and_cache_only_flag(
     # Populate cache via --cases-file, then re-run with --cache-only and succeed.
     warmed = _run_cli(
         [
-            "eval-dual-track",
+            "eval-benchmark",
             "--profile",
             str(PROFILE),
             "--cases-file",
@@ -660,13 +550,12 @@ def test_p0_nine_case_manifest_and_cli_cases_file_and_cache_only_flag(
             "--max-frames",
             "2",
             "--no-render",
-            "--skip-track-b",
         ]
     )
     assert warmed.returncode == 0, warmed.stdout + warmed.stderr
     cached_ok = _run_cli(
         [
-            "eval-dual-track",
+            "eval-benchmark",
             "--profile",
             str(PROFILE),
             "--cases-file",
@@ -683,7 +572,6 @@ def test_p0_nine_case_manifest_and_cli_cases_file_and_cache_only_flag(
             "--max-frames",
             "2",
             "--no-render",
-            "--skip-track-b",
         ]
     )
     assert cached_ok.returncode == 0, cached_ok.stdout + cached_ok.stderr

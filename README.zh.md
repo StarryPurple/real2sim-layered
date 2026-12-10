@@ -35,11 +35,11 @@ python -m real2sim_layered.cli reconstruct-case \
   --out-dir outputs/smoke_run
 ```
 
-5. 启动 `Qwen/Qwen3.5-27B` 并执行 GPU 网格重建与防泄漏双轨评测（Track A 100% 重建 + Track B 80% 前缀续演）：
+5. 启动 `Qwen/Qwen3.5-27B` 并执行 GPU 网格重建与全片闭环基准评测：
 
 ```sh
 python scripts/serve_vlm.py --model Qwen/Qwen3.5-27B --device cuda:0 --port 8000 --no-proxy
-python -m real2sim_layered.cli eval-dual-track \
+python -m real2sim_layered.cli eval-benchmark \
   --profile configs/profiles/hunyuan3d_qwen27b_mujoco.yaml \
   --probe --device cuda:1 --vlm-url http://127.0.0.1:8000/v1 \
   --out-dir outputs/qwen27b_hunyuan3d_probe
@@ -58,8 +58,8 @@ src/real2sim_layered/  核心 Python 包（schemas、tools、sim、agent、eval�
 configs/profiles/      零默认显式管线配置 YAML
 scripts/               env.sh、check_env.py、download_mvoik4d.py、serve_vlm.py
 tests/                 自动化 pytest 测试套件
-docs/                  文档规范（AGENTS.md）与中英双语架构及工作理论
-paper/                 中英双语 Typst 论文理论草稿（theory.typ、theory.zh.typ）与配图
+docs/                  文档规范（AGENTS.md）、中英双语架构与工作理论及配图
+paper/                 投稿级中英双语 Typst 完整数理理论稿（theory.typ、theory.zh.typ）
 .config/devcraft.toml  统一 devcraft [docs] + [env] 仓库契约
 ROADMAP.md             已确认的近期任务看板
 basic_instruction.md   原始中文课题说明
@@ -71,6 +71,6 @@ basic_instruction.md   原始中文课题说明
 
 - [AGENTS.md](AGENTS.md)：常驻协作规则与验证命令。
 - [docs/architecture.zh.md](docs/architecture.zh.md)（[EN](docs/architecture.md)）：模块边界、不变式与配置契约。
-- [docs/theory.zh.md](docs/theory.zh.md)（[EN](docs/theory.md)）：演进中的理论架构与可证伪假设（Typst 稿：[paper/theory.zh.typ](paper/theory.zh.typ)、[paper/theory.typ](paper/theory.typ)）。
+- [docs/theory.zh.md](docs/theory.zh.md)（[EN](docs/theory.md)）：指导实现的精简理论规范（完整证明与投稿级论文稿：[paper/theory.zh.typ](paper/theory.zh.typ)、[paper/theory.typ](paper/theory.typ)）。
 - [.config/devcraft.toml](.config/devcraft.toml)：共享文档门禁与本地资源契约。
 - [ROADMAP.md](ROADMAP.md)：近期任务看板。

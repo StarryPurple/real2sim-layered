@@ -25,7 +25,6 @@ from real2sim_layered.tools.mvoik4d import (
     load_probe_cases,
     load_rgba_frame,
     sample_frame_indices,
-    truncate_case_prefix,
 )
 from real2sim_layered.tools.pose_6dof import IdentityPoseTracker, NativeSo3PoseTracker
 from real2sim_layered.tools.reasoners import (
@@ -80,5 +79,4 @@ __all__ = [
     "load_probe_cases",
     "load_rgba_frame",
     "sample_frame_indices",
-    "truncate_case_prefix",
 ]

@@ -22,11 +22,6 @@ from real2sim_layered.eval.camera_align import (
     align_eval_camera_frame0,
     compute_frame0_and_dynamic_iou,
 )
-from real2sim_layered.eval.dual_track import (
-    DualTrackRunMeta,
-    assemble_dual_track_report,
-    format_dual_track_markdown,
-)
 from real2sim_layered.eval.metrics import compute_masked_ssim, evaluate_multiview_rgba
 from real2sim_layered.eval.metrics_3d import (
     apply_sim3,
@@ -34,6 +29,11 @@ from real2sim_layered.eval.metrics_3d import (
     evaluate_3d_sequence,
     fit_frame0_sim3,
     load_ply_xyz,
+)
+from real2sim_layered.eval.protocol import (
+    EvaluationRunMeta,
+    assemble_evaluation_report,
+    format_evaluation_markdown,
 )
 from real2sim_layered.schemas import (
     ActivationMode,
@@ -320,7 +320,7 @@ def test_fit_frame0_sim3_and_evaluate_3d_sequence_detects_dynamic_drift(tmp_path
     assert drifted_metrics.chamfer_l2_norm > exact_metrics.chamfer_l2_norm + 0.08
     assert drifted_metrics.dynamic_centroid_drift_norm > 0.15
 
-    # Explicit pre-locked frame0_sim3 (e.g., Track B tail scoring) must be respected without refitting.
+    # Explicit pre-locked frame0_sim3 must be respected without refitting.
     tail_metrics = evaluate_3d_sequence(
         pred_seq_drifted[2:], gt_seq[2:], frame0_sim3=(scale, rot, trans)
     )
@@ -399,7 +399,7 @@ def test_shadow_compositing_and_generic_backend_artifact_export(tmp_path: Path) 
         width=16,
         height=16,
     )
-    report = assemble_dual_track_report(
+    report = assemble_evaluation_report(
         case,
         method_tag="test",
         committed_modes={"box": ActivationMode.L3_AUTONOMOUS},
@@ -444,7 +444,7 @@ def test_shadow_compositing_and_generic_backend_artifact_export(tmp_path: Path) 
     assert paths.real_bg_composite_video_mp4.is_file()
 
 
-def test_assemble_dual_track_report_populates_ssim_camera_mode_and_3d_metrics() -> None:
+def test_assemble_evaluation_report_populates_ssim_camera_mode_and_3d_metrics() -> None:
     frame = np.zeros((32, 32, 4), dtype=np.float32)
     frame[8:24, 8:24] = (0.3, 0.7, 0.5, 1.0)
     case = MvoikCase(
@@ -466,13 +466,13 @@ def test_assemble_dual_track_report_populates_ssim_camera_mode_and_3d_metrics() 
         frame0_align_chamfer=0.018,
         num_frames=2,
     )
-    report = assemble_dual_track_report(
+    report = assemble_evaluation_report(
         case,
         method_tag="layered",
         committed_modes={"brick": ActivationMode.L3_AUTONOMOUS},
         recon_pred_by_view={"input": [frame, frame], "eval_0": [frame, frame]},
         recon_gt_by_view={"input": [frame, frame], "eval_0": [frame, frame]},
-        meta=DualTrackRunMeta(
+        meta=EvaluationRunMeta(
             backend_id="mujoco",
             eval_camera_mode="frame0_aligned",
             eval_frame0_align_iou=0.92,
@@ -489,7 +489,7 @@ def test_assemble_dual_track_report_populates_ssim_camera_mode_and_3d_metrics() 
     assert report.eval_dynamic_iou == pytest.approx(0.84)
     assert report.geometry_3d == geom
 
-    md = format_dual_track_markdown([report])
+    md = format_evaluation_markdown([report])
     lines = md.splitlines()
     assert len(lines) == 3
     pipes = [line.replace(r"\|", "").count("|") for line in lines]

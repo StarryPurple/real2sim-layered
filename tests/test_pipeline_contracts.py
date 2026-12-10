@@ -12,7 +12,6 @@ from real2sim_layered import cli
 from real2sim_layered.cli import (
     ReconstructionOptions,
     reconstruct_case_pipeline,
-    reconstruct_prefix_forecast,
 )
 from real2sim_layered.schemas import (
     MvoikCase,
@@ -23,9 +22,7 @@ from real2sim_layered.schemas import (
 from real2sim_layered.tools import (
     build_evaluation_bundle,
     build_observation_scope,
-    compute_prefix_content_sha256,
     load_case,
-    truncate_case_prefix,
 )
 
 
@@ -113,53 +110,6 @@ def test_observation_scope_and_evaluation_bundle_strict_separation(tmp_path: Pat
     case.input_frames[0].write_bytes(case.input_frames[0].read_bytes() + b"x")
     assert build_observation_scope(case, cutoff_frame=8).prefix_sha256 != scope.prefix_sha256
 
-    # truncate_case_prefix drops both eval_views and gt_ply_frames.
-    truncated, cutoff = truncate_case_prefix(case, 0.8)
-    assert cutoff == 8
-    assert truncated.eval_views == {}
-    assert truncated.gt_ply_frames == []
-
-
-def test_track_b_cold_and_warm_cache_invariance_to_tail_eval_and_ply_corruption(
-    tmp_path: Path,
-) -> None:
-    case = _build_synthetic_mvoik_dataset(tmp_path / "ds")
-    profile = _smoke_profile(pose_tracker="identity")
-    cache_dir = tmp_path / "shared_cache"
-    opts = ReconstructionOptions(
-        num_steps=20,
-        max_frames=6,
-        no_render=True,
-        asset_cache_dir=cache_dir,
-    )
-
-    # 1. Cold-cache clean run.
-    stages_clean, _ = reconstruct_prefix_forecast(case, profile, opts, tmp_path / "run_cold_clean")
-    clean_sha = compute_prefix_content_sha256(case.input_frames[:8])
-
-    # 2. Corrupt tail input frames [8:], ALL eval_views, and ALL gt_ply_frames.
-    for path in [*case.input_frames[8:], *case.eval_views["eval_0"], *case.gt_ply_frames]:
-        path.write_bytes(b"CORRUPTED_TAIL_OR_GT_PAYLOAD")
-
-    # 3. Warm-cache corrupted run must hit exact same content-addressed prefix cache & stay bit-identical.
-    stages_warm_corrupt, _ = reconstruct_prefix_forecast(
-        case, profile, opts, tmp_path / "run_warm_corrupt"
-    )
-    assert stages_warm_corrupt.ir_final.model_dump_json() == stages_clean.ir_final.model_dump_json()
-
-    # 4. Cold-cache corrupted run (fresh empty cache dir) must ALSO remain bit-identical.
-    opts_cold2 = ReconstructionOptions(
-        num_steps=20,
-        max_frames=6,
-        no_render=True,
-        asset_cache_dir=tmp_path / "fresh_cache_corrupt",
-    )
-    stages_cold_corrupt, _ = reconstruct_prefix_forecast(
-        case, profile, opts_cold2, tmp_path / "run_cold_corrupt"
-    )
-    assert stages_cold_corrupt.ir_final.model_dump_json() == stages_clean.ir_final.model_dump_json()
-    assert compute_prefix_content_sha256(case.input_frames[:8]) == clean_sha
-
 
 def test_cli_uses_backend_protocol_and_exports_generic_artifacts_and_3d_metrics(
     tmp_path: Path,
@@ -177,7 +127,6 @@ def test_cli_uses_backend_protocol_and_exports_generic_artifacts_and_3d_metrics(
         options=ReconstructionOptions(
             num_steps=20,
             max_frames=4,
-            skip_track_b=True,
             asset_cache_dir=tmp_path / "cache",
         ),
     )

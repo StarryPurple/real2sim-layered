@@ -427,24 +427,8 @@ class DiagnosticRevision(BaseModel):
     resolved: bool = False
 
 
-class PrefixForecastMetrics(BaseModel):
-    """Strict prefix-only (80%) autonomous tail forecasting metrics."""
-
-    prefix_ratio: float = Field(default=0.8, gt=0.0, lt=1.0)
-    cutoff_frame: int = Field(ge=1)
-    tail_frames_scored: int = Field(default=0, ge=0)
-    tail_mean_iou: float = Field(default=0.0, ge=0.0, le=1.0)
-    tail_masked_psnr_db: float = 0.0
-    tail_patch_cosine_sim: float = Field(default=0.0, ge=-1.0, le=1.0)
-    expected_child_count: int = Field(default=1, ge=0)
-    matched_child_count: int = Field(default=0, ge=0)
-    missing_child_penalty: float = Field(default=0.0, ge=0.0)
-    penalized_tail_score: float = 0.0
-    tail_3d_chamfer_norm: float | None = Field(default=None, ge=0.0)
-
-
-class DualTrackReport(BaseModel):
-    """Leak-free dual-track benchmark report (100% recon + 80% prefix forecast)."""
+class EvaluationReport(BaseModel):
+    """Full-video reconstruction and physics evaluation report for one scene."""
 
     case_id: str
     regime: PhysicalRegime
@@ -466,7 +450,6 @@ class DualTrackReport(BaseModel):
     recon_patch_cosine_sim: float = Field(default=0.0, ge=-1.0, le=1.0)
     geometry_3d: Geometry3DMetrics | None = None
     physics: PhysicsDiagnostics | None = None
-    prefix_forecast: PrefixForecastMetrics | None = None
     refinement_rounds: int = Field(default=0, ge=0)
     plugin_shift_warnings: list[str] = Field(default_factory=list)
     wall_time_s: float = Field(default=0.0, ge=0.0)

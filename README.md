@@ -35,11 +35,11 @@ python -m real2sim_layered.cli reconstruct-case \
   --out-dir outputs/smoke_run
 ```
 
-5. Run GPU mesh lifting + zero-shot `Qwen/Qwen3.5-27B` closed-loop dual-track evaluation (`Track A` 100% recon + `Track B` 80% prefix forecast):
+5. Run GPU mesh lifting + zero-shot `Qwen/Qwen3.5-27B` closed-loop full-video benchmark evaluation:
 
 ```sh
 python scripts/serve_vlm.py --model Qwen/Qwen3.5-27B --device cuda:0 --port 8000 --no-proxy
-python -m real2sim_layered.cli eval-dual-track \
+python -m real2sim_layered.cli eval-benchmark \
   --profile configs/profiles/hunyuan3d_qwen27b_mujoco.yaml \
   --probe --device cuda:1 --vlm-url http://127.0.0.1:8000/v1 \
   --out-dir outputs/qwen27b_hunyuan3d_probe
@@ -58,8 +58,8 @@ src/real2sim_layered/  Core package (schemas, tools, sim, agent, eval, cli)
 configs/profiles/      Explicit zero-default pipeline profile YAMLs
 scripts/               env.sh, check_env.py, download_mvoik4d.py, serve_vlm.py
 tests/                 Automated pytest suite
-docs/                  Documentation contract (AGENTS.md), bilingual architecture & theory (en + zh)
-paper/                 Bilingual Typst working theory drafts (theory.typ, theory.zh.typ) & figures
+docs/                  Documentation contract (AGENTS.md), bilingual architecture & theory (en + zh), figures
+paper/                 Publication-grade bilingual Typst theoretical manuscripts (theory.typ, theory.zh.typ)
 .config/devcraft.toml  Unified devcraft [docs] + [env] repository contract
 ROADMAP.md             Agreed near-term task board
 basic_instruction.md   Original Chinese research topic brief
@@ -71,6 +71,6 @@ basic_instruction.md   Original Chinese research topic brief
 
 - [AGENTS.md](AGENTS.md): Standing rules and verification commands.
 - [docs/architecture.md](docs/architecture.md) ([中文](docs/architecture.zh.md)): Module boundaries, invariants, and profile contracts.
-- [docs/theory.md](docs/theory.md) ([中文](docs/theory.zh.md)): Working theoretical formulation and falsifiable hypotheses (Typst paper drafts: [paper/theory.typ](paper/theory.typ), [paper/theory.zh.typ](paper/theory.zh.typ)).
+- [docs/theory.md](docs/theory.md) ([中文](docs/theory.zh.md)): Implementation-guiding theoretical specification (full proofs and paper manuscripts: [paper/theory.typ](paper/theory.typ), [paper/theory.zh.typ](paper/theory.zh.typ)).
 - [.config/devcraft.toml](.config/devcraft.toml): Shared documentation gate and local-resource contract.
 - [ROADMAP.md](ROADMAP.md): Agreed near-term task board.

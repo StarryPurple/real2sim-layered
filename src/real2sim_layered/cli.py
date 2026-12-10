@@ -1,4 +1,4 @@
-"""Explicit-profile reconstruction, artifact export, and dual-track evaluation CLI."""
+"""Explicit-profile reconstruction, artifact export, and benchmark evaluation CLI."""
 
 from __future__ import annotations
 
@@ -31,16 +31,15 @@ from real2sim_layered.agent import (
 from real2sim_layered.eval import (
     CaseArtifactPaths,
     CaseStageArtifacts,
-    DualTrackRunMeta,
+    EvaluationRunMeta,
     ExtraMediaInputs,
     align_eval_camera_frame0,
-    assemble_dual_track_report,
+    assemble_evaluation_report,
     compute_frame0_and_dynamic_iou,
     estimate_clean_static_background,
     evaluate_3d_sequence,
-    evaluate_prefix_tail_forecast,
     export_case_artifacts,
-    format_dual_track_markdown,
+    format_evaluation_markdown,
 )
 from real2sim_layered.schemas import (
     RUNTIME_CONTRACT_VERSION,
@@ -50,7 +49,7 @@ from real2sim_layered.schemas import (
     CameraDepthBundle,
     CameraSpec,
     ConstitutiveKind,
-    DualTrackReport,
+    EvaluationReport,
     FactorizedReasonerProtocol,
     FactorizedSceneIR,
     ForcingKind,
@@ -61,17 +60,14 @@ from real2sim_layered.schemas import (
     LiftedAssetBundle,
     MvoikCase,
     ObservationScope,
-    PhysicalRegime,
     PipelineProfile,
     PoseTrackerProtocol,
-    PrefixForecastMetrics,
     PreflightOutcome,
     PreflightReport,
     RenderPassBundle,
     RuntimeConfig,
     SlotCapabilitySpec,
     StageCacheManifest,
-    TopologyKind,
     resolve_hunyuan3d_dir,
 )
 from real2sim_layered.sim import build_backend_registry
@@ -96,7 +92,6 @@ from real2sim_layered.tools import (
     load_case,
     load_rgba_frame,
     sample_frame_indices,
-    truncate_case_prefix,
 )
 
 _BASELINE_MODES = ("none", "always_rigid", "always_l1", "no_cavity", "no_refiner")
@@ -113,8 +108,6 @@ class ReconstructionOptions:
     vlm_url: str | None = None
     vlm_model: str | None = None
     no_render: bool = False
-    prefix_only: bool = False
-    skip_track_b: bool = False
     asset_cache_dir: Path | None = None
     cache_only: bool = False
     baseline_mode: str = "none"
@@ -124,7 +117,7 @@ class ReconstructionOptions:
 class ReconstructionRun:
     """Report, serialized evidence, and paths produced by one reconstruction."""
 
-    report: DualTrackReport
+    report: EvaluationReport
     artifacts: CaseArtifactPaths
     stages: CaseStageArtifacts
 
@@ -978,69 +971,6 @@ def _load_gt(
     return views
 
 
-def _tail_indices(total_frames: int, cutoff: int, max_frames: int) -> list[int]:
-    tail_len = total_frames - cutoff
-    if tail_len <= max_frames:
-        return list(range(cutoff, total_frames))
-    return [cutoff + offset for offset in sample_frame_indices(tail_len, max_frames=max_frames)]
-
-
-def reconstruct_prefix_forecast(
-    case: MvoikCase,
-    profile: PipelineProfile,
-    options: ReconstructionOptions,
-    out_dir: Path,
-) -> tuple[CaseStageArtifacts, dict[str, list[np.ndarray]]]:
-    """Run every inference stage on an isolated 80% prefix and render the held-out horizon."""
-    prefix, cutoff = truncate_case_prefix(case, 0.8)
-    stages, result = _execute_stages(prefix, profile, options, out_dir)
-    tail = _tail_indices(case.num_frames, cutoff, options.max_frames)
-    render_out = _render_execution(prefix, stages, result, tail, no_render=options.no_render)
-    return stages, render_out.views
-
-
-def _split_lineage_slots(ir: FactorizedSceneIR) -> list[str]:
-    """Map predicted split children deterministically to canonical lineage slots."""
-    children = [
-        entity
-        for entity in ir.entities
-        if entity.split_parent_id is not None or entity.topology == TopologyKind.FISSION_SPLIT
-    ]
-    if not children:
-        children = [entity for entity in ir.entities if not entity.is_kinematic_carrier]
-    return [f"child_{idx}" for idx in range(len(children))]
-
-
-def _forecast_metrics(
-    case: MvoikCase,
-    profile: PipelineProfile,
-    options: ReconstructionOptions,
-    out_dir: Path,
-) -> PrefixForecastMetrics | None:
-    if options.no_render or not case.eval_views or case.num_frames < 2:
-        return None
-    stages, predicted = reconstruct_prefix_forecast(
-        case, profile, options, out_dir / "prefix_forecast"
-    )
-    (out_dir / "prefix_forecast" / "stages.json").write_text(
-        stages.model_dump_json(indent=2), encoding="utf-8"
-    )
-    if not predicted:
-        return None
-    _, cutoff = truncate_case_prefix(case, 0.8)
-    tail = _tail_indices(case.num_frames, cutoff, options.max_frames)
-    gt = _load_gt(case, tail)
-    is_split = case.regime == PhysicalRegime.TOPOLOGICAL_SPLIT
-    metrics = evaluate_prefix_tail_forecast(
-        predicted,
-        gt,
-        total_frames=case.num_frames,
-        expected_child_ids=["child_0", "child_1"] if is_split else [],
-        predicted_child_ids=_split_lineage_slots(stages.ir_final) if is_split else [],
-    )
-    return metrics
-
-
 def reconstruct_case_pipeline(
     case: MvoikCase,
     profile: PipelineProfile,
@@ -1048,20 +978,19 @@ def reconstruct_case_pipeline(
     *,
     options: ReconstructionOptions | None = None,
 ) -> ReconstructionRun:
-    """Reconstruct and export one case; Track B never consumes full-clip proposals."""
+    """Reconstruct and export one full-video case."""
     options = options or ReconstructionOptions()
     started = time.perf_counter()
-    visible = truncate_case_prefix(case, 0.8)[0] if options.prefix_only else case
-    stages, result = _execute_stages(visible, profile, options, out_dir)
+    stages, result = _execute_stages(case, profile, options, out_dir)
     render_cap = (
-        min(visible.num_frames, 90)
+        min(case.num_frames, 90)
         if options.render_frames == 0
         else (options.render_frames if options.render_frames is not None else options.max_frames)
     )
-    indices = sample_frame_indices(visible.num_frames, max_frames=max(1, render_cap))
-    gt = _load_gt(visible, indices, include_input=True) if not options.no_render else {}
+    indices = sample_frame_indices(case.num_frames, max_frames=max(1, render_cap))
+    gt = _load_gt(case, indices, include_input=True) if not options.no_render else {}
     render_out = _render_execution(
-        visible,
+        case,
         stages,
         result,
         indices,
@@ -1073,22 +1002,15 @@ def reconstruct_case_pipeline(
     if not predicted:
         gt = {}
     static_bg = (
-        estimate_clean_static_background(visible.input_frames, _render_dimensions(visible))
+        estimate_clean_static_background(case.input_frames, _render_dimensions(case))
         if predicted
         else None
-    )
-    forecast = (
-        None
-        if (options.prefix_only or options.skip_track_b)
-        else _forecast_metrics(case, profile, options, out_dir)
     )
     warnings = list(result.preflight.warnings)
     if not render_out.backend_artifacts:
         warnings.append(
             "Backend artifacts and renders unavailable: final IR requires unsupported backend mechanics."
         )
-    if not options.prefix_only and not options.no_render and case.eval_views and forecast is None:
-        warnings.append("Track B unavailable: insufficient frames or unsupported prefix mechanics.")
     if predicted and render_out.eval_camera_mode != "frame0_aligned":
         warnings.append("Canonical cameras are uncalibrated.")
     method_tag = (
@@ -1096,15 +1018,14 @@ def reconstruct_case_pipeline(
         if options.baseline_mode == "none"
         else f"{profile.profile_name}__{options.baseline_mode}"
     )
-    report = assemble_dual_track_report(
-        visible,
+    report = assemble_evaluation_report(
+        case,
         method_tag=method_tag,
         committed_modes=result.committed_modes,
         recon_pred_by_view=predicted if gt else None,
         recon_gt_by_view=gt or None,
         physics=result.diagnostics,
-        prefix_forecast=forecast,
-        meta=DualTrackRunMeta(
+        meta=EvaluationRunMeta(
             backend_id=result.backend_id,
             wall_time_s=time.perf_counter() - started,
             reasoner_tokens_used=result.ir.reasoner_tokens_used,
@@ -1197,8 +1118,6 @@ def _cmd_reconstruct(args: argparse.Namespace, profile: PipelineProfile) -> None
         vlm_url=args.vlm_url,
         vlm_model=args.vlm_model,
         no_render=args.no_render,
-        prefix_only=args.prefix_only,
-        skip_track_b=args.skip_track_b,
         asset_cache_dir=args.asset_cache_dir,
         cache_only=args.cache_only,
         baseline_mode=args.baseline_mode,
@@ -1209,13 +1128,13 @@ def _cmd_reconstruct(args: argparse.Namespace, profile: PipelineProfile) -> None
         run = reconstruct_case_pipeline(case, profile, out_root / case_id, options=options)
         reports.append(run.report)
         print(f"{case_id}: {run.artifacts.root_dir}")
-    if args.command == "eval-dual-track":
-        (out_root / "summary_dual_track.json").write_text(
+    if args.command == "eval-benchmark":
+        (out_root / "summary_benchmark.json").write_text(
             json.dumps([report.model_dump(mode="json") for report in reports], indent=2),
             encoding="utf-8",
         )
-        (out_root / "summary_dual_track.md").write_text(
-            format_dual_track_markdown(reports, rollout_only=args.no_render) + "\n",
+        (out_root / "summary_benchmark.md").write_text(
+            format_evaluation_markdown(reports, rollout_only=args.no_render) + "\n",
             encoding="utf-8",
         )
 
@@ -1237,11 +1156,6 @@ def _add_execution_arguments(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--vlm-model")
     parser.add_argument("--no-render", action="store_true")
     parser.add_argument(
-        "--skip-track-b",
-        action="store_true",
-        help="Skip 80%%-prefix Track B rollout for 2x faster visual/physics iteration.",
-    )
-    parser.add_argument(
         "--asset-cache-dir",
         type=Path,
         default=None,
@@ -1258,7 +1172,7 @@ def _add_execution_arguments(parser: argparse.ArgumentParser) -> None:
         default="none",
         help="Optional controlled baseline/ablation override.",
     )
-    parser.set_defaults(prefix_only=False, probe=False)
+    parser.set_defaults(probe=False)
 
 
 def _build_parser() -> argparse.ArgumentParser:
@@ -1270,9 +1184,8 @@ def _build_parser() -> argparse.ArgumentParser:
     reconstruction = sub.add_parser("reconstruct-case", help="Reconstruct and export all stages.")
     _add_execution_arguments(reconstruction)
     reconstruction.add_argument("--case", required=True)
-    reconstruction.add_argument("--prefix-only", action="store_true")
     evaluation = sub.add_parser(
-        "eval-dual-track", help="Evaluate explicit cases with leak-free forecasting."
+        "eval-benchmark", help="Evaluate explicit cases on full-video reconstruction and physics."
     )
     _add_execution_arguments(evaluation)
     selection = evaluation.add_mutually_exclusive_group(required=True)

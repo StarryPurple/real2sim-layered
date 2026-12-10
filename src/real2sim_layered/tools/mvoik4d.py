@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import hashlib
-import math
 import re
 from collections.abc import Sequence
 from pathlib import Path
@@ -124,29 +123,6 @@ def build_evaluation_bundle(case: MvoikCase) -> EvaluationBundle:
         eval_views={name: list(paths) for name, paths in case.eval_views.items()},
         gt_ply_frames=list(case.gt_ply_frames),
     )
-
-
-def truncate_case_prefix(
-    case: MvoikCase,
-    prefix_ratio: float = 0.8,
-) -> tuple[MvoikCase, int]:
-    """Slice an MvoikCase strictly to its visible prefix and drop tail frames and eval/PLY GT."""
-    if not (0.0 < prefix_ratio < 1.0):
-        raise ValueError(f"prefix_ratio must lie strictly in (0, 1); got {prefix_ratio}")
-    total_frames = len(case.input_frames)
-    if total_frames <= 0:
-        raise ValueError("case.input_frames must be non-empty")
-    raw_cutoff = math.floor(total_frames * prefix_ratio + 1e-9)
-    cutoff = max(1, min(total_frames - 1, raw_cutoff)) if total_frames > 1 else 1
-    truncated = case.model_copy(
-        update={
-            "input_frames": list(case.input_frames[:cutoff]),
-            "eval_views": {},
-            "gt_ply_frames": [],
-            "num_frames": cutoff,
-        }
-    )
-    return truncated, cutoff
 
 
 def list_cases(dataset_root: Path, split: str = "with_gt") -> list[str]:

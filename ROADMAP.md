@@ -11,5 +11,5 @@ Agreed near-term tasks for `real2sim-layered` (tier governance, edit authorizati
 ## Up next
 
 - [ ] Bind `rhos` PFS storage (`MVOIK-4D`, `SAM2`, `SAM 3D` / `Hunyuan3D-2` + `PartField`, `MoGe`, `Blender 4.2`, local VLM) via `.devcraft/profiles/rhos.toml` and cache 30-scene multi-granularity assets on PFS.
-- [ ] Run full 30-case `MVOIK-4D/with_gt/` leak-free dual-track benchmark (Track A 100% recon + Track B 80% prefix forecast with tail-corruption invariance) covering external baselines (`HAT-4D (HIF=0)`, `OVOW + physics`, always-on rigid), representation ablation (5-way vs. orthogonal Entity/Part), and behavioral mechanism ablations (`Phi_bridge`, `H_cav`, worthiness gate, `K=0,1,2–3`).
+- [ ] Run full 30-case `MVOIK-4D/with_gt/` full-video reconstruction & physics benchmark (plus external generalization on `DexYCB`/`HOI4D`/`PhysTwin` and cross-simulator synthetic suite) covering external baselines (`HAT-4D (HIF=0)`, `OVOW + physics`, `Harness4D`, always-on rigid, always-L1), representation ablation (5-way vs. orthogonal Entity/Part), and selective-gating/mechanism ablations (`Phi_bridge`, `H_cav`, worthiness gate, `K=0,1,2–3`).
 - [ ] Distill concluded studies under `.agents/records/` and `.agents/notes/concluded/` and prepare manuscript figures and tables.

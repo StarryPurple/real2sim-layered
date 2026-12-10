@@ -1,6 +1,6 @@
 # Explicit 9-case P0 hard-regime ablation manifest for MVOIK-4D (with_gt).
 # Distinct from the 5-case default --probe split (DEFAULT_PROBE_MANIFEST); invoke explicitly via:
-#   real2sim-layered eval-dual-track --profile configs/profiles/sota_sam2_moge2_hy3d2_qwen27b_mujoco.yaml \
+#   real2sim-layered eval-benchmark --profile configs/profiles/sota_sam2_moge2_hy3d2_qwen27b_mujoco.yaml \
 #       --cases-file configs/experiments/p0_nine_case.yaml ...
 name: p0_nine_case
 description: >
