@@ -23,7 +23,7 @@ from real2sim_layered.schemas import (
 )
 from real2sim_layered.sim.backends import MuJoCoBackend
 from real2sim_layered.tools import load_case
-from real2sim_layered.tools.pose_6dof import NativeSO3PoseTracker
+from real2sim_layered.tools.pose_6dof import NativeSo3PoseTracker
 
 
 def _load_model(path: Path, cls):
@@ -85,7 +85,7 @@ def rerender_case(
     ir_final = _load_model(case_dir / "03_factorized_ir" / "ir_final.json", FactorizedSceneIR)
 
     if refit_pose:
-        depth = NativeSO3PoseTracker().track_poses(case, tracks, depth, assets)
+        depth = NativeSo3PoseTracker().track_poses(case, tracks, depth, assets)
         ir_final = _update_ir_poses(ir_final, depth)
 
     stages = CaseStageArtifacts(
