@@ -1047,9 +1047,9 @@ def _find_failing_l3_entities(
     committed_ir: FactorizedSceneIR,
     modes: Mapping[str, ActivationMode],
     diag: PhysicsDiagnostics,
-) -> tuple[list[str], list[str]]:
+) -> tuple[list[tuple[str, ActivationMode]], list[str]]:
     global_ok, global_failures = is_physically_consistent(diag)
-    failing: list[str] = []
+    failing: list[tuple[str, ActivationMode]] = []
     notes: list[str] = []
     for entity in committed_ir.entities:
         eid = entity.entity_id
@@ -1074,17 +1074,20 @@ def _find_failing_l3_entities(
             else (global_ok, global_failures)
         )
         obs_ok = _check_observation_consistency(entity, local_diag)
-        missing_obs = _missing_visible_observation(entity, local_diag, obs_ok)
         reasons: list[str] = []
+        target_mode: ActivationMode | None = None
         if not phys_ok:
             reasons.extend(phys_failures)
+            target_mode = ActivationMode.L0_INFEASIBLE
         if obs_ok is False:
             reasons.append("observation consistency exceeded tolerance")
-        elif missing_obs:
-            reasons.append("insufficient observation samples for fully visible entity")
-        if reasons:
-            failing.append(eid)
-            notes.append(f"Downgraded {eid} to L0_LOW_GAIN: {'; '.join(reasons)}")
+            target_mode = target_mode or ActivationMode.L0_INCONSISTENT
+        elif obs_ok is None:
+            reasons.append("observation consistency unverifiable (no valid samples)")
+            target_mode = target_mode or ActivationMode.L0_UNVERIFIABLE
+        if reasons and target_mode is not None:
+            failing.append((eid, target_mode))
+            notes.append(f"Downgraded {eid} to {target_mode.value}: {'; '.join(reasons)}")
     return failing, notes
 
 
@@ -1143,7 +1146,7 @@ def recheck_committed_execution(
         # Monotonic single-worst downgrade per round (Proposition 3): avoids collateral demotions.
         worst_idx = 0
         worst_score = -1.0
-        for idx, eid in enumerate(failing):
+        for idx, (eid, _mode) in enumerate(failing):
             ld = diag.per_entity_diagnostics.get(eid)
             score = (
                 (ld.max_pen_norm + ld.floating_ratio + (ld.pos_err_norm or 0.0))
@@ -1153,9 +1156,9 @@ def recheck_committed_execution(
             if score > worst_score:
                 worst_score = score
                 worst_idx = idx
-        target_eid = failing[worst_idx]
+        target_eid, target_mode = failing[worst_idx]
         notes.append(round_notes[worst_idx])
-        modes[target_eid] = ActivationMode.L0_LOW_GAIN
+        modes[target_eid] = target_mode
         if target_eid not in downgraded:
             downgraded.append(target_eid)
 

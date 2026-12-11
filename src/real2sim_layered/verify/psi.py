@@ -96,18 +96,25 @@ def _compute_entity_e_pen(
 
 
 def _jump_score(
-    v_ref: np.ndarray,
-    w_ref_body: np.ndarray,
-    z_ref: float,
-    v_post: np.ndarray,
-    w_post_body: np.ndarray,
-    z_post: float,
+    ref_state: tuple[np.ndarray, np.ndarray, float],
+    post_state: tuple[np.ndarray, np.ndarray, float],
     l_i: float,
     bar_i: np.ndarray,
+    *,
+    dt_gap_s: float = 0.0,
 ) -> float:
+    v_ref, w_ref_body, z_ref = ref_state
+    v_post, w_post_body, z_post = post_state
     char_speed = math.sqrt(_GRAVITY_MPS2 * l_i)
     vel_denom = max(float(np.linalg.norm(v_ref)), char_speed)
-    vel_term = float(np.linalg.norm(v_post - v_ref)) / vel_denom
+    # Allow either supported constant-velocity motion or gravity-ballistic free-fall without penalty.
+    v_ballistic = v_ref + np.array(
+        [0.0, 0.0, -_GRAVITY_MPS2 * max(0.0, dt_gap_s)], dtype=np.float64
+    )
+    vel_diff = min(
+        float(np.linalg.norm(v_post - v_ref)), float(np.linalg.norm(v_post - v_ballistic))
+    )
+    vel_term = vel_diff / vel_denom
     ke_ref = float(np.dot(v_ref, v_ref) + w_ref_body @ bar_i @ w_ref_body)
     ke_post = float(np.dot(v_post, v_post) + w_post_body @ bar_i @ w_post_body)
     energy_term = abs((z_post - z_ref) / l_i + (ke_post - ke_ref) / (2.0 * _GRAVITY_MPS2 * l_i))
@@ -145,7 +152,14 @@ def _window_jump_score(
     w_post_world = (post[1][2] * post[0][2].inv()).as_rotvec() / dt_post
     w_post_body = post[0][2].inv().apply(w_post_world)
     z_post = float(post[0][1][2])
-    return _jump_score(v_ref, w_ref_body, z_ref, v_post, w_post_body, z_post, l_i, bar_i)
+    dt_gap = max(0.0, (post[0][0] - tail[-1][0]) / fps)
+    return _jump_score(
+        (v_ref, w_ref_body, z_ref),
+        (v_post, w_post_body, z_post),
+        l_i,
+        bar_i,
+        dt_gap_s=dt_gap,
+    )
 
 
 def _step_jump_score(
@@ -169,7 +183,14 @@ def _step_jump_score(
         w_next = r_cur.inv().apply((r_next * r_cur.inv()).as_rotvec() / dt_next)
         z_prev = 0.5 * float(p_prev[2] + p_cur[2])
         z_next = 0.5 * float(p_cur[2] + p_next[2])
-        score = _jump_score(v_prev, w_prev, z_prev, v_next, w_next, z_next, l_i, bar_i)
+        dt_gap = 0.5 * (dt_prev + dt_next)
+        score = _jump_score(
+            (v_prev, w_prev, z_prev),
+            (v_next, w_next, z_next),
+            l_i,
+            bar_i,
+            dt_gap_s=dt_gap,
+        )
         worst = max(worst, score)
     return worst
 

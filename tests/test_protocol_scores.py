@@ -134,9 +134,10 @@ def test_compute_composite_scores_normalized_ssim_and_s_geo() -> None:
 def test_compute_composite_scores_s_phys_fallback_and_psi_override() -> None:
     report = _make_report(max_pen=0.10, vel_jump=1.20)
     score_fb = compute_composite_scores(report)
-    expected_fb = math.exp(-DEFAULT_PHYS_ALPHA * 0.10) * math.exp(-DEFAULT_PHYS_BETA * 1.20)
+    norm_jump = 1.20 / math.sqrt(9.81 * 0.1)
+    expected_fb = math.exp(-DEFAULT_PHYS_ALPHA * 0.10) * math.exp(-DEFAULT_PHYS_BETA * norm_jump)
     assert score_fb.e_pen == pytest.approx(0.10)
-    assert score_fb.e_jump == pytest.approx(1.20)
+    assert score_fb.e_jump == pytest.approx(norm_jump)
     assert score_fb.e_float is None
     assert score_fb.e_float_available is False
     assert score_fb.s_phys == pytest.approx(expected_fb)

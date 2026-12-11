@@ -1052,7 +1052,7 @@ def test_recheck_committed_execution_downgrades_drifting_l3_in_mixed_mode() -> N
     assert recheck.diagnostics.execution_stage == "committed_mixed_mode"
     assert recheck.downgraded_entities == ["hovering_box"]
     assert recheck.committed_modes["falling_box"] == ActivationMode.L3_AUTONOMOUS
-    assert recheck.committed_modes["hovering_box"] == ActivationMode.L0_LOW_GAIN
+    assert recheck.committed_modes["hovering_box"] == ActivationMode.L0_INCONSISTENT
     assert recheck.committed_modes["fluid_ood"] == ActivationMode.L0_OOD
     assert recheck.consistent is True
     # Downgraded entity must now be compiled as kinematic in the final IR.
@@ -1191,6 +1191,6 @@ def test_recheck_cascading_downgrade_converges_to_fixed_point() -> None:
     }
     recheck = recheck_committed_execution(ir, modes, CascadingBackend(), num_steps=10)
     assert recheck.consistent is True
-    assert recheck.committed_modes["ent_a"] == ActivationMode.L0_LOW_GAIN
-    assert recheck.committed_modes["ent_b"] == ActivationMode.L0_LOW_GAIN
+    assert recheck.committed_modes["ent_a"] == ActivationMode.L0_INFEASIBLE
+    assert recheck.committed_modes["ent_b"] == ActivationMode.L0_INFEASIBLE
     assert recheck.downgraded_entities == ["ent_a", "ent_b"]

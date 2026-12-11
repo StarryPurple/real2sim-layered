@@ -105,12 +105,11 @@ def _compute_s_phys(
         e_float = float(psi.e_float) if psi.e_float is not None else None
     elif report.physics is not None:
         e_pen_raw = float(report.physics.scale_normalized_max_pen)
-        e_jump_raw = float(report.physics.handover_max_vel_jump_mps)
+        # Normalize raw velocity jump (m/s) by canonical characteristic speed sqrt(g * 0.1 m).
+        e_jump_raw = float(report.physics.handover_max_vel_jump_mps) / math.sqrt(9.81 * 0.1)
         e_float = None
     else:
-        e_pen_raw = 0.0
-        e_jump_raw = 0.0
-        e_float = None
+        return 0.0, 0.0, 0.0, None, False, False
 
     e_float_available = e_float is not None
     physics_stable = report.physics is None or (
