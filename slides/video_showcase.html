@@ -1,0 +1,208 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Selective Real2Sim — MVOIK-4D 视频演示与反事实物理推演画廊</title>
+  <style>
+    :root {
+      --bg: #0f172a;
+      --card: #1e293b;
+      --border: #334155;
+      --text: #f1f5f9;
+      --muted: #94a3b8;
+      --accent: #38bdf8;
+      --green: #34d399;
+      --amber: #fbbf24;
+      --rose: #fb7185;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      padding: 28px 36px 60px;
+      background: var(--bg);
+      color: var(--text);
+      font-family: "Noto Sans SC", "Inter", system-ui, -apple-system, sans-serif;
+      line-height: 1.5;
+    }
+    header {
+      max-width: 1440px;
+      margin: 0 auto 28px;
+      display: flex;
+      justify-content: space-between;
+      align-items: flex-end;
+      border-bottom: 1px solid var(--border);
+      padding-bottom: 16px;
+    }
+    h1 { margin: 0; font-size: 1.7rem; letter-spacing: -0.02em; }
+    .subtitle { color: var(--muted); font-size: 0.92rem; margin-top: 4px; }
+    .controls button {
+      background: #0ea5e9;
+      color: #082f49;
+      border: none;
+      padding: 8px 16px;
+      border-radius: 8px;
+      font-weight: 700;
+      cursor: pointer;
+      margin-left: 8px;
+    }
+    .controls button.secondary {
+      background: var(--card);
+      color: var(--text);
+      border: 1px solid var(--border);
+    }
+    section { max-width: 1440px; margin: 0 auto 38px; }
+    h2 {
+      font-size: 1.2rem;
+      margin: 0 0 14px;
+      display: flex;
+      align-items: center;
+      gap: 10px;
+    }
+    .pill {
+      display: inline-block;
+      padding: 2px 9px;
+      border-radius: 999px;
+      font-size: 0.74rem;
+      font-weight: 700;
+      letter-spacing: 0.02em;
+    }
+    .pill-l3 { background: rgba(52, 211, 153, 0.16); color: var(--green); border: 1px solid rgba(52, 211, 153, 0.35); }
+    .pill-l1 { background: rgba(56, 189, 248, 0.16); color: var(--accent); border: 1px solid rgba(56, 189, 248, 0.35); }
+    .pill-l0 { background: rgba(251, 191, 36, 0.16); color: var(--amber); border: 1px solid rgba(251, 191, 36, 0.35); }
+    .pill-ood { background: rgba(251, 113, 133, 0.16); color: var(--rose); border: 1px solid rgba(251, 113, 133, 0.35); }
+    .grid-2 { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 18px; }
+    .grid-3 { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 18px; }
+    @media (max-width: 1100px) { .grid-3 { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
+    @media (max-width: 740px) { .grid-2, .grid-3 { grid-template-columns: 1fr; } }
+    .card {
+      background: var(--card);
+      border: 1px solid var(--border);
+      border-radius: 12px;
+      overflow: hidden;
+      display: flex;
+      flex-direction: column;
+    }
+    .card-head {
+      padding: 12px 14px 8px;
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      gap: 8px;
+    }
+    .card-title { font-weight: 700; font-size: 0.96rem; }
+    .card video {
+      width: 100%;
+      background: #020617;
+      display: block;
+    }
+    .card-body {
+      padding: 10px 14px 14px;
+      font-size: 0.84rem;
+      color: var(--muted);
+    }
+    .card-body strong { color: var(--text); }
+  </style>
+</head>
+<body>
+  <header>
+    <div>
+      <h1>Selective Real2Sim — MVOIK-4D 现场视频演示画廊</h1>
+      <div class="subtitle">完整全量 30-case Selective Real2Sim (Lane F, <code>aeed70c</code>) · 左/中/右：GT | 重建 | 轮廓残差 · 反事实 MuJoCo 物理扰动对比</div>
+    </div>
+    <div class="controls">
+      <button onclick="document.querySelectorAll('video').forEach(v => v.play())">全部播放</button>
+      <button class="secondary" onclick="document.querySelectorAll('video').forEach(v => v.pause())">全部暂停</button>
+    </div>
+  </header>
+
+  <section>
+    <h2>1. 反事实物理推演（L3 Autonomous vs always_l1 Kinematic Freeze） <span class="pill pill-l3">因果可编辑验证</span></h2>
+    <div class="grid-2">
+      <div class="card">
+        <div class="card-head">
+          <span class="card-title">0006_cut_apple_3 · 水平冲量扰动 (+1.5 m/s)</span>
+          <span class="pill pill-l3">Δx = 9.7 cm vs 0 cm</span>
+        </div>
+        <video controls loop muted playsinline src="videos/0006_cut_apple_3_impulse.mp4"></video>
+        <div class="card-body"><strong>Selective Real2Sim (左)</strong> 激活苹果为 <code>L3_AUTONOMOUS</code>，受横向冲量后自主滑移 9.7 cm；<strong>always_l1 (右)</strong> 仅做运动学回放，纹丝不动。</div>
+      </div>
+      <div class="card">
+        <div class="card-head">
+          <span class="card-title">0006_cut_apple_3 · 移除支撑面 (floor −0.5 m)</span>
+          <span class="pill pill-l3">Δz = 52.8 cm vs 0 cm</span>
+        </div>
+        <video controls loop muted playsinline src="videos/0006_cut_apple_3_remove_support.mp4"></video>
+        <div class="card-body"><strong>Selective Real2Sim (左)</strong> 在支撑面移除后按重力自由下落 52.8 cm；<strong>always_l1 (右)</strong> 违背重力悬空静止。</div>
+      </div>
+      <div class="card">
+        <div class="card-head">
+          <span class="card-title">0007_cut_apple_4 · 水平冲量扰动 (+1.5 m/s)</span>
+          <span class="pill pill-l3">Δx = 13.3 cm vs 0 cm</span>
+        </div>
+        <video controls loop muted playsinline src="videos/0007_cut_apple_4_impulse.mp4"></video>
+        <div class="card-body">同场景不同交互序列下，通过四重门控与 Proposition 3 复核的 <code>entity_0</code> 保持一致的 L3 自主物理响应（13.3 cm）。</div>
+      </div>
+      <div class="card">
+        <div class="card-head">
+          <span class="card-title">0007_cut_apple_4 · 移除支撑面 (floor −0.5 m)</span>
+          <span class="pill pill-l3">Δz = 53.2 cm vs 0 cm</span>
+        </div>
+        <video controls loop muted playsinline src="videos/0007_cut_apple_4_remove_support.mp4"></video>
+        <div class="card-body">移除支撑后重力响应 53.2 cm，对照 <code>always_l1</code> 完全悬空静止（0.0 cm）。</div>
+      </div>
+    </div>
+  </section>
+
+  <section>
+    <h2>2. Selective Real2Sim (Lane F) 代表性 4D 交互重建视频 <span class="pill pill-l1">输入视角标定对齐</span></h2>
+    <div class="grid-3">
+      <div class="card">
+        <div class="card-head"><span class="card-title">0006_cut_apple_3</span><span class="pill pill-l3">L3 + L1</span></div>
+        <video controls loop muted playsinline src="videos/0006_cut_apple_3_recon.mp4"></video>
+        <div class="card-body"><code>entity_0(red apple): L3_AUTONOMOUS</code> · <code>entity_1(metal knife): L1_DRIVEN</code>。<code>e_pen = 0.000</code>。</div>
+      </div>
+      <div class="card">
+        <div class="card-head"><span class="card-title">0009_cut_pear_1</span><span class="pill pill-ood">L0_OOD 门控</span></div>
+        <video controls loop muted playsinline src="videos/0009_cut_pear_1_recon.mp4"></video>
+        <div class="card-body">塑性断裂超界对象安全降级为 <code>L0_OOD</code>，保持可用重建（对比 <code>always_l1</code> 崩盘 <code>recon=False</code>）。</div>
+      </div>
+      <div class="card">
+        <div class="card-head"><span class="card-title">0010_peel_pear_1</span><span class="pill pill-l1">零泄漏拓扑裂变</span></div>
+        <video controls loop muted playsinline src="videos/0010_peel_pear_1_recon.mp4"></video>
+        <div class="card-body">去泄漏 Prompt 下自动检测 <code>entity_2(apple peel)</code> 为 <code>derived_event_object</code> (<code>fission_split</code>, parent=<code>entity_1</code>)。</div>
+      </div>
+      <div class="card">
+        <div class="card-head"><span class="card-title">0005_brick_fall_2</span><span class="pill pill-l0">L0_INCONSISTENT</span></div>
+        <video controls loop muted playsinline src="videos/0005_brick_fall_2_recon.mp4"></video>
+        <div class="card-body">三值一致性门控检出观测-物理失配并避免盲目激活（对比 <code>always_rigid</code> 积木炸飞出画）。</div>
+      </div>
+      <div class="card">
+        <div class="card-head"><span class="card-title">0029_cups_uncover_object</span><span class="pill pill-l0">L0_LOW_GAIN</span></div>
+        <video controls loop muted playsinline src="videos/0029_cups_uncover_object_recon.mp4"></video>
+        <div class="card-body">多容器遮挡揭盖场景：<code>entity_1</code> 触发留出物理增益门控 <code>L0_LOW_GAIN</code>，<code>entity_3</code> 触发 <code>L0_INFEASIBLE</code>。</div>
+      </div>
+      <div class="card">
+        <div class="card-head"><span class="card-title">0031_cups_change_position</span><span class="pill pill-l1">多容器空腔换位</span></div>
+        <video controls loop muted playsinline src="videos/0031_cups_change_position_recon.mp4"></video>
+        <div class="card-body">双纸杯与双夹爪并发交互，保留空腔几何与同步轨迹对齐。</div>
+      </div>
+      <div class="card">
+        <div class="card-head"><span class="card-title">0017_press_toy_2</span><span class="pill pill-l1">弹性按压形变</span></div>
+        <video controls loop muted playsinline src="videos/0017_press_toy_2_recon.mp4"></video>
+        <div class="card-body"><code>e_pen = 0.000</code>；对比 <code>always_rigid</code> 强行刚体化导致目标飞出视口。</div>
+      </div>
+      <div class="card">
+        <div class="card-head"><span class="card-title">0019_press_plastic_bag_1</span><span class="pill pill-l0">逻辑归属挑战案例</span></div>
+        <video controls loop muted playsinline src="videos/0019_press_plastic_bag_1_recon.mp4"></video>
+        <div class="card-body">重遮挡柔体翻盖袋仅检出单实体，直观暴露开放边界与子实体逻辑归属动机。</div>
+      </div>
+      <div class="card">
+        <div class="card-head"><span class="card-title">0007_cut_apple_4</span><span class="pill pill-l3">L3 + L1</span></div>
+        <video controls loop muted playsinline src="videos/0007_cut_apple_4_recon.mp4"></video>
+        <div class="card-body"><code>entity_0(red apple): L3_AUTONOMOUS</code> · <code>e_jump = 0.073</code>，支持稳定反事实推演。</div>
+      </div>
+    </div>
+  </section>
+</body>
+</html>

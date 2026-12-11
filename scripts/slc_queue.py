@@ -62,6 +62,7 @@ def _reclaim_stale(todo: Path, claimed: Path, stale_s: float) -> int:
         target = todo / orig_name
         try:
             os.rename(item, target)
+            os.utime(target, None)
             reclaimed += 1
         except FileNotFoundError:
             continue
@@ -283,6 +284,7 @@ def _claim_next_task(todo: Path, claimed: Path, worker_id: str) -> Path | None:
         target = claimed / f"{cand.name}@{worker_id}"
         try:
             os.rename(cand, target)
+            os.utime(target, None)
             return target
         except FileNotFoundError:
             continue
