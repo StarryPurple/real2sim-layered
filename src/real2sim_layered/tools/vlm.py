@@ -994,6 +994,11 @@ class OpenAICompatVlmClient:
             f"Simulator Diagnostics:\n{json.dumps(diagnostics.model_dump(mode='json'), separators=(',', ':'))}"
         )
         revised = self._call_and_parse([{"type": "text", "text": prompt}], case_token=ir.case_token)
+        # Preserve exact entity-ID set across refinement rounds so omitted/hallucinated IDs never abort.
+        by_id = {entity.entity_id: entity for entity in revised.entities}
+        revised = revised.model_copy(
+            update={"entities": [by_id.get(entity.entity_id, entity) for entity in ir.entities]}
+        )
         restored = _preserve_part_geometry(
             revised, {part.part_id: part for entity in ir.entities for part in entity.parts}
         )
