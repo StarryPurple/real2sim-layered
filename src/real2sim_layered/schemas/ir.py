@@ -87,9 +87,69 @@ class ActivationMode(StrEnum):
     L0_OOD = "L0_OOD"
     L0_LOW_GAIN = "L0_LOW_GAIN"
     L0_INFEASIBLE = "L0_INFEASIBLE"
+    L0_UNVERIFIABLE = "L0_UNVERIFIABLE"
+    L0_INCONSISTENT = "L0_INCONSISTENT"
     L1_DRIVEN = "L1_DRIVEN"
     L2_BRIDGE = "L2_BRIDGE"
     L3_AUTONOMOUS = "L3_AUTONOMOUS"
+
+
+class ModeDecision(BaseModel):
+    """Typed selective-gating verdict separating activation tier from explicit reason code."""
+
+    level: ActivationMode
+    reason: str = ""
+
+
+class OwnershipSpec(BaseModel):
+    """Logical ownership binding separating sub-parts or derived children from parent bodies."""
+
+    parent_entity_id: str | None = None
+    relation: Literal["independent_entity", "attached_part", "derived_event_object"] = (
+        "independent_entity"
+    )
+    birth_frame: int | None = Field(default=None, ge=0)
+
+
+class PhaseSpec(BaseModel):
+    """Piecewise-constant temporal phase tagging forcing and epistemic observability."""
+
+    start_frame: int = Field(ge=0)
+    end_frame: int = Field(ge=0)
+    forcing: ForcingKind = ForcingKind.AUTONOMOUS
+    observability: ObservabilityKind = ObservabilityKind.FULLY_VISIBLE
+
+
+class ContinuumHandoverState(BaseModel):
+    """First-class loaded continuum handover state (X, u, u_dot, Q) across L1->L2->L3."""
+
+    entity_id: str
+    rest_positions_m: list[Vec3] = Field(default_factory=list)
+    displacement_m: list[Vec3] = Field(default_factory=list)
+    velocity_mps: list[Vec3] = Field(default_factory=list)
+    internal_state: dict[str, float] = Field(default_factory=dict)
+    strain_energy_j: float = Field(default=0.0, ge=0.0)
+
+
+class SurgeryOutcome(BaseModel):
+    """Result of an InterfaceSurgeryProtocol split/peel step with conservation diagnostics."""
+
+    parent_entity_id: str
+    child_entity_ids: list[str] = Field(default_factory=list)
+    mass_conservation_err: float = Field(default=0.0, ge=0.0)
+    momentum_conservation_err: float = Field(default=0.0, ge=0.0)
+    notes: list[str] = Field(default_factory=list)
+
+
+class PsiDiagnostics(BaseModel):
+    """Solver-independent geometric & dynamical verification vector Psi."""
+
+    e_pen: float = Field(default=0.0, ge=0.0)
+    e_jump: float = Field(default=0.0, ge=0.0)
+    e_float: float | None = Field(default=None, ge=0.0, le=1.0)
+    psi_total: float = Field(default=0.0, ge=0.0)
+    per_entity_e_pen: dict[str, float] = Field(default_factory=dict)
+    per_entity_e_jump: dict[str, float] = Field(default_factory=dict)
 
 
 class StiffnessTier(StrEnum):
@@ -243,6 +303,8 @@ class EntitySpec(BaseModel):
     support_state: SupportState = SupportState.UNKNOWN
     is_kinematic_carrier: bool = False
     split_parent_id: str | None = None
+    ownership: OwnershipSpec | None = None
+    phases: list[PhaseSpec] = Field(default_factory=list)
     parts: list[PartSpec] = Field(min_length=1)
     keyframes: list[KeyframePose] = Field(default_factory=list)
 

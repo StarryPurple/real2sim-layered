@@ -366,7 +366,14 @@ def export_orthogonal_debug_video_mp4(
     l0_cnt = sum(
         1
         for m in modes.values()
-        if m in {ActivationMode.L0_OOD, ActivationMode.L0_LOW_GAIN, ActivationMode.L0_INFEASIBLE}
+        if m
+        in {
+            ActivationMode.L0_OOD,
+            ActivationMode.L0_LOW_GAIN,
+            ActivationMode.L0_INFEASIBLE,
+            ActivationMode.L0_UNVERIFIABLE,
+            ActivationMode.L0_INCONSISTENT,
+        }
     )
 
     frames: list[np.ndarray] = []

@@ -2,26 +2,191 @@
 
 from __future__ import annotations
 
+import math
 from dataclasses import dataclass
 
 import numpy as np
+from pydantic import BaseModel, Field
 
 from real2sim_layered.eval.metrics import evaluate_multiview_rgba
 from real2sim_layered.schemas import (
     ActivationMode,
     EvaluationReport,
+    FactorizedSceneIR,
     Geometry3DMetrics,
     MvoikCase,
+    PhysicalRegime,
     PhysicsDiagnostics,
+    PsiDiagnostics,
 )
+from real2sim_layered.verify import compute_psi_diagnostics
+
+ALL_ACTIVATION_MODES: tuple[ActivationMode, ...] = (
+    ActivationMode.L3_AUTONOMOUS,
+    ActivationMode.L2_BRIDGE,
+    ActivationMode.L1_DRIVEN,
+    ActivationMode.L0_OOD,
+    ActivationMode.L0_LOW_GAIN,
+    ActivationMode.L0_INFEASIBLE,
+    ActivationMode.L0_UNVERIFIABLE,
+    ActivationMode.L0_INCONSISTENT,
+)
+
+DEFAULT_PHYS_ALPHA: float = 5.0
+DEFAULT_PHYS_BETA: float = 0.5
+DEFAULT_PHYS_GAMMA: float = 2.0
 
 _ABSTENTION_MODES = frozenset(
     {
         ActivationMode.L0_OOD,
         ActivationMode.L0_LOW_GAIN,
         ActivationMode.L0_INFEASIBLE,
+        ActivationMode.L0_UNVERIFIABLE,
+        ActivationMode.L0_INCONSISTENT,
     }
 )
+
+
+class CompositeScore(BaseModel):
+    """Post-hoc composite reconstruction and physics score for one EvaluationReport."""
+
+    case_id: str
+    regime: PhysicalRegime
+    method_tag: str
+    ssim_norm: float | None = Field(default=None, ge=0.0, le=1.0)
+    s_geo: float = Field(ge=0.0, le=1.0)
+    s_phys: float = Field(ge=0.0, le=1.0)
+    s_recon: float = Field(ge=0.0, le=1.0)
+    e_pen: float = Field(default=0.0, ge=0.0)
+    e_jump: float = Field(default=0.0, ge=0.0)
+    e_float: float | None = Field(default=None, ge=0.0, le=1.0)
+    e_float_available: bool = False
+    finite: bool = True
+    mode_counts: dict[str, int] = Field(default_factory=dict)
+    total_entities: int = Field(default=0, ge=0)
+    l3_count: int = Field(default=0, ge=0)
+    l0_count: int = Field(default=0, ge=0)
+
+
+def _clip01(value: float) -> float:
+    if not math.isfinite(value):
+        return 0.0
+    return min(1.0, max(0.0, float(value)))
+
+
+def _compute_s_geo(report: EvaluationReport) -> tuple[float | None, float]:
+    ssim_norm = (
+        _clip01((float(report.recon_masked_ssim) + 1.0) / 2.0)
+        if report.recon_masked_ssim is not None
+        else None
+    )
+    geo_terms: list[float] = []
+    if report.recon_available is not False:
+        geo_terms.append(_clip01(float(report.recon_mean_iou)))
+        if ssim_norm is not None:
+            geo_terms.append(ssim_norm)
+    if report.geometry_3d is not None:
+        geo_terms.append(_clip01(float(report.geometry_3d.fscore_5pct)))
+    s_geo = _clip01(sum(geo_terms) / len(geo_terms)) if geo_terms else 0.0
+    return ssim_norm, s_geo
+
+
+def _compute_s_phys(
+    report: EvaluationReport,
+    psi: PsiDiagnostics | None,
+    *,
+    alpha: float,
+    beta: float,
+    gamma: float,
+) -> tuple[float, float, float, float | None, bool, bool]:
+    if psi is not None:
+        e_pen_raw = float(psi.e_pen)
+        e_jump_raw = float(psi.e_jump)
+        e_float = float(psi.e_float) if psi.e_float is not None else None
+    elif report.physics is not None:
+        e_pen_raw = float(report.physics.scale_normalized_max_pen)
+        e_jump_raw = float(report.physics.handover_max_vel_jump_mps)
+        e_float = None
+    else:
+        e_pen_raw = 0.0
+        e_jump_raw = 0.0
+        e_float = None
+
+    e_float_available = e_float is not None
+    physics_stable = report.physics is None or (
+        report.physics.stable and not report.physics.fatal_error
+    )
+    terms_finite = (
+        math.isfinite(e_pen_raw)
+        and math.isfinite(e_jump_raw)
+        and (e_float is None or math.isfinite(e_float))
+    )
+    finite = physics_stable and terms_finite
+    e_pen = max(0.0, e_pen_raw) if math.isfinite(e_pen_raw) else 0.0
+    e_jump = max(0.0, e_jump_raw) if math.isfinite(e_jump_raw) else 0.0
+    if not finite:
+        return 0.0, e_pen, e_jump, e_float, e_float_available, False
+    s_phys = math.exp(-alpha * e_pen) * math.exp(-beta * e_jump)
+    if e_float is not None:
+        s_phys *= math.exp(-gamma * max(0.0, e_float))
+    return _clip01(s_phys), e_pen, e_jump, e_float, e_float_available, True
+
+
+def _count_activation_modes(
+    committed_modes: dict[str, ActivationMode],
+) -> tuple[dict[str, int], int, int, int]:
+    counts: dict[str, int] = {mode.value: 0 for mode in ALL_ACTIVATION_MODES}
+    for mode in committed_modes.values():
+        counts[mode.value] = counts.get(mode.value, 0) + 1
+    total = len(committed_modes)
+    l3_count = counts[ActivationMode.L3_AUTONOMOUS.value]
+    l0_count = sum(counts[mode.value] for mode in _ABSTENTION_MODES)
+    return counts, total, l3_count, l0_count
+
+
+def compute_composite_scores(
+    report: EvaluationReport,
+    *,
+    psi: PsiDiagnostics | None = None,
+    alpha: float = DEFAULT_PHYS_ALPHA,
+    beta: float = DEFAULT_PHYS_BETA,
+    gamma: float = DEFAULT_PHYS_GAMMA,
+) -> CompositeScore:
+    """Compute post-hoc Selective Real2Sim composite scores (S_geo, S_phys, S_recon, modes)."""
+    for name, value in (("alpha", alpha), ("beta", beta), ("gamma", gamma)):
+        if not math.isfinite(value) or value < 0.0:
+            raise ValueError(f"{name} must be finite and nonnegative, got {value!r}")
+
+    ssim_norm, s_geo = _compute_s_geo(report)
+    s_phys, e_pen, e_jump, e_float, e_float_available, finite = _compute_s_phys(
+        report,
+        psi,
+        alpha=alpha,
+        beta=beta,
+        gamma=gamma,
+    )
+    s_recon = _clip01(0.5 * s_geo + 0.5 * s_phys)
+    mode_counts, total_entities, l3_count, l0_count = _count_activation_modes(
+        report.committed_modes
+    )
+    return CompositeScore(
+        case_id=report.case_id,
+        regime=report.regime,
+        method_tag=report.method_tag,
+        ssim_norm=ssim_norm,
+        s_geo=s_geo,
+        s_phys=s_phys,
+        s_recon=s_recon,
+        e_pen=e_pen,
+        e_jump=e_jump,
+        e_float=e_float,
+        e_float_available=e_float_available,
+        finite=finite,
+        mode_counts=mode_counts,
+        total_entities=total_entities,
+        l3_count=l3_count,
+        l0_count=l0_count,
+    )
 
 
 @dataclass(frozen=True)
@@ -111,6 +276,23 @@ def assemble_evaluation_report(
         wall_time_s=run_meta.wall_time_s,
         reasoner_tokens_used=run_meta.reasoner_tokens_used,
     )
+
+
+def evaluate_ir_psi(ir: FactorizedSceneIR) -> PsiDiagnostics:
+    """Compute solver-independent PsiDiagnostics directly from a FactorizedSceneIR."""
+    trajs = {
+        ent.entity_id: [
+            (
+                kf.frame_idx,
+                np.asarray(kf.position, dtype=np.float64),
+                np.asarray(kf.quat_wxyz, dtype=np.float64),
+            )
+            for kf in ent.keyframes
+        ]
+        for ent in ir.entities
+        if ent.keyframes
+    }
+    return compute_psi_diagnostics(ir, trajs, fps=ir.fps)
 
 
 def _format_modes(committed_modes: dict[str, ActivationMode]) -> str:

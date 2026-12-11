@@ -93,6 +93,7 @@ from real2sim_layered.tools import (
     load_rgba_frame,
     sample_frame_indices,
 )
+from real2sim_layered.verify import compute_psi_diagnostics
 
 _BASELINE_MODES = ("none", "always_rigid", "always_l1", "no_cavity", "no_refiner")
 
@@ -596,6 +597,7 @@ def _execute_stages(
         slot_caps=active,
         reasoner=reasoner,
         num_steps=options.num_steps,
+        camera=depth.camera,
     )
     if options.baseline_mode == "always_rigid":
         result.committed_modes = {
@@ -1080,6 +1082,22 @@ def reconstruct_case_pipeline(
         "vlm_model": options.vlm_model,
     }
     (out_dir / "provenance.json").write_text(json.dumps(provenance, indent=2), encoding="utf-8")
+    psi_trajs = {
+        ent.entity_id: [
+            (
+                kf.frame_idx,
+                np.asarray(kf.position, dtype=np.float64),
+                np.asarray(kf.quat_wxyz, dtype=np.float64),
+            )
+            for kf in ent.keyframes
+        ]
+        for ent in stages.ir_final.entities
+        if ent.keyframes
+    }
+    psi_diag = compute_psi_diagnostics(stages.ir_final, psi_trajs, fps=stages.ir_final.fps)
+    sim_dir = out_dir / "04_simulation"
+    sim_dir.mkdir(parents=True, exist_ok=True)
+    (sim_dir / "psi.json").write_text(psi_diag.model_dump_json(indent=2), encoding="utf-8")
     return ReconstructionRun(report=report, artifacts=paths, stages=stages)
 
 

@@ -44,6 +44,8 @@ _ACTIVATION_RGBA: dict[ActivationMode, tuple[float, float, float, float]] = {
     ActivationMode.L0_OOD: (0.84, 0.37, 0.00, 1.0),
     ActivationMode.L0_LOW_GAIN: (0.84, 0.37, 0.00, 1.0),
     ActivationMode.L0_INFEASIBLE: (0.65, 0.22, 0.22, 1.0),
+    ActivationMode.L0_UNVERIFIABLE: (0.55, 0.45, 0.72, 1.0),
+    ActivationMode.L0_INCONSISTENT: (0.75, 0.20, 0.35, 1.0),
 }
 
 _CONSTITUTIVE_RGBA: dict[ConstitutiveKind, tuple[float, float, float, float]] = {

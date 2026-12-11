@@ -138,6 +138,16 @@ class MemorySession(PhysicsSessionProtocol):
             num_steps=num_steps,
             stable=True,
             scale_normalized_max_pen=penetration,
+            per_entity_traj_err_norm={
+                entity.entity_id: 0.0
+                for entity in self.ir.entities
+                if not entity.is_kinematic_carrier
+            },
+            per_entity_obs_samples={
+                entity.entity_id: max(1, len(entity.keyframes))
+                for entity in self.ir.entities
+                if not entity.is_kinematic_carrier
+            },
         )
 
     def render_views(
@@ -495,6 +505,7 @@ def test_worthiness_precedence(scene: FactorizedSceneIR) -> None:
         "kinematic_loss": 0.5,
         "physics_loss": 0.0,
         "physically_consistent": False,
+        "obs_consistent": True,
     }
     assert evaluate_entity_worthiness(entity, **arguments).committed_mode == ActivationMode.L0_OOD
     arguments["n1_reachable"] = True
@@ -520,7 +531,12 @@ def test_worthiness_precedence(scene: FactorizedSceneIR) -> None:
 def test_worthiness_threshold_and_grasp(scene: FactorizedSceneIR) -> None:
     entity = scene.entities[0]
     verdict = evaluate_entity_worthiness(
-        entity, n1_reachable=True, has_physical_trigger=True, kinematic_loss=0.02, physics_loss=0.0
+        entity,
+        n1_reachable=True,
+        has_physical_trigger=True,
+        obs_consistent=True,
+        kinematic_loss=0.02,
+        physics_loss=0.0,
     )
     assert verdict.committed_mode == ActivationMode.L0_LOW_GAIN
     entity.forcing = ForcingKind.AGENT_GRASP
@@ -738,7 +754,7 @@ def test_n3_and_observation_consistency_hard_gates(scene: FactorizedSceneIR) -> 
         support_state=SupportState.UNKNOWN,
     )
     assert blocked_obs.delta_phys == pytest.approx(0.25)
-    assert blocked_obs.committed_mode == ActivationMode.L0_LOW_GAIN
+    assert blocked_obs.committed_mode == ActivationMode.L0_INCONSISTENT
     assert blocked_obs.obs_consistent is False
 
     # Passing both N3 and obs_consistent allows L3_AUTONOMOUS.

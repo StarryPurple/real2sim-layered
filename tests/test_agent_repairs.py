@@ -170,6 +170,16 @@ class RepairSession(PhysicsSessionProtocol):
             per_entity_max_pen=self.backend.replay_entity_pen
             if replay
             else self.backend.entity_pen,
+            per_entity_traj_err_norm={
+                entity.entity_id: 0.0
+                for entity in self.ir.entities
+                if not entity.is_kinematic_carrier
+            },
+            per_entity_obs_samples={
+                entity.entity_id: max(1, len(entity.keyframes))
+                for entity in self.ir.entities
+                if not entity.is_kinematic_carrier
+            },
         )
 
     def export_artifacts(self) -> tuple[BackendArtifact, ...]:
@@ -471,10 +481,16 @@ def test_unrelated_moving_bystander_is_not_a_contact_candidate() -> None:
 def test_real_angular_velocity_and_bounded_bridge_verdict() -> None:
     ir, backend = _scene(), RepairBackend()
     target = ir.entities[1]
-    for pose in target.keyframes:
-        pose.quat_wxyz = tuple(
-            Rotation.from_euler("z", pose.frame_idx / ir.fps).as_quat(scalar_first=True)
+    target.keyframes = [
+        KeyframePose(
+            frame_idx=frame,
+            position=(0.5 + 0.02 * frame, 0.0, 0.05),
+            quat_wxyz=tuple(Rotation.from_euler("z", frame / ir.fps).as_quat(scalar_first=True)),
         )
+        for frame in (0, 2, 4)
+    ]
+    backend.replay_entity_pen = {"target": 0.08}
+    backend.entity_pen = {"target": 0.0}
     ir.handover_windows = [
         HandoverWindow(
             window_id="release",
@@ -524,7 +540,7 @@ def test_per_entity_loss_does_not_smear_worst_body_penetration() -> None:
     assert verdicts["target"].physics_loss == 0.0
     assert verdicts["target"].delta_phys == 0.0
     assert result.committed_modes["driver"] == ActivationMode.L0_INFEASIBLE
-    assert result.committed_modes["target"] == ActivationMode.L3_AUTONOMOUS
+    assert result.committed_modes["target"] == ActivationMode.L0_LOW_GAIN
 
 
 def test_soft_deflection_has_separate_threshold_and_zero_loss_activation() -> None:
@@ -538,10 +554,19 @@ def test_soft_deflection_has_separate_threshold_and_zero_loss_activation() -> No
         per_entity_max_pen={"soft": 0.12},
     )
     assert is_physically_consistent(entity_diagnostics(diag, entity))[0]
-    verdict = evaluate_entity_worthiness(
+    verdict_unknown = evaluate_entity_worthiness(
         entity, n1_reachable=True, has_physical_trigger=True, kinematic_loss=0.0, physics_loss=0.0
     )
-    assert verdict.committed_mode == ActivationMode.L3_AUTONOMOUS
+    assert verdict_unknown.committed_mode == ActivationMode.L0_UNVERIFIABLE
+    verdict_gain = evaluate_entity_worthiness(
+        entity,
+        n1_reachable=True,
+        has_physical_trigger=True,
+        obs_consistent=True,
+        kinematic_loss=0.10,
+        physics_loss=0.01,
+    )
+    assert verdict_gain.committed_mode == ActivationMode.L3_AUTONOMOUS
     diag.flex_scale_normalized_max_pen = 0.21
     assert not is_physically_consistent(diag)[0]
 
@@ -917,7 +942,7 @@ def test_missing_observation_samples_are_never_treated_as_zero_error() -> None:
     )
     res = _execute(ir, MissingObsBackend(), num_steps=12)
     assert res.verdicts[0].obs_consistent is None
-    assert res.committed_modes["vis"] == ActivationMode.L0_LOW_GAIN
+    assert res.committed_modes["vis"] == ActivationMode.L0_UNVERIFIABLE
 
 
 def test_observation_consistency_checks_rotation_and_observability_tiers() -> None:

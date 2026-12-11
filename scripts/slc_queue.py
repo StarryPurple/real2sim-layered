@@ -239,7 +239,9 @@ def _cmd_enqueue(args: argparse.Namespace) -> None:
     if args.cases:
         cases = [c.strip() for c in args.cases.split(",") if c.strip()]
     else:
-        cases = sorted(p.name for p in dataset_root.iterdir() if p.is_dir())
+        input_dir = dataset_root / "with_gt" / "input"
+        scan_root = input_dir if input_dir.is_dir() else dataset_root
+        cases = sorted(p.name for p in scan_root.iterdir() if p.is_dir())
     # Showcase / hard cases first within the lane.
     ordered = sorted(cases, key=lambda cid: (0 if cid in _SHOWCASE_CASES else 1, cid))
     enqueued = 0

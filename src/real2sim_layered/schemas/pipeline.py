@@ -19,6 +19,7 @@ from real2sim_layered.schemas.ir import (
     HandoverState,
     MechanicsConstraintKind,
     PhysicsDiagnostics,
+    SurgeryOutcome,
 )
 from real2sim_layered.schemas.models import (
     CameraDepthBundle,
@@ -68,6 +69,8 @@ class BackendCapabilitySpec(BaseModel):
     supports_distance_query_rigid: bool = True
     supports_distance_query_continuum: bool = False
     supports_continuum_state_injection: bool = False
+    supports_continuum_loaded_handover: bool = False
+    supports_nonplanar_interface: bool = False
     supports_dynamic_events: bool = False
     supports_offscreen_render: bool = False
     supports_shadow_pass: bool = False
@@ -359,6 +362,25 @@ class PhysicsBackendProtocol(Protocol):
     def capability(self) -> BackendCapabilitySpec: ...
 
     def compile(self, ir: FactorizedSceneIR) -> PhysicsSessionProtocol: ...
+
+
+class InterfaceSurgeryProtocol(Protocol):
+    """First-class interface for topological fission/peeling surgery with conservation checks."""
+
+    @property
+    def supports_nonplanar(self) -> bool: ...
+
+    def can_apply(self, ir: FactorizedSceneIR, parent_entity_id: str) -> bool: ...
+
+    def apply_split(
+        self,
+        ir: FactorizedSceneIR,
+        parent_entity_id: str,
+        *,
+        plane_point_m: Vec3,
+        plane_normal: Vec3,
+        split_frame: int,
+    ) -> tuple[FactorizedSceneIR, SurgeryOutcome]: ...
 
 
 class VisualRendererProtocol(Protocol):

@@ -47,7 +47,10 @@ assert torch.cuda.is_available(), "CUDA unavailable"
 print("G0_VENV_OK:", torch.__version__, "gpus=", torch.cuda.device_count(), "mujoco=", mujoco.__version__)
 '
 
-# 3. Launch vLLM replicas on VLLM_GPUS.
+# 3. Pre-warm model weights once into node page cache, then launch vLLM replicas on VLLM_GPUS.
+echo "[$NODE_ID] Pre-warming Qwen3.5-27B safetensors into node page cache..."
+cat "$MODEL_DIR"/*.safetensors >/dev/null 2>&1 || true
+
 IFS=',' read -r -a VGPU_ARR <<<"$VLLM_GPUS"
 VLLM_PIDS=()
 VLLM_URLS=()
@@ -89,7 +92,7 @@ for idx in "${!VLLM_URLS[@]}"; do
   url="${VLLM_URLS[$idx]}"
   pid="${VLLM_PIDS[$idx]}"
   ready=0
-  for _ in $(seq 1 150); do
+  for _ in $(seq 1 300); do
     if ! kill -0 "$pid" 2>/dev/null; then
       echo "[$NODE_ID] ERROR: vLLM replica $idx died early!"
       tail -n 30 "$LOG_DIR/vllm_gpu${VGPU_ARR[$idx]}.log" || true

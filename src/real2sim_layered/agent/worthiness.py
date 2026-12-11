@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import math
-from dataclasses import dataclass
 from typing import TypedDict, Unpack
 
 from real2sim_layered.schemas.ir import (
@@ -11,12 +10,22 @@ from real2sim_layered.schemas.ir import (
     ConstitutiveKind,
     EntitySpec,
     ForcingKind,
+    ModeDecision,
     PhysicsDiagnostics,
     WorthinessVerdict,
 )
 from real2sim_layered.schemas.models import SupportState
 
+__all__ = [
+    "decide_activation_mode",
+    "entity_diagnostics",
+    "evaluate_entity_worthiness",
+]
+
 _DEFORMABLE_KINDS = frozenset({ConstitutiveKind.ELASTIC_SOLID, ConstitutiveKind.FLEXIBLE_1D_2D})
+_DRIVEN_FORCINGS = frozenset(
+    {ForcingKind.AGENT_GRASP, ForcingKind.TOOL_MEDIATED, ForcingKind.SELF_ACTUATED}
+)
 _OPTION_KEYS = frozenset(
     {"start_frame", "end_frame", "obs_consistent", "support_state", "require_physical_trigger"}
 )
@@ -81,46 +90,47 @@ class _WorthinessOptions(TypedDict, total=False):
     require_physical_trigger: bool
 
 
-@dataclass(frozen=True)
-class _GateInputs:
-    n1_reachable: bool
-    driven: bool
-    physically_consistent: bool
-    has_physical_trigger: bool
-    require_physical_trigger: bool
-    obs_consistent: bool | None
-    delta: float
-    threshold_delta: float
-    zero_clean: bool
-
-
-def _decide_activation_mode(gate: _GateInputs) -> tuple[ActivationMode, str]:
-    if not gate.n1_reachable:
-        decision = (ActivationMode.L0_OOD, "Outside the selected backend's capability domain")
-    elif gate.driven:
-        decision = (ActivationMode.L1_DRIVEN, "Dynamical coordinates remain externally driven")
-    elif not gate.physically_consistent:
-        decision = (ActivationMode.L0_INFEASIBLE, "Physical consistency or clearance failed")
-    elif gate.require_physical_trigger and not gate.has_physical_trigger:
-        decision = (
+def decide_activation_mode(
+    *,
+    n1_reachable: bool,
+    driven: bool,
+    physically_consistent: bool,
+    has_physical_trigger: bool,
+    obs_consistent: bool | None,
+    delta: float,
+    threshold_delta: float = 0.02,
+    require_physical_trigger: bool = True,
+) -> ModeDecision:
+    """Evaluate the total 8-branch tri-state selective gating decision tree."""
+    if not n1_reachable:
+        level, reason = ActivationMode.L0_OOD, "Outside the selected backend's capability domain"
+    elif driven:
+        level, reason = ActivationMode.L1_DRIVEN, "Dynamical coordinates remain externally driven"
+    elif not physically_consistent:
+        level, reason = ActivationMode.L0_INFEASIBLE, "Physical consistency or clearance failed"
+    elif require_physical_trigger and not has_physical_trigger:
+        level, reason = (
             ActivationMode.L0_LOW_GAIN,
             "No physical trigger (N3) for autonomous activation",
         )
-    elif gate.obs_consistent is False:
-        decision = (
-            ActivationMode.L0_LOW_GAIN,
+    elif obs_consistent is None:
+        level, reason = (
+            ActivationMode.L0_UNVERIFIABLE,
+            "Observation consistency is unverifiable (missing or occluded evidence)",
+        )
+    elif obs_consistent is False:
+        level, reason = (
+            ActivationMode.L0_INCONSISTENT,
             "Autonomous rollout violates observation consistency",
         )
-    elif gate.delta > gate.threshold_delta:
-        decision = (ActivationMode.L3_AUTONOMOUS, "Counterfactual gain exceeds threshold")
-    elif gate.has_physical_trigger and gate.zero_clean:
-        decision = (
-            ActivationMode.L3_AUTONOMOUS,
-            "Clean physical motion needs no counterfactual improvement",
-        )
+    elif delta > threshold_delta:
+        level, reason = ActivationMode.L3_AUTONOMOUS, "Counterfactual gain exceeds threshold"
     else:
-        decision = (ActivationMode.L0_LOW_GAIN, "Counterfactual gain does not exceed threshold")
-    return decision
+        level, reason = (
+            ActivationMode.L0_LOW_GAIN,
+            "Counterfactual gain does not exceed threshold",
+        )
+    return ModeDecision(level=level, reason=reason)
 
 
 def evaluate_entity_worthiness(
@@ -134,7 +144,7 @@ def evaluate_entity_worthiness(
     physically_consistent: bool = True,
     **options: Unpack[_WorthinessOptions],
 ) -> WorthinessVerdict:
-    """Apply reachability, driven, feasibility, N3 trigger, observation, and gain gates in order."""
+    """Apply reachability, driven, feasibility, N3 trigger, tri-state obs, and gain gates."""
     if unknown := set(options) - _OPTION_KEYS:
         raise TypeError(f"Unexpected worthiness arguments: {sorted(unknown)!r}")
     if not all(
@@ -149,24 +159,17 @@ def evaluate_entity_worthiness(
     require_physical_trigger = options.get("require_physical_trigger", True)
     if end_frame < start_frame:
         raise ValueError("end_frame must be greater than or equal to start_frame")
-    driven = entity.is_kinematic_carrier or (
-        entity.forcing
-        in {ForcingKind.AGENT_GRASP, ForcingKind.TOOL_MEDIATED, ForcingKind.SELF_ACTUATED}
-        and not has_physical_trigger
-    )
+    driven = entity.is_kinematic_carrier or entity.forcing in _DRIVEN_FORCINGS
     delta = kinematic_loss - physics_loss
-    mode, reason = _decide_activation_mode(
-        _GateInputs(
-            n1_reachable=n1_reachable,
-            driven=driven,
-            physically_consistent=physically_consistent,
-            has_physical_trigger=has_physical_trigger,
-            require_physical_trigger=require_physical_trigger,
-            obs_consistent=obs_consistent,
-            delta=delta,
-            threshold_delta=threshold_delta,
-            zero_clean=kinematic_loss == physics_loss == 0.0,
-        )
+    decision = decide_activation_mode(
+        n1_reachable=n1_reachable,
+        driven=driven,
+        physically_consistent=physically_consistent,
+        has_physical_trigger=has_physical_trigger,
+        obs_consistent=obs_consistent,
+        delta=delta,
+        threshold_delta=threshold_delta,
+        require_physical_trigger=require_physical_trigger,
     )
     return WorthinessVerdict(
         entity_id=entity.entity_id,
@@ -182,6 +185,6 @@ def evaluate_entity_worthiness(
         threshold_delta=threshold_delta,
         obs_consistent=obs_consistent,
         support_state=support_state,
-        committed_mode=mode,
-        reason=reason,
+        committed_mode=decision.level,
+        reason=decision.reason,
     )

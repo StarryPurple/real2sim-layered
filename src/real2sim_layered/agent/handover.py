@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import math
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from itertools import pairwise
 from statistics import median
 from typing import cast
@@ -96,16 +96,16 @@ def bridge_handover_window(
     window: HandoverWindow,
     *,
     camera_pos: Vec3,
-    anchor_pos: Vec3,
+    anchor_pos: Vec3 | Mapping[str, Vec3],
     pre_release_positions: list[Vec3],
     timestamps: list[float],
     score_fn: Callable[[Vec3], tuple[float, float, bool]],
     carrier_omega_rps: Vec3 = (0.0, 0.0, 0.0),
     lever_arm_m: Vec3 = (0.0, 0.0, 0.0),
 ) -> list[HandoverState]:
-    """Sweep nine depths in [0.8, 1.2]; return the top two feasible states per entity."""
-    if not all(math.isfinite(value) for value in (*camera_pos, *anchor_pos)):
-        raise ValueError("camera and anchor positions must be finite")
+    """Sweep nine depths in [0.8, 1.2] along calibrated ray; return top two feasible states per entity."""
+    if not all(math.isfinite(value) for value in camera_pos):
+        raise ValueError("camera position must be finite")
     velocity = compute_despiked_release_velocity(
         pre_release_positions,
         timestamps,
@@ -113,33 +113,35 @@ def bridge_handover_window(
         lever_arm_m=lever_arm_m,
     )
     weight = observability_visual_weight(window.observability)
-    ranked: list[tuple[float, HandoverState]] = []
-    for depth in (1.0, 0.95, 1.05, 0.9, 1.1, 0.85, 1.15, 0.8, 1.2):
-        position: Vec3 = (
-            camera_pos[0] + depth * (anchor_pos[0] - camera_pos[0]),
-            camera_pos[1] + depth * (anchor_pos[1] - camera_pos[1]),
-            camera_pos[2] + depth * (anchor_pos[2] - camera_pos[2]),
-        )
-        iou, stability, feasible = score_fn(position)
-        if not feasible:
-            continue
-        state = HandoverState(
-            entity_id=window.entity_ids[0],
-            position_m=position,
-            linear_vel_mps=velocity,
-            angular_vel_rps=carrier_omega_rps,
-            ray_lambda=depth,
-            observability_weight=weight,
-            input_view_iou=iou,
-            contact_stability=stability,
-        )
-        ranked.append((weight * iou + (1 - weight) * stability, state))
-    ranked.sort(key=lambda item: item[0], reverse=True)
-    return [
-        state.model_copy(update={"entity_id": entity_id})
-        for entity_id in window.entity_ids
-        for _, state in ranked[:2]
-    ]
+    results: list[HandoverState] = []
+    for entity_id in window.entity_ids:
+        ent_anchor: Vec3 = anchor_pos[entity_id] if isinstance(anchor_pos, Mapping) else anchor_pos
+        if not all(math.isfinite(value) for value in ent_anchor):
+            raise ValueError(f"anchor position for {entity_id!r} must be finite")
+        ranked: list[tuple[float, HandoverState]] = []
+        for depth in (1.0, 0.95, 1.05, 0.9, 1.1, 0.85, 1.15, 0.8, 1.2):
+            position: Vec3 = (
+                camera_pos[0] + depth * (ent_anchor[0] - camera_pos[0]),
+                camera_pos[1] + depth * (ent_anchor[1] - camera_pos[1]),
+                camera_pos[2] + depth * (ent_anchor[2] - camera_pos[2]),
+            )
+            iou, stability, feasible = score_fn(position)
+            if not feasible:
+                continue
+            state = HandoverState(
+                entity_id=entity_id,
+                position_m=position,
+                linear_vel_mps=velocity,
+                angular_vel_rps=carrier_omega_rps,
+                ray_lambda=depth,
+                observability_weight=weight,
+                input_view_iou=iou,
+                contact_stability=stability,
+            )
+            ranked.append((weight * iou + (1 - weight) * stability, state))
+        ranked.sort(key=lambda item: item[0], reverse=True)
+        results.extend(state for _, state in ranked[:2])
+    return results
 
 
 def _wait_for_clearance(

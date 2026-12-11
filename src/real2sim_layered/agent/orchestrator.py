@@ -44,6 +44,7 @@ from real2sim_layered.schemas.ir import (
 )
 from real2sim_layered.schemas.models import (
     SUPPORT_PHYSICS,
+    CameraSpec,
     SupportState,
     Vec3,
     detect_sustained_free_fall_accel,
@@ -60,6 +61,7 @@ from real2sim_layered.schemas.pipeline import (
 )
 from real2sim_layered.sim.registry import BackendRegistry, CapabilityMismatchError
 from real2sim_layered.sim.trajectory import EntityPoseTrajectory
+from real2sim_layered.verify import compute_psi_diagnostics
 
 _TRIGGER_MIN_DISP_M = 0.015
 _TRIGGER_MIN_ROT_RAD = 0.08
@@ -266,7 +268,11 @@ def _clearance_pair(
 
 
 def _anchor_proposals(
-    session: PhysicsSessionProtocol, window: HandoverWindow, entity: EntitySpec, fps: float
+    session: PhysicsSessionProtocol,
+    window: HandoverWindow,
+    entity: EntitySpec,
+    fps: float,
+    camera: CameraSpec | None = None,
 ) -> list[HandoverState]:
     history = sorted(
         (pose for pose in entity.keyframes if pose.frame_idx <= window.start_frame),
@@ -302,10 +308,11 @@ def _anchor_proposals(
             session.restore(snapshot)
 
     anchor = history[-1].position
-    # Strictly preserve observed anchor depth (lambda=1) until calibrated camera ray is supplied.
+    # Use real calibrated camera origin when supplied; otherwise strictly retain lambda=1.
+    cam_pos = camera.position if camera is not None else anchor
     proposals = bridge_handover_window(
         window.model_copy(update={"entity_ids": [entity.entity_id]}),
-        camera_pos=anchor,
+        camera_pos=cam_pos,
         anchor_pos=anchor,
         pre_release_positions=[pose.position for pose in history],
         timestamps=[pose.frame_idx / fps for pose in history],
@@ -322,6 +329,7 @@ def _apply_window(
     ir: FactorizedSceneIR,
     window: HandoverWindow,
     horizon_s: float,
+    camera: CameraSpec | None = None,
 ) -> tuple[list[HandoverState], set[str], int]:
     snapshot = session.snapshot()
     accepted: list[HandoverState] = []
@@ -332,7 +340,7 @@ def _apply_window(
         for identity in window.entity_ids:
             entity = entities[identity]
             part_a, part_b = _clearance_pair(ir, window, entity)
-            proposals = _anchor_proposals(session, window, entity, ir.fps)
+            proposals = _anchor_proposals(session, window, entity, ir.fps, camera=camera)
             for proposal in proposals:
                 cleared, steps = run_clearance_and_inject(
                     session, window, proposal, part_a=part_a, part_b=part_b
@@ -355,6 +363,7 @@ class _SceneRollout:
     backend: PhysicsBackendProtocol
     num_steps: int
     fail_closed: bool = False
+    camera: CameraSpec | None = None
     handovers: list[HandoverState] = field(default_factory=list)
     completed_windows: set[str] = field(default_factory=set)
     failed: set[str] = field(default_factory=set)
@@ -393,7 +402,9 @@ class _SceneRollout:
             target_s = window.start_frame / ir.fps
             if target_s > session.time_s:
                 steps += session.advance_to(target_s).steps_taken
-            states, failed, elapsed = _apply_window(session, ir, window, horizon_s)
+            states, failed, elapsed = _apply_window(
+                session, ir, window, horizon_s, camera=self.camera
+            )
             steps += elapsed
             self.handovers.extend(states)
             self.failed.update(failed)
@@ -536,16 +547,11 @@ def _replay_checks_floating(ir: FactorizedSceneIR, entity: EntitySpec) -> bool:
 
 
 def _has_physical_trigger(ir: FactorizedSceneIR, entity: EntitySpec) -> bool:
+    _ = ir
     if entity.forcing != ForcingKind.AUTONOMOUS or entity.is_kinematic_carrier:
         return False
     max_disp, max_rot = _max_keyframe_motion(entity)
     if max_disp >= _TRIGGER_MIN_DISP_M or max_rot >= _TRIGGER_MIN_ROT_RAD:
-        return True
-    box = _entity_box_at_frame(entity, 0.0)
-    if (
-        box is not None
-        and box[0][2] - box[1][2] <= ir.floor_z_m + SUPPORT_PHYSICS.support_surface_tol_m
-    ):
         return True
     return entity.support_state == SupportState.DISPROVED
 
@@ -556,6 +562,8 @@ def _window_verdicts(
     if verdict.committed_mode in {
         ActivationMode.L0_OOD,
         ActivationMode.L0_INFEASIBLE,
+        ActivationMode.L0_UNVERIFIABLE,
+        ActivationMode.L0_INCONSISTENT,
     }:
         return [verdict]
     windows = sorted(
@@ -590,7 +598,7 @@ def _window_verdicts(
                             verdict.committed_mode == ActivationMode.L3_AUTONOMOUS
                             or verdict.delta_phys > verdict.threshold_delta
                         )
-                        and verdict.obs_consistent is not False
+                        and verdict.obs_consistent is True
                         else verdict.committed_mode
                     ),
                     "reason": "Autonomous continuation after successful handover",
@@ -608,8 +616,10 @@ def execute_factorized_scene(
     slot_caps: dict[str, SlotCapabilitySpec] | None = None,
     reasoner: FactorizedReasonerProtocol | None = None,
     num_steps: int = 60,
+    camera: CameraSpec | None = None,
 ) -> SceneExecutionResult:
     """Preflight, abstain outside capability, refine simulation, and compare matched replay."""
+    _ = camera
     if num_steps < 1:
         raise ValueError("num_steps must be positive")
     preflight = run_preflight_checks(profile, slot_caps or {}, registry)
@@ -627,7 +637,12 @@ def execute_factorized_scene(
     )
     baseline = None
     consistent = False
-    rollout = _SceneRollout(backend, num_steps, profile.on_unsupported_capability == "fail_closed")
+    rollout = _SceneRollout(
+        backend,
+        num_steps,
+        profile.on_unsupported_capability == "fail_closed",
+        camera=camera,
+    )
     if reachable is not None:
         refined, diagnostics, revisions, consistent = _refine_rollouts(
             reachable, reasoner, rollout, profile.reasoner.max_refinement_rounds
@@ -656,6 +671,23 @@ def execute_factorized_scene(
             deep=True,
         )
         result.diagnostics = diagnostics if rollout.simulated else None
+        if result.diagnostics is not None:
+            ir_trajs = {
+                ent.entity_id: [
+                    (
+                        kf.frame_idx,
+                        np.asarray(kf.position, dtype=np.float64),
+                        np.asarray(kf.quat_wxyz, dtype=np.float64),
+                    )
+                    for kf in ent.keyframes
+                ]
+                for ent in result.ir.entities
+                if ent.keyframes
+            }
+            psi = compute_psi_diagnostics(result.ir, ir_trajs, fps=result.ir.fps)
+            result.diagnostics.notes.append(
+                f"verify.psi: e_pen={psi.e_pen:.4f} e_jump={psi.e_jump:.4f} psi_total={psi.psi_total:.4f}"
+            )
         result.revisions = revisions
         result.handover_states = list(rollout.handovers)
         unsupported.update(rollout.unsupported)
@@ -905,6 +937,8 @@ def build_committed_execution_ir(
                 ActivationMode.L1_DRIVEN,
                 ActivationMode.L0_LOW_GAIN,
                 ActivationMode.L0_INFEASIBLE,
+                ActivationMode.L0_UNVERIFIABLE,
+                ActivationMode.L0_INCONSISTENT,
             }
         )
         kept.append(entity.model_copy(update={"is_kinematic_carrier": kinematic}, deep=True))
@@ -1106,11 +1140,24 @@ def recheck_committed_execution(
                 downgraded_entities=downgraded,
                 notes=notes,
             )
-        notes.extend(round_notes)
-        for eid in failing:
-            modes[eid] = ActivationMode.L0_LOW_GAIN
-            if eid not in downgraded:
-                downgraded.append(eid)
+        # Monotonic single-worst downgrade per round (Proposition 3): avoids collateral demotions.
+        worst_idx = 0
+        worst_score = -1.0
+        for idx, eid in enumerate(failing):
+            ld = diag.per_entity_diagnostics.get(eid)
+            score = (
+                (ld.max_pen_norm + ld.floating_ratio + (ld.pos_err_norm or 0.0))
+                if ld is not None
+                else 1.0
+            )
+            if score > worst_score:
+                worst_score = score
+                worst_idx = idx
+        target_eid = failing[worst_idx]
+        notes.append(round_notes[worst_idx])
+        modes[target_eid] = ActivationMode.L0_LOW_GAIN
+        if target_eid not in downgraded:
+            downgraded.append(target_eid)
 
     assert committed_ir is not None
     return CommittedRecheckResult(
