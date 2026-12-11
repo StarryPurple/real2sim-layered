@@ -29,13 +29,6 @@ _mj = cast(Any, mujoco)
 
 _SHADOW_FLOOR_MIN = 0.35
 _SHADOW_BLUR_SIGMA = 2.2
-_SHADOW_DOME_SAMPLES: tuple[tuple[tuple[float, float, float], float], ...] = (
-    ((0.35, -0.35, -1.0), 3.0),
-    ((0.44, -0.35, -1.0), 1.0),
-    ((0.26, -0.35, -1.0), 1.0),
-    ((0.35, -0.26, -1.0), 1.0),
-    ((0.35, -0.44, -1.0), 1.0),
-)
 
 _ACTIVATION_RGBA: dict[ActivationMode, tuple[float, float, float, float]] = {
     ActivationMode.L3_AUTONOMOUS: (0.00, 0.62, 0.45, 1.0),
@@ -214,6 +207,7 @@ def _render_debug_pass(
     if show_contacts:
         options.flags[_mj.mjtVisFlag.mjVIS_CONTACTPOINT] = 1
     renderer.update_scene(session.data, scene_option=options)
+    _configure_studio_lights(renderer, camera)
     configure_renderer_camera(renderer, camera, basis[0], basis[1])
     return np.asarray(renderer.render(), dtype=np.uint8)
 
@@ -237,8 +231,27 @@ def _shadow_clip_for_camera(model: Any, camera: CameraSpec, orig_clip: float) ->
     return max(orig_clip, max(4.0, 2.5 * cam_dist) / extent)
 
 
+def _studio_camera_frame(camera: CameraSpec) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Return unit (forward, right, key_dir) vectors in the camera's front hemisphere."""
+    target = np.asarray(camera.target, dtype=np.float32)
+    cam_forward = target - np.asarray(camera.position, dtype=np.float32)
+    cam_norm = float(np.linalg.norm(cam_forward))
+    if cam_norm > 1e-6:
+        cam_forward = cam_forward / cam_norm
+    else:
+        cam_forward = np.array([0.0, 1.0, 0.0], dtype=np.float32)
+    cam_right = np.cross(cam_forward, np.array([0.0, 0.0, 1.0], dtype=np.float32))
+    if float(np.linalg.norm(cam_right)) < 1e-6:
+        cam_right = np.array([1.0, 0.0, 0.0], dtype=np.float32)
+    else:
+        cam_right = cam_right / float(np.linalg.norm(cam_right))
+    key_dir = 0.52 * cam_forward + 0.55 * cam_right + np.array([0.0, 0.0, -0.65], dtype=np.float32)
+    key_dir /= np.linalg.norm(key_dir)
+    return cam_forward, cam_right, key_dir
+
+
 def _configure_studio_lights(renderer: Any, camera: CameraSpec) -> None:
-    """Configure directional shadow-casting key + soft fill studio lights on the scene."""
+    """Configure unit-gain front-hemisphere key + soft fill studio lights on the scene."""
     renderer.scene.flags[_mj.mjtRndFlag.mjRND_SHADOW] = 1
     target = np.asarray(camera.target, dtype=np.float32)
     cam_dist = float(
@@ -248,11 +261,11 @@ def _configure_studio_lights(renderer: Any, camera: CameraSpec) -> None:
         )
     )
     shadow_dist = max(1.5, cam_dist)
-    key_dir = np.array([0.35, -0.35, -1.0], dtype=np.float32)
-    key_dir /= np.linalg.norm(key_dir)
-    fill_dir = np.array([-0.45, 0.40, -0.85], dtype=np.float32)
+    cam_forward, cam_right, key_dir = _studio_camera_frame(camera)
+    fill_dir = 0.78 * cam_forward - 0.42 * cam_right + np.array([0.0, 0.0, -0.45], dtype=np.float32)
     fill_dir /= np.linalg.norm(fill_dir)
 
+    # Calibrated so a front-facing surface receives ~1.0 total gain (no highlight clipping or darkening).
     renderer.scene.nlight = 3
     key = renderer.scene.lights[0]
     key.type = int(_mj.mjtLightType.mjLIGHT_DIRECTIONAL)
@@ -260,9 +273,9 @@ def _configure_studio_lights(renderer: Any, camera: CameraSpec) -> None:
     key.castshadow = 1
     key.dir[:] = key_dir
     key.pos[:] = target - shadow_dist * key_dir
-    key.ambient[:] = (0.22, 0.22, 0.22)
-    key.diffuse[:] = (0.72, 0.72, 0.72)
-    key.specular[:] = (0.18, 0.18, 0.18)
+    key.ambient[:] = (0.16, 0.16, 0.16)
+    key.diffuse[:] = (0.45, 0.45, 0.45)
+    key.specular[:] = (0.08, 0.08, 0.08)
 
     fill = renderer.scene.lights[1]
     fill.type = int(_mj.mjtLightType.mjLIGHT_DIRECTIONAL)
@@ -270,17 +283,19 @@ def _configure_studio_lights(renderer: Any, camera: CameraSpec) -> None:
     fill.castshadow = 0
     fill.dir[:] = fill_dir
     fill.pos[:] = target - shadow_dist * fill_dir
-    fill.ambient[:] = (0.10, 0.10, 0.10)
-    fill.diffuse[:] = (0.30, 0.30, 0.30)
-    fill.specular[:] = (0.05, 0.05, 0.05)
+    fill.ambient[:] = (0.08, 0.08, 0.08)
+    fill.diffuse[:] = (0.18, 0.18, 0.18)
+    fill.specular[:] = (0.0, 0.0, 0.0)
 
     rim = renderer.scene.lights[2]
     rim.type = int(_mj.mjtLightType.mjLIGHT_DIRECTIONAL)
-    rim.headlight = 1
+    rim.headlight = 0
     rim.castshadow = 0
-    rim.ambient[:] = (0.10, 0.10, 0.10)
-    rim.diffuse[:] = (0.18, 0.18, 0.18)
-    rim.specular[:] = (0.05, 0.05, 0.05)
+    rim.dir[:] = cam_forward
+    rim.pos[:] = np.asarray(camera.position, dtype=np.float32)
+    rim.ambient[:] = (0.04, 0.04, 0.04)
+    rim.diffuse[:] = (0.20, 0.20, 0.20)
+    rim.specular[:] = (0.0, 0.0, 0.0)
 
 
 def _render_shadow_transmittance(
@@ -325,7 +340,17 @@ def _render_shadow_transmittance(
 
         acc_shadow = np.zeros((camera.height, camera.width), dtype=np.float32)
         acc_unlit = np.zeros((camera.height, camera.width), dtype=np.float32)
-        for raw_dir, weight in _SHADOW_DOME_SAMPLES:
+        _, cam_right, key_dir = _studio_camera_frame(camera)
+        jitter_up = np.cross(cam_right, key_dir)
+        jitter_up /= max(float(np.linalg.norm(jitter_up)), 1e-6)
+        dome_samples = (
+            (key_dir, 3.0),
+            (key_dir + 0.09 * cam_right, 1.0),
+            (key_dir - 0.09 * cam_right, 1.0),
+            (key_dir + 0.09 * jitter_up, 1.0),
+            (key_dir - 0.09 * jitter_up, 1.0),
+        )
+        for raw_dir, weight in dome_samples:
             light_dir = np.asarray(raw_dir, dtype=np.float32)
             light_dir /= np.linalg.norm(light_dir)
             light.dir[:] = light_dir

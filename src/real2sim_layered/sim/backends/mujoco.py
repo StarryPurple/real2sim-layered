@@ -221,8 +221,8 @@ def _visual_mesh_geom(
             "material",
             name=f"{part.part_id}_mat",
             texture=f"{part.part_id}_tex",
-            specular="0.2",
-            shininess="0.2",
+            specular="0.10",
+            shininess="0.15",
         )
         appearance = {"material": f"{part.part_id}_mat"}
     if visual_only:
@@ -352,6 +352,7 @@ def _carved_geoms(body: ET.Element, part: PartSpec, asset: ET.Element) -> bool:
         and carved.report.opening_preserved
         and carved.walls
         and len(carved.mass_fractions) == len(carved.walls)
+        and all(len(np.unique(wall.vertices, axis=0)) >= 4 for wall in carved.walls)
     ):
         return False
     for index, (wall, frac) in enumerate(zip(carved.walls, carved.mass_fractions, strict=True)):
@@ -548,9 +549,9 @@ class _SceneLowering:
         ET.SubElement(
             self.world,
             "light",
-            pos="0 2 3",
-            dir="0 -1 -1",
-            diffuse="0.35 0.35 0.35",
+            pos="0 -2 3",
+            dir="0 1 -1",
+            diffuse="0.45 0.45 0.45",
         )
         self.bodies: dict[str, ET.Element] = {}
         self.visiting: set[str] = set()

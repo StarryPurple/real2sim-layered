@@ -248,10 +248,34 @@ def _render_rgb_frame(
 
 
 def _compile_mujoco(backend: PhysicsBackendProtocol, ir: FactorizedSceneIR) -> MuJoCoSession:
+    import xml.etree.ElementTree as ET
+
     session = backend.compile(ir)
     if not isinstance(session, MuJoCoSession):
         raise TypeError(f"Expected MuJoCoSession from mujoco backend, got {type(session)!r}")
-    return session
+    root = ET.fromstring(session.mjcf_xml)
+    asset = root.find("asset")
+    if asset is None:
+        asset = ET.SubElement(root, "asset")
+    ET.SubElement(
+        asset,
+        "texture",
+        type="skybox",
+        builtin="gradient",
+        rgb1="0.86 0.91 0.97",
+        rgb2="0.97 0.98 1.00",
+        width="256",
+        height="256",
+    )
+    visual = root.find("visual")
+    if visual is None:
+        visual = ET.SubElement(root, "visual")
+    hl = visual.find("headlight")
+    if hl is not None:
+        hl.set("ambient", "0.52 0.52 0.52")
+        hl.set("diffuse", "0.55 0.55 0.55")
+        hl.set("specular", "0.10 0.10 0.10")
+    return MuJoCoSession(ET.tostring(root, encoding="unicode"), ir)
 
 
 def _apply_lateral_impulse(

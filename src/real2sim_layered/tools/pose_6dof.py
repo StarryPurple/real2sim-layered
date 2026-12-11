@@ -213,7 +213,12 @@ class _Fit:
         union = np.count_nonzero(raster | self.observation.mask)
         silhouette = 1 - intersection / max(1, union)
         auxiliary = self._surface_loss(rotation, indices, depths[valid], valid)
-        return float(chamfer + 0.25 * silhouette + auxiliary + 2 * (1 - np.mean(valid)))
+        cam_fwd = self.projection.basis[2]
+        prior = Rotation.from_euler("z", float(np.arctan2(-cam_fwd[0], cam_fwd[1])))
+        upright_tilt = 1.0 - float(rotation.apply((0.0, 0.0, 1.0))[2])
+        prior_dev = float((prior.inv() * rotation).magnitude())
+        prior_reg = 0.22 * upright_tilt + 0.05 * prior_dev
+        return float(chamfer + 0.25 * silhouette + auxiliary + prior_reg + 2 * (1 - np.mean(valid)))
 
     def _surface_loss(
         self, rotation: Rotation, indices: np.ndarray, depths: np.ndarray, valid: np.ndarray
@@ -354,17 +359,20 @@ def _track_instance(
             if best in frames and observations[frames.index(best)].visibility >= 0.25
             else int(np.argmax([item.visibility * len(item.pixels) for item in observations]))
         )
+        cam_fwd = projection.basis[2]
+        prior = Rotation.from_euler("z", float(np.arctan2(-cam_fwd[0], cam_fwd[1])))
+        rotations = [prior for _ in frames]
         traversal = [anchor, *range(anchor + 1, len(frames)), *range(anchor - 1, -1, -1)]
         for index in traversal:
             neighbor = index - 1 if index > anchor else index + 1
-            initial = rotations[neighbor] if index != anchor else Rotation.identity()
+            initial = rotations[neighbor] if index != anchor else prior
             rotations[index] = initial
             observation = observations[index]
             if observation.visibility < 0.25:
                 continue
             fit = _Fit(surface, projection, observation, centers[index])
             if index == anchor:
-                coarse = _coarse_rotations()
+                coarse = Rotation.concatenate([prior, _coarse_rotations()])
                 losses = [fit.loss(rotation, 1.0) for rotation in coarse]
                 candidates = [
                     fit.refine(coarse[int(candidate)], 0.9) for candidate in np.argsort(losses)[:2]
