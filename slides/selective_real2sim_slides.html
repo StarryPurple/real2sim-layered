@@ -895,7 +895,7 @@
         <div class="slide-top-meta">Selective Real2Sim · 因果-认识论分层物理重建</div>
         <div class="slide-header">
           <div class="slide-title-row"><span class="tag">视频</span><h2>2×2 实时视频展示 I：刚体堆叠、遮挡容器与 L3 旗舰</h2></div>
-          <div class="subtitle">每个视频内部均为 2×2 紧裁四分屏（GT | 重建 sRGB 提亮 | 轮廓残差 | 模式指标 HUD）；点击右上角「放大」可全屏播放</div>
+          <div class="subtitle">每个视频内部均为 2×2 紧裁四分屏（GT | 原生正面棚拍重建 | 轮廓残差 | 模式指标 HUD）；点击右上角「放大」可全屏播放</div>
         </div>
         <div class="slide-body">
           <div class="grid-2x2">
@@ -1034,7 +1034,7 @@
               <ul>
                 <li><b>保真与消融</b>：对 <code>always_l1</code> 综合分持平（<code>+0.021±0.023</code>），优势在于反事实可编辑性与崩溃鲁棒性；<code>no_cavity / no_refiner</code> 30 例均值未拉开。</li>
                 <li><b>判决覆盖</b>：<code>L3 = 2/68</code>，<code>L2_BRIDGE = 0</code>，<code>L0_UNVERIFIABLE = 0</code>；<code>e_float = NA</code>（缺共享手部检测器）。</li>
-                <li><b>渲染暗沉根因（已定位修复）</b>：MuJoCo 4.0 纹理缺 <code>colorspace="sRGB"</code> + 顶射自阴影导致正面发黑；代码层已补 sRGB 与正面补光，演示视频已做 sRGB 校正。</li>
+                <li><b>渲染暗沉与朝向根因（Claude 审计定位并已修复重渲染）</b>：原主光反向背光（<code>key_dir=[0.35,-0.35,-1]</code>）致正面自阴影发黑，现改为 1.0 增益正面棚拍光 + <code>native_so3</code> 面向相机正立先验并完成全部 9 组展示视频原生重渲染。</li>
                 <li><b>单目朝向局限</b>：重遮挡柔体（<code>0019</code>）与单视对称体（<code>0031</code>、<code>0017 eval_0</code>）的 <code>native_so3</code> 深度-ICP 存在真实 <code>R_0</code> 歧义。</li>
               </ul>
             </div>

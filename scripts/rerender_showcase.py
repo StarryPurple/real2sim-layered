@@ -13,7 +13,9 @@ import numpy as np
 from real2sim_layered.cli import _canonical_cameras, _load_gt, _post_inference_align_eval_cameras
 from real2sim_layered.eval.artifacts import CaseStageArtifacts, export_comparison_video_mp4
 from real2sim_layered.schemas import (
+    ActivationMode,
     CameraDepthBundle,
+    ConstitutiveKind,
     EvaluationReport,
     FactorizedSceneIR,
     InstanceTrackBundle,
@@ -27,7 +29,43 @@ from real2sim_layered.tools.pose_6dof import NativeSo3PoseTracker
 
 
 def _load_model(path: Path, cls):
-    return cls.model_validate(json.loads(path.read_text(encoding="utf-8")))
+    raw = path.read_text(encoding="utf-8")
+    if not Path("/mnt/workspace/wangziyu").exists():
+        raw = raw.replace("/mnt/workspace/wangziyu/", "/home/wangziyu-s/pfs/personal/").replace(
+            "/mnt/workspace/handzero-share/", "/home/wangziyu-s/pfs/project/handzero/"
+        )
+    return cls.model_validate(json.loads(raw))
+
+
+def _apply_committed_modes(ir: FactorizedSceneIR, report: EvaluationReport) -> FactorizedSceneIR:
+    """Enforce report.committed_modes (kinematic for non-L3/L2, rigid visual for OOD/non-L3)."""
+    entities = []
+    for entity in ir.entities:
+        mode = report.committed_modes.get(entity.entity_id, ActivationMode.L1_DRIVEN)
+        is_dynamic = mode in {ActivationMode.L3_AUTONOMOUS, ActivationMode.L2_BRIDGE}
+        parts = []
+        for part in entity.parts:
+            if not is_dynamic or part.constitutive not in {
+                ConstitutiveKind.RIGID,
+                ConstitutiveKind.ELASTIC_SOLID,
+                ConstitutiveKind.FLEXIBLE_1D_2D,
+            }:
+                parts.append(
+                    part.model_copy(
+                        update={
+                            "constitutive": ConstitutiveKind.RIGID,
+                            "mechanical_domain": None,
+                            "continuum": None,
+                            "attachments": [],
+                        }
+                    )
+                )
+            else:
+                parts.append(part)
+        entities.append(
+            entity.model_copy(update={"is_kinematic_carrier": not is_dynamic, "parts": parts})
+        )
+    return ir.model_copy(update={"entities": entities, "constraints": []})
 
 
 def _update_ir_poses(ir: FactorizedSceneIR, depth: CameraDepthBundle) -> FactorizedSceneIR:
@@ -78,8 +116,15 @@ def rerender_case(
     tracks = _load_model(case_dir / "01_perception" / "tracks.json", InstanceTrackBundle)
     depth = _load_model(case_dir / "01_perception" / "depth.json", CameraDepthBundle)
     assets = _load_model(case_dir / "02_assets_3d" / "assets_manifest.json", LiftedAssetBundle)
-    part_graph = _load_model(
-        case_dir / "03_factorized_ir" / "part_graph.json", MultiGranularityPartGraph
+    pg_path = (
+        case_dir / "02_assets_3d" / "part_graph.json"
+        if (case_dir / "02_assets_3d" / "part_graph.json").is_file()
+        else case_dir / "03_factorized_ir" / "part_graph.json"
+    )
+    part_graph = (
+        _load_model(pg_path, MultiGranularityPartGraph)
+        if pg_path.is_file()
+        else MultiGranularityPartGraph(decomposer_id="none")
     )
     ir_initial = _load_model(case_dir / "03_factorized_ir" / "ir_initial.json", FactorizedSceneIR)
     ir_final = _load_model(case_dir / "03_factorized_ir" / "ir_final.json", FactorizedSceneIR)
@@ -87,6 +132,7 @@ def rerender_case(
     if refit_pose:
         depth = NativeSo3PoseTracker().track_poses(case, tracks, depth, assets)
         ir_final = _update_ir_poses(ir_final, depth)
+    ir_final = _apply_committed_modes(ir_final, report)
 
     stages = CaseStageArtifacts(
         tracks=tracks,
