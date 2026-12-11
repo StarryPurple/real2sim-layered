@@ -150,7 +150,8 @@ def evaluate_entity_worthiness(
     if end_frame < start_frame:
         raise ValueError("end_frame must be greater than or equal to start_frame")
     driven = entity.is_kinematic_carrier or (
-        entity.forcing in {ForcingKind.AGENT_GRASP, ForcingKind.TOOL_MEDIATED}
+        entity.forcing
+        in {ForcingKind.AGENT_GRASP, ForcingKind.TOOL_MEDIATED, ForcingKind.SELF_ACTUATED}
         and not has_physical_trigger
     )
     delta = kinematic_loss - physics_loss

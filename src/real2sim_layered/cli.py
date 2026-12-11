@@ -111,6 +111,7 @@ class ReconstructionOptions:
     asset_cache_dir: Path | None = None
     cache_only: bool = False
     baseline_mode: str = "none"
+    reuse_proposal: Path | None = None
 
 
 @dataclass
@@ -572,8 +573,18 @@ def _execute_stages(
     tracks, depth, assets = _load_or_build_perception_assets(case, profile, options, out_dir)
     parts = PassthroughPartDecomposer().decompose(assets)
     reasoner = _make_reasoner(profile, options)
-    initial = reasoner.propose(case, tracks, parts, depth=depth)
-    initial, effective_profile = _apply_baseline_mode(initial, profile, options.baseline_mode)
+    if options.reuse_proposal is not None:
+        proposal_ir = FactorizedSceneIR.model_validate_json(
+            options.reuse_proposal.read_text(encoding="utf-8")
+        )
+    else:
+        proposal_ir = reasoner.propose(case, tracks, parts, depth=depth)
+    proposal_dir = out_dir / "03_factorized_ir"
+    proposal_dir.mkdir(parents=True, exist_ok=True)
+    (proposal_dir / "ir_proposal.json").write_text(
+        proposal_ir.model_dump_json(indent=2), encoding="utf-8"
+    )
+    initial, effective_profile = _apply_baseline_mode(proposal_ir, profile, options.baseline_mode)
     registry = build_backend_registry()
     selected_backend = registry.get(effective_profile.physics_backend)
     ray_res = resolve_ray_consistent_contacts(initial, depth, backend=selected_backend)
@@ -1055,6 +1066,20 @@ def reconstruct_case_pipeline(
             backend_artifacts=render_out.backend_artifacts,
         ),
     )
+    provenance = {
+        "case_id": case.case_id,
+        "profile_name": profile.profile_name,
+        "baseline_mode": options.baseline_mode,
+        "max_frames": options.max_frames,
+        "render_frames": options.render_frames,
+        "num_steps": options.num_steps,
+        "asset_cache_dir": str(options.asset_cache_dir) if options.asset_cache_dir else None,
+        "cache_only": options.cache_only,
+        "reuse_proposal": str(options.reuse_proposal) if options.reuse_proposal else None,
+        "vlm_url": options.vlm_url,
+        "vlm_model": options.vlm_model,
+    }
+    (out_dir / "provenance.json").write_text(json.dumps(provenance, indent=2), encoding="utf-8")
     return ReconstructionRun(report=report, artifacts=paths, stages=stages)
 
 
@@ -1121,6 +1146,7 @@ def _cmd_reconstruct(args: argparse.Namespace, profile: PipelineProfile) -> None
         asset_cache_dir=args.asset_cache_dir,
         cache_only=args.cache_only,
         baseline_mode=args.baseline_mode,
+        reuse_proposal=args.reuse_proposal,
     )
     reports = []
     for case_id in case_ids:
@@ -1171,6 +1197,12 @@ def _add_execution_arguments(parser: argparse.ArgumentParser) -> None:
         choices=_BASELINE_MODES,
         default="none",
         help="Optional controlled baseline/ablation override.",
+    )
+    parser.add_argument(
+        "--reuse-proposal",
+        type=Path,
+        default=None,
+        help="Optional path to raw 03_factorized_ir/ir_proposal.json to reuse without re-querying VLM propose.",
     )
     parser.set_defaults(probe=False)
 

@@ -61,12 +61,11 @@ Orthogonal physical rules:
   Solver activation is derived downstream, never an unconstrained physical label.
 - Decompose each physical object into Entity (separable unit: topology, forcing, observability)
   and one or more Parts (constitutive mechanics, contact interface, internal boundary_attachment).
-- Never force separability and deformability into mutually exclusive labels: e.g., a detached
-  backpack is ONE detachable entity with stiff shell part + flexible_1d_2d strap parts joined
-  by persistent boundary_attachment constraints.
+- Never force separability and deformability into mutually exclusive labels: e.g., a
+  detachable composite assembly is ONE detachable entity with stiff structural parts plus
+  flexible_1d_2d parts joined by persistent boundary_attachment constraints.
 - Use engine-agnostic mechanics constraints only: bilateral_coupling, cohesive_interface,
-  boundary_attachment, revolute_joint, prismatic_joint, pairwise_contact_exclusion,
-  hollow_shell_collider.
+  boundary_attachment, revolute_joint, prismatic_joint, hollow_shell_collider.
 """
 
 _JSON_BLOCK_RE = re.compile(r"```(?:json)?\s*(.*?)```", re.DOTALL | re.IGNORECASE)
@@ -147,6 +146,7 @@ def _constraint_is_valid(constraint: Any, parts_by_id: Mapping[str, tuple[Any, P
         constraint.part_a not in parts_by_id
         or constraint.part_b not in parts_by_id
         or constraint.part_a == constraint.part_b
+        or constraint.kind == MechanicsConstraintKind.PAIRWISE_CONTACT_EXCLUSION
     ):
         return False
     _, part_a = parts_by_id[constraint.part_a]
@@ -159,7 +159,6 @@ def _constraint_is_valid(constraint: Any, parts_by_id: Mapping[str, tuple[Any, P
     if constraint.kind in {
         MechanicsConstraintKind.BILATERAL_COUPLING,
         MechanicsConstraintKind.COHESIVE_INTERFACE,
-        MechanicsConstraintKind.PAIRWISE_CONTACT_EXCLUSION,
     }:
         return (
             part_a.constitutive == ConstitutiveKind.RIGID
@@ -307,15 +306,9 @@ def _ground_keyframes_from_depth(
     if depth is not None and depth.positions_3d_by_instance:
         for entity in revised.entities:
             traj = depth.positions_3d_by_instance.get(entity.entity_id)
-            if not traj and entity.split_parent_id:
-                traj = depth.positions_3d_by_instance.get(entity.split_parent_id)
             if not traj:
                 continue
             orientations = dict(depth.orientations_3d_by_instance.get(entity.entity_id, []))
-            if not orientations and entity.split_parent_id:
-                orientations = dict(
-                    depth.orientations_3d_by_instance.get(entity.split_parent_id, [])
-                )
             if len(traj) > 16:
                 picks = sorted({round(i * (len(traj) - 1) / 15) for i in range(16)})
                 traj = [traj[p] for p in picks]
@@ -378,6 +371,11 @@ def _perception_context(
         context["detected_entity_ids"] = tracks.instance_ids
         if tracks.labels_by_instance:
             context["detected_labels_by_instance"] = tracks.labels_by_instance
+        if tracks.relations_by_instance:
+            context["logical_ownership_by_instance"] = {
+                eid: rel.model_dump(mode="json")
+                for eid, rel in tracks.relations_by_instance.items()
+            }
         context["centroids_px_by_instance"] = {
             entity_id: [
                 {"frame_idx": frame, "centroid_px": centroid}
@@ -808,7 +806,7 @@ Required JSON schema (output ONLY valid JSON, no markdown, no explanation):
   "constraints": [
     {
       "constraint_id": "<id>",
-      "kind": "bilateral_coupling|cohesive_interface|boundary_attachment|revolute_joint|prismatic_joint|pairwise_contact_exclusion|hollow_shell_collider",
+      "kind": "bilateral_coupling|cohesive_interface|boundary_attachment|revolute_joint|prismatic_joint|hollow_shell_collider",
       "part_a": "<part_id>",
       "part_b": "<part_id>",
       "persistent": false,
@@ -820,15 +818,15 @@ Required JSON schema (output ONLY valid JSON, no markdown, no explanation):
   "notes": []
 }
 Rules:
-- Bright regions are the segmented target entities; dimmed regions show real contextual tabletop and human hands/arms. Use the dimmed hands to determine which entity is actively held/driven (`forcing="agent_grasp"`, `is_kinematic_carrier=true`) vs. which entity responds physically under gravity/contact (`forcing="autonomous"`, `is_kinematic_carrier=false`).
+- Bright regions are segmented target entities; dimmed regions show real contextual surfaces and external agents. Use external-agent contact to classify each entity's `forcing` (`agent_grasp` for direct hold/press, `tool_mediated` for tool-transmitted force, `autonomous` when evolving freely under gravity/contact, `self_actuated` for internal drive).
 - Keep JSON compact (minimal whitespace, no extra keys): emit at most 2 keyframes per entity (start and end frame); dense metric 3D trajectories are grounded automatically from camera_depth downstream.
-- Distinguish active kinematic tools / hand-held drivers (e.g. knife, pressing rod, tongs/clip) with is_kinematic_carrier=true and forcing="agent_grasp", vs carried/physical targets with is_kinematic_carrier=false.
-- COUPLING RULE: Whenever a gripper/tongs/clip/tool clamps, holds, lifts, or carries another object together (e.g. tongs lifting a cup), set the gripper `is_kinematic_carrier=true, forcing="agent_grasp"` and the carried object `is_kinematic_carrier=false, topology="detachable_coupling", forcing="tool_mediated"`, AND emit a `bilateral_coupling` constraint with `part_a=<gripper_part_id>, part_b=<carried_part_id>, persistent=true` (or `release_frame` if released). Do NOT emit `bilateral_coupling` for cutting/slicing/pressing tools (e.g. knife cutting an apple or rod pressing a ball)—their target must remain `forcing="autonomous"` without welding.
-- For gravity/free-fall/dropping/toppling/bouncing/compression targets, set forcing="autonomous" and is_kinematic_carrier=false so L3 physics activates.
-- CRITICAL OOD RULE: If ANY entity or scene interaction involves a syringe, pipette, dropper, liquid puddle, pouring, drawing/ejecting fluid (cola/water), splashing, smoke, or combustion/flame, you MUST set that part's `constitutive="fluid_or_multiphysics"` (EVEN IF the syringe barrel is plastic!) so the engine routes to L0_OOD.
-- For hollow container containment (cups/lids covering objects), set constitutive="rigid", interface="hollow_cavity", and include hollow_shell={"container_part_id": "...", "occupant_entity_id": "...", "open_face": "-z"}.
-- For cutting/splitting into 2 halves, emit 2 entities with topology="fission_split", split_parent_id="parent", and a cohesive_interface constraint with release_frame (keep rigid parts so cohesive_interface compiles cleanly).
-- For elastic squeezing/compression (soft sponge/wire ball), set constitutive="elastic_solid", stiffness_tier="soft" (continuum grid spacing is scaled automatically from part size_m).
+- Respect `logical_ownership_by_instance` when present: for `attached_part` tracks, bind the child part to its `parent_entity_id` via `revolute_joint` (when opening/hinging is visible) or `boundary_attachment` (otherwise) rather than leaving it unattached; for `derived_event_object` tracks, set `split_parent_id` and emit a `cohesive_interface` with `release_frame` at the separation event.
+- COUPLING RULE: Whenever an active carrier clamps, holds, or lifts another object together, set the carrier `is_kinematic_carrier=true, forcing="agent_grasp"` and the carried object `is_kinematic_carrier=false, topology="detachable_coupling", forcing="tool_mediated"`, and emit a `bilateral_coupling` constraint (`persistent=true` or with `release_frame`). Do NOT emit `bilateral_coupling` for slicing or unilateral pressing tools.
+- For freely falling, toppling, bouncing, or passively rebounding targets after contact ends, set `forcing="autonomous"` and `is_kinematic_carrier=false`.
+- OUT-OF-DOMAIN MULTIPHYSICS RULE: If an interaction is governed by fluids, granular flow, smoke, or thermal/chemical phase change (combustion/melting), set the affected part's `constitutive="fluid_or_multiphysics"` so capability checks route it cleanly.
+- For open concave containers enclosing another object, set `constitutive="rigid"`, `interface="hollow_cavity"`, and include `hollow_shell={"container_part_id": "...", "occupant_entity_id": "...", "open_face": "-z"}`.
+- For planar material splits into two separate pieces, emit both entities with `topology="fission_split"`, `split_parent_id`, and a `cohesive_interface` constraint with `release_frame`.
+- For volumetrically compressible elastic/viscoelastic bodies, set `constitutive="elastic_solid"` and the appropriate `stiffness_tier`.
 """
 
 

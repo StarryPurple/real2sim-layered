@@ -166,7 +166,7 @@ def _check_observation_consistency(
     local_physics: PhysicsDiagnostics | None,
 ) -> bool | None:
     if observability_visual_weight(entity.observability) == 0.0:
-        return True
+        return None
     if local_physics is None:
         return None
     local = local_physics.per_entity_diagnostics.get(entity.entity_id)
@@ -301,10 +301,12 @@ def _anchor_proposals(
         finally:
             session.restore(snapshot)
 
+    anchor = history[-1].position
+    # Strictly preserve observed anchor depth (lambda=1) until calibrated camera ray is supplied.
     proposals = bridge_handover_window(
         window.model_copy(update={"entity_ids": [entity.entity_id]}),
-        camera_pos=history[-1].position,
-        anchor_pos=history[-1].position,
+        camera_pos=anchor,
+        anchor_pos=anchor,
         pre_release_positions=[pose.position for pose in history],
         timestamps=[pose.frame_idx / fps for pose in history],
         score_fn=score,
@@ -452,9 +454,7 @@ def _verdicts(
         verdict = evaluate_entity_worthiness(
             entity,
             n1_reachable=entity.entity_id not in unsupported,
-            has_physical_trigger=entity.entity_id in released
-            or entity.observability != ObservabilityKind.FULLY_VISIBLE
-            or _has_physical_trigger(ir, entity),
+            has_physical_trigger=entity.entity_id in released or _has_physical_trigger(ir, entity),
             kinematic_loss=_diagnostic_loss(local_baseline, entity.observability)
             if local_baseline
             else 0.0,
@@ -586,7 +586,11 @@ def _window_verdicts(
                     "start_frame": segments[-1].end_frame + 1,
                     "committed_mode": (
                         ActivationMode.L3_AUTONOMOUS
-                        if verdict.delta_phys >= 0 and verdict.obs_consistent is not False
+                        if (
+                            verdict.committed_mode == ActivationMode.L3_AUTONOMOUS
+                            or verdict.delta_phys > verdict.threshold_delta
+                        )
+                        and verdict.obs_consistent is not False
                         else verdict.committed_mode
                     ),
                     "reason": "Autonomous continuation after successful handover",

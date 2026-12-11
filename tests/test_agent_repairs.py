@@ -716,7 +716,7 @@ def test_worthiness_rejects_visible_l3_trajectory_collapse_and_keeps_true_fall()
     assert fall_res.diagnostics.per_entity_traj_err_norm["held_obj"] < 0.35
     assert fall_res.committed_modes["held_obj"] == ActivationMode.L3_AUTONOMOUS
 
-    # Enclosed/unobserved entity (w_vis = 0) ignores visual trajectory drift and relies on physics.
+    # Enclosed/unobserved entity without physical trigger stays conservative (L0_LOW_GAIN) rather than blindly promoting L3.
     occluded_ir = hovering_ir.model_copy(
         update={
             "case_token": "occ_case",
@@ -729,7 +729,7 @@ def test_worthiness_rejects_visible_l3_trajectory_collapse_and_keeps_true_fall()
         deep=True,
     )
     occ_res = _run_mj(occluded_ir)
-    assert occ_res.committed_modes["held_obj"] == ActivationMode.L3_AUTONOMOUS
+    assert occ_res.committed_modes["held_obj"] == ActivationMode.L0_LOW_GAIN
 
 
 def test_unknown_support_stationary_platform_gets_zero_replay_floating_and_no_jitter_trigger() -> (
@@ -937,11 +937,11 @@ def test_observation_consistency_checks_rotation_and_observability_tiers() -> No
     )
     scoped = entity_diagnostics(good_pos_bad_rot, ent)
     assert _check_observation_consistency(ent, scoped) is False
-    # Same 1.10 rad error is tolerated under CONTACT_OCCLUDED (<= 1.25 rad) and ignored if ENCLOSED.
+    # Same 1.10 rad error is tolerated under CONTACT_OCCLUDED (<= 1.25 rad) and unknown (None) if ENCLOSED.
     occluded = ent.model_copy(update={"observability": ObservabilityKind.CONTACT_OCCLUDED})
     assert _check_observation_consistency(occluded, scoped) is True
     enclosed = ent.model_copy(update={"observability": ObservabilityKind.ENCLOSED_UNOBSERVED})
-    assert _check_observation_consistency(enclosed, scoped) is True
+    assert _check_observation_consistency(enclosed, scoped) is None
 
     # Rotation error increases visual loss proportionally to observability_visual_weight.
     no_rot = entity_diagnostics(

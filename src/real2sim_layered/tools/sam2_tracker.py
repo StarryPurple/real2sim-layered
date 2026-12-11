@@ -46,12 +46,11 @@ interacts, contacts, covers, cuts, presses, or appears in the scene.
 IMPORTANT:
 - DO NOT label human hands, fingers, wrists, arms, tables, or room background—ONLY list
   bright foreground objects inside the cyan mask!
-- Separate touching objects, EVEN IF they share the same color! E.g.:
-  * a knife touching an apple -> TWO objects: "knife", "apple"
-  * a green pressing pen/stick touching a green wire spring ball -> TWO objects: "green stick", "green wire ball"
-  * two stacked/colliding green blocks -> TWO objects: "top green block", "bottom green block"
-  * two cups plus a clip plus a hidden ball -> "black clip", "white cup", "orange cup", "green ball"
-  * a transparent syringe drawing/ejecting brown liquid -> "plastic syringe", "brown liquid puddle"
+- Separate touching or adjacent physical objects, EVEN IF they share similar colors or textures:
+  * a manipulating tool contacting a target body -> TWO separate objects
+  * stacked or colliding rigid units -> separate each distinct body
+  * containers, fasteners, and enclosed or uncovered objects -> list every distinct object visible inside the foreground mask
+  * an applicator or dispenser interacting with a separate deformable or fluid mass -> list both the solid apparatus and the distinct material body
 Return ONLY a JSON object with this exact schema (no markdown, no explanation):
 {
   "objects": [
@@ -72,9 +71,9 @@ You are verifying candidate foreground regions in a 4D physical interaction vide
 Existing tracked objects are drawn with labeled outlines (entity_0, entity_1, ...).
 Each highlighted magenta region labeled C0, C1, ... is a newly detected foreground candidate.
 For EACH candidate id (C0, C1, ...), classify its physical relationship to the scene:
-- "independent_entity": a distinct, separate physical object not yet tracked (e.g., a second white cup or uncovered ball).
-- "attached_part": a movable or structurally attached sub-part belonging to an existing entity (e.g., a hinged flip-top lid of a wipes package, or a handle/strap). Provide `parent_entity_id` and `link_kind` ("revolute_joint" or "boundary_attachment").
-- "derived_event_object": a new physical object born by detaching/peeling/splitting from an existing entity (e.g., a peeled fruit skin). Provide `parent_entity_id` and `link_kind` ("fission_split").
+- "independent_entity": a distinct, separate physical object not yet tracked (e.g., an uncovered or newly revealed standalone object).
+- "attached_part": a movable or structurally attached sub-part belonging to an existing entity (e.g., a hinged lid, flap, handle, or strap). Provide `parent_entity_id` and `link_kind` ("revolute_joint" or "boundary_attachment").
+- "derived_event_object": a new physical object born by detaching, peeling, or splitting from an existing entity. Provide `parent_entity_id` and `link_kind` ("fission_split").
 - "noise": segmentation border sliver, shadow, background bleed, hand edge, or duplicate fragment of an already tracked object.
 Return ONLY a JSON object:
 {
